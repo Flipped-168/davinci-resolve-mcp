@@ -2,6 +2,33 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.6 — Lua syntax checks find luac once
+
+From #406 by @federicosada-pixel.
+
+### Changed
+
+- **Lua syntax checks no longer search for `luac` every time.** Each check in `fuse_plugin` and `dctl` probed up to four compiler names (`luac`, `luac5.1`, `luac5.3`, `luac5.4`) with `luac -v` before checking anything. The result is now cached for the life of the server, so the probing happens once.
+- If no `luac` is found, that is cached too, so a `luac` installed while the server is running is picked up only after a restart. Until then, checks return what they always have without `luac`: `valid: true` with `checker: "unavailable"`, meaning the source was not checked.
+
+### Validation
+
+- Full Python suite with the PR merged into main. Its new test fails when the cache is removed. GitHub CI passed on the PR, including Windows. No Resolve behavior changed, so no live run.
+
+## What's New in v5.7.5 — Edit plans stay inside their folder
+
+From #405 by @FFXFF1.
+
+### Fixed
+
+- **`edit_engine` built a plan's file path straight from the `plan_id` it was given.** `load_plan`, `save_plan` and `mark_plan_executed` used `memory/edit_plans/<plan_id>.json` without checking the ID, and it reaches `load_plan` from the MCP tools and from the control panel's `GET /api/edit_plans/<plan_id>`. An ID such as `../../x`, `..\..\x` or an absolute path could read a `.json` file outside the folder (or show whether one exists), load another project's plan, or write plan files outside the folder. An ID containing a NUL byte crashed `open()`.
+- A plan path must now stay inside `memory/edit_plans`. Blank IDs, `.` and `..`, IDs containing `/`, `\`, `:` or a NUL byte, symlinks, and any path whose real location falls outside the folder are refused. Loading one returns "not found", saving one raises an error, and marking one as run does nothing.
+- Severity: low, defence in depth. The control panel still needs its per-launch token. Plans the server creates use generated hex IDs, so existing plans load as before.
+
+### Validation
+
+- Full Python suite with the PR merged into main. Its new tests fail on the previous code (8 failures, 1 error). GitHub CI passed on the PR, including Windows. No Resolve behavior changed, so no live run.
+
 ## What's New in v5.7.4 — Windows file names in more advanced tools
 
 A follow-up to #404, which fixed this for `deliverable_qc`.
