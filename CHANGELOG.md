@@ -2,6 +2,47 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.9 — The offline suite runs clean on Windows
+
+From #410 by @lootsgideon-eng. Tests only; nothing under `src/` changed.
+
+### Fixed
+
+- **Temp-dir cleanup failed at random on Windows.** Antivirus and the search indexer open freshly written files to scan them, so a test's `TemporaryDirectory` cleanup could hit WinError 145, 32 or 5 on files that were already deleted but still held open. Whichever test finished next to the scan failed, and none failed on its own. On Windows only, the suite now retries those three errors for about 2 s with backoff, then raises the original error. Only test temp dirs are affected; code under test still gets the real `shutil.rmtree`.
+- **`test_platform_paths` failed on any machine with Resolve installed.** Two tests expect the platform default library path, but when it was missing, discovery found the real Resolve on the host. Discovery is now stubbed in that class, as `test_doctor_paths` already does.
+
+### Validation
+
+- GitHub CI passed on the PR, including the Windows job. The full Python suite with the PR merged into main. No Resolve behavior changed, so no live run.
+
+## What's New in v5.7.8 — Picture and sound sync across frame rates
+
+From #407 by @Dev-next-gen.
+
+### Fixed
+
+- **`media` → `sync` never paired picture and sound recorded at different rates.** It turned each clip's timecode into frames at that clip's own rate, then compared the numbers across clips. A 24 fps picture and a 30 fps sound roll that both start at `14:30:00:00` landed on different frame counts, so they never overlapped: the picture was flagged MOS and the sound was left unmatched.
+- Each sound span is now converted to the picture's timecode frames before the overlap, offset and length comparisons, using nominal rates as timecode itself does (24 for 23.976, 30 for 29.97). Clips at the same rate give the same result as before.
+
+### Validation
+
+- The advanced suite with the PR merged into main. Its new test (24 fps picture, 30 fps sound, one in sync and one 0.5 s late) fails on the previous code. GitHub CI passed on the PR. No Resolve behavior changed, so no live run.
+
+## What's New in v5.7.7 — Confirm tokens stay on the timeline they were issued for
+
+From #409 by @FFXFF1, fixing #408.
+
+### Fixed
+
+- **A confirm token could be redeemed on a different timeline.** A token was tied to the action and its params, but not to the timeline that was current when it was issued. If another session switched the current timeline between the dry run and the confirmed call, the edit landed on the new timeline with no warning. That's what happened in #408: two agents shared one Resolve, and a `ripple_insert` previewed on one timeline was applied to the other.
+- A token now records its timeline, and redeeming it on a different one is refused with `TIMELINE_CHANGED`. The refusal names both timelines and spends the token. To continue, switch back (or pin the call with `timeline_id`) and get a fresh token.
+- Covered: `timeline` → `ripple_insert`, `replace_source_range`, `delete_track`, `delete_clips` with ripple, and `apply_cuts`; the granular `ti_copy_grades`; and every other confirm-gated action in a timeline-scoped tool, plus `safe_copy_grade`, `safe_apply_drx` and `apply_trace_plan`. Project and media-pool actions are unaffected.
+- If a timeline's ID can't be read, the check is skipped rather than blocking the edit, as before.
+
+### Validation
+
+- Full Python suite with the PR merged into main. Its 7 new tests fail when the timeline check is disabled. GitHub CI passed on the PR, including Windows. Not run against a live Resolve with two sessions; the switch is simulated in the tests.
+
 ## What's New in v5.7.6 — Lua syntax checks find luac once
 
 From #406 by @federicosada-pixel.
