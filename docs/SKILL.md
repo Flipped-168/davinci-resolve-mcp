@@ -816,7 +816,9 @@ Key actions:
 - `topics(category?)` — the index: topic id, one-line summary, size, sections, and
   related topics. Categories: `workflow` (task playbooks: tighten a recording, build a
   rough cut, match a grade), `guide`, `kernel` (per-surface tool maps), `reference`
-  (exhaustive ledgers including this document), `repo` (contributing here)
+  (exhaustive ledgers including this document), `repo` (contributing here). The
+  response carries `missing_corpus` only when the install was packaged without part
+  of the corpus, so a short list can be told apart from a complete one
 - `get(topic, section?, inline?)` — the resolved prose. Natural aliases work
   (`"tighten"`, `"dead air"`, `"grading"`, `"conform"`). Referenced guides and kernels
   arrive inlined, so a client with no checkout of this repository still gets the
@@ -2123,7 +2125,7 @@ Key actions: `add(clip_id, start_frame?, end_frame?)`, `get_count`,
 
 **`gallery`** — Gallery album management.
 
-Key actions: `get_still_albums`, `get_current_album`, `set_current_album(album_index)`,
+Key actions: `get_still_albums`, `get_current_album`, `set_current_album(album_index?)`,
 `create_still_album`, `create_power_grade_album`
 
 **`gallery_stills`** — Manage stills within an album. Requires Color page.
@@ -2802,18 +2804,14 @@ timeline(action="get_items", params={"track_type": "video", "index": 1})
 
 ## API Coverage
 
-All 336 non-deprecated methods of the DaVinci Resolve Scripting API are covered.
-331 methods have been live-tested across Resolve 19.1.3 Studio and Resolve
-20.3.2 Studio. Five methods require infrastructure not available in typical
-setups:
-
-| Method | Requires |
-|---|---|
-| `ProjectManager.CreateCloudProject` | Resolve cloud infrastructure |
-| `ProjectManager.LoadCloudProject` | Resolve cloud infrastructure |
-| `ProjectManager.ImportCloudProject` | Resolve cloud infrastructure |
-| `ProjectManager.RestoreCloudProject` | Resolve cloud infrastructure |
-| `Timeline.AnalyzeDolbyVision` | HDR / Dolby Vision content |
+All 361 non-deprecated methods of the DaVinci Resolve Scripting API are covered,
+and 349 of them have been live-tested. The other 12 need something a typical
+setup does not have (Resolve cloud infrastructure, HDR / Dolby Vision content,
+an AI Extra) or were deliberately not run because they change session-wide
+state. The method-by-method ledger, the builds each was tested on, and the list
+of those 12 with the reason for each are in
+[API coverage](reference/api-coverage.md); the figures here are checked against
+it by `tests/test_doc_tool_counts.py`.
 
 The full API reference is in `docs/reference/resolve_scripting_api.txt`.
 

@@ -2,13 +2,13 @@
 """
 DaVinci Resolve MCP Server (Compound Tools)
 
-37 compound tools covering 100% of the DaVinci Resolve Scripting API (336 methods)
+37 compound tools covering 100% of the DaVinci Resolve Scripting API (361 methods)
 plus Fusion Fuse, DCTL, and Resolve-page Script authoring tools.
 Each tool groups related operations via an 'action' parameter.
 
 Usage:
     python src/server.py              # Start the MCP server
-    python src/server.py --full       # Start the 377-tool granular server instead
+    python src/server.py --full       # Start the 390-tool granular server instead
 """
 
 VERSION = "5.7.9"
@@ -884,6 +884,8 @@ sys.path.insert(0, RESOLVE_MODULES_PATH)
 resolve = None
 dvr_script = None
 _resolve_lock = threading.RLock()
+from src.utils import resolve_acquire as _resolve_acquire  # noqa: E402
+from src.utils.action_registry import Action, ActionTable  # noqa: E402
 # Serializes synchronous tool bodies once they run off the event loop (see
 # _install_threaded_tool_dispatch): the Resolve scripting bridge executes one
 # call at a time, so two sync tool bodies must never enter it concurrently. No
@@ -958,13 +960,20 @@ def _try_connect():
         # not the App Store build — a free-edition-only machine has no
         # Developer/Scripting/Modules tree at all, so the import fails. Bailing
         # here made the bridge unreachable on precisely the configuration it
-        # exists for: `connect_resolve` accepts None in bridge mode, and this
-        # returned before ever calling it. Verified by blocking the import with a
-        # healthy bridge listening — get_resolve() answered None.
-        if dvr_script is None and not _bridge_requested():
-            return None
+        # exists for. It was first fixed only for an explicitly requested bridge
+        # (DAVINCI_RESOLVE_BRIDGE=1), which left the documented default broken:
+        # with no module and no variable set this still returned before
+        # `connect_resolve`, whose last step is the automatic bridge fallback.
+        # `connect_resolve` accepts None and answers None when there is nothing
+        # to reach, so there is no case in which skipping it helps.
         try:
-            candidate = connect_resolve(dvr_script)
+            # Spelled as a branch so the optional-dependency guard can see the
+            # module is only handed over when it loaded; None is a valid
+            # argument and means "no direct transport, try the bridge".
+            if dvr_script is not None:
+                candidate = connect_resolve(dvr_script)
+            else:
+                candidate = connect_resolve(None)
             if candidate and _is_resolve_handle_live(candidate):
                 resolve = candidate
                 logger.info(f"Connected: {resolve.GetProductName()} {resolve.GetVersionString()}")
@@ -1034,7 +1043,11 @@ def _launch_resolve(headless: Optional[bool] = None):
     if command is None:
         logger.error("DaVinci Resolve not found on this platform's known install paths")
         return False
-    subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    # stdout as well as stdin: this process's stdout is the JSON-RPC channel,
+    # and a child that inherits it can write into the protocol stream. On macOS
+    # the UI launch goes through `open`, but a headless launch (and every launch
+    # on Windows and Linux) runs the Resolve binary directly, and it logs.
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     logger.info(
         "Launched DaVinci Resolve (%s), waiting for it to respond...",
         "headless" if headless else "with UI",
@@ -1059,44 +1072,20 @@ def resolve_is_running() -> Optional[bool]:
 
 
 def get_resolve():
-    """Lazy connection to Resolve — connects on first tool call, auto-launches if needed."""
-    global resolve
+    """Lazy connection to Resolve — connects on first tool call, auto-launches if needed.
+
+    The decision (cached handle, then connect, then launch only when nothing is
+    running) is `resolve_acquire.decide`, shared with the granular server so
+    the two cannot drift apart again. It reads `resolve`, `_try_connect`,
+    `resolve_is_running` and `_resolve_runtime` from this
+    module at call time, so they stay the names to patch.
+    """
     with _resolve_lock:
-        if resolve is not None and _is_resolve_handle_live(resolve):
+        handle, should_launch = _resolve_acquire.decide(sys.modules[__name__])
+        if should_launch:
+            _launch_resolve()
             return resolve
-        resolve = None
-        # Try to connect to an already-running Resolve.
-        if _try_connect():
-            return resolve
-        # Failing to connect is NOT the same as nothing running, and conflating
-        # them opened an application nobody asked for. The free edition refuses
-        # external scripting by design, so on a machine where only it is running
-        # `_try_connect` always fails — and this then launched *Studio*, a second,
-        # different application, on every tool call. Reported three times before
-        # it was traced.
-        already_running = resolve_is_running()
-        if already_running:
-            if _resolve_runtime.scripting_preference()["local"]:
-                logger.error(
-                    "DaVinci Resolve is already running but is not answering the scripting API, "
-                    "so it will NOT be launched again. External scripting is already set to "
-                    "Local, so quit and relaunch Resolve; the preference needs no change."
-                )
-                return None
-            logger.error(
-                "DaVinci Resolve is already running but is not answering the scripting API, "
-                "so it will NOT be launched again. Either enable Preferences > General > "
-                "'External scripting using' = Local (Studio only), or, on the free edition, "
-                "use the in-app bridge: install it and run Workspace > Scripts > resolve_bridge "
-                "— once running it is used automatically, no environment variable needed."
-            )
-            return None
-        if already_running is None:
-            logger.warning("Could not determine whether Resolve is running; not launching it.")
-            return None
-        logger.info("Resolve not running, attempting to launch automatically...")
-        _launch_resolve()
-        return resolve
+        return handle
 
 
 def _not_connected_error():
@@ -22467,45 +22456,65 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
 # TOOL 5: project_manager_folders
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@mcp.tool()
+# This tool's actions are a table (src/utils/action_registry.py): one entry per
+# action gives its handler, its parameters and what it returns, and the dispatch,
+# the valid-action list and the description below all come from it. The handlers
+# take (params, project_manager).
+
+def _pm_folders_list(p, pm):
+    folders = pm.GetFolderListInCurrentFolder() or []
+    return {"folders": [_project_folder_summary(f) for f in folders]}
+
+
+def _pm_folders_get_current(p, pm):
+    folder = pm.GetCurrentFolder()
+    if not folder:
+        return _err("No current folder")
+    return {"folder": _project_folder_summary(folder)}
+
+
+def _pm_folders_create(p, pm):
+    return {"success": bool(pm.CreateFolder(p["name"]))}
+
+
+def _pm_folders_delete(p, pm):
+    return {"success": bool(pm.DeleteFolder(p["name"]))}
+
+
+def _pm_folders_open(p, pm):
+    return {"success": bool(pm.OpenFolder(p["name"]))}
+
+
+def _pm_folders_goto_root(p, pm):
+    return {"success": bool(pm.GotoRootFolder())}
+
+
+def _pm_folders_goto_parent(p, pm):
+    return {"success": bool(pm.GotoParentFolder())}
+
+
+_PROJECT_MANAGER_FOLDERS_ACTIONS = ActionTable("project_manager_folders", (
+    Action("list", _pm_folders_list, returns="{folders}"),
+    Action("get_current", _pm_folders_get_current, returns="{folder}"),
+    Action("create", _pm_folders_create, params=("name",), returns="{success}"),
+    Action("delete", _pm_folders_delete, params=("name",), returns="{success}"),
+    Action("open", _pm_folders_open, params=("name",), returns="{success}"),
+    Action("goto_root", _pm_folders_goto_root, returns="{success}"),
+    Action("goto_parent", _pm_folders_goto_parent, returns="{success}"),
+))
+
+
+@mcp.tool(description=_PROJECT_MANAGER_FOLDERS_ACTIONS.describe(
+    "Navigate and manage project folders in the Project Manager."))
 @_guard_missing_params
 def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Navigate and manage project folders in the Project Manager.
-
-    Actions:
-      list() -> {folders}
-      get_current() -> {folder}
-      create(name) -> {success}
-      delete(name) -> {success}
-      open(name) -> {success}
-      goto_root() -> {success}
-      goto_parent() -> {success}
-    """
+    """Dispatches to _PROJECT_MANAGER_FOLDERS_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
     r = get_resolve()
     if r is None:
         return _not_connected_error()
     pm = r.GetProjectManager()
-
-    if action == "list":
-        folders = pm.GetFolderListInCurrentFolder() or []
-        return {"folders": [_project_folder_summary(f) for f in folders]}
-    elif action == "get_current":
-        folder = pm.GetCurrentFolder()
-        if not folder:
-            return _err("No current folder")
-        return {"folder": _project_folder_summary(folder)}
-    elif action == "create":
-        return {"success": bool(pm.CreateFolder(p["name"]))}
-    elif action == "delete":
-        return {"success": bool(pm.DeleteFolder(p["name"]))}
-    elif action == "open":
-        return {"success": bool(pm.OpenFolder(p["name"]))}
-    elif action == "goto_root":
-        return {"success": bool(pm.GotoRootFolder())}
-    elif action == "goto_parent":
-        return {"success": bool(pm.GotoParentFolder())}
-    return _unknown(action, ["list","get_current","create","delete","open","goto_root","goto_parent"])
+    return _PROJECT_MANAGER_FOLDERS_ACTIONS.run(action, p, pm, unknown=_unknown)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -32806,23 +32815,74 @@ def _invalid_indices(indices, length):
 # TOOL 23: gallery
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@mcp.tool()
+# An action table, like project_manager_folders. The handlers take (params, gallery).
+
+def _gallery_still_album_at(p, gal):
+    """(album, None) for params' album_index into the still albums, or (None, error)."""
+    albums = gal.GetGalleryStillAlbums() or []
+    idx = p.get("album_index", 0)
+    if _index_in_range(idx, len(albums)):
+        return albums[idx], None
+    return None, _err("Album index out of range")
+
+
+def _gallery_get_album_name(p, gal):
+    album, err = _gallery_still_album_at(p, gal)
+    return err if err else {"name": gal.GetAlbumName(album)}
+
+
+def _gallery_set_album_name(p, gal):
+    album, err = _gallery_still_album_at(p, gal)
+    return err if err else {"success": bool(gal.SetAlbumName(album, p["name"]))}
+
+
+def _gallery_get_current_album(p, gal):
+    return {"available": gal.GetCurrentStillAlbum() is not None}
+
+
+def _gallery_set_current_album(p, gal):
+    album, err = _gallery_still_album_at(p, gal)
+    return err if err else {"success": bool(gal.SetCurrentStillAlbum(album))}
+
+
+def _gallery_get_still_albums(p, gal):
+    albums = gal.GetGalleryStillAlbums() or []
+    return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
+
+
+def _gallery_get_power_grade_albums(p, gal):
+    albums = gal.GetGalleryPowerGradeAlbums() or []
+    return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
+
+
+def _gallery_create_still_album(p, gal):
+    return _ok() if gal.CreateGalleryStillAlbum() else _err("Failed to create still album")
+
+
+def _gallery_create_power_grade_album(p, gal):
+    return _ok() if gal.CreateGalleryPowerGradeAlbum() else _err("Failed to create power grade album")
+
+
+_GALLERY_ACTIONS = ActionTable("gallery", (
+    Action("get_album_name", _gallery_get_album_name, optional=("album_index",), returns="{name}"),
+    Action("set_album_name", _gallery_set_album_name, params=("name",), optional=("album_index",),
+           returns="{success}"),
+    Action("get_current_album", _gallery_get_current_album, returns="{available}"),
+    # album_index was documented as required here and has always defaulted to 0
+    # in the code, like the two above. The table says what the code does.
+    Action("set_current_album", _gallery_set_current_album, optional=("album_index",), returns="{success}"),
+    Action("get_still_albums", _gallery_get_still_albums, returns="{albums}"),
+    Action("get_power_grade_albums", _gallery_get_power_grade_albums, returns="{albums}"),
+    Action("create_still_album", _gallery_create_still_album, returns="{success}"),
+    Action("create_power_grade_album", _gallery_create_power_grade_album, returns="{success}"),
+))
+
+
+@mcp.tool(description=_GALLERY_ACTIONS.describe(
+    "Gallery album management.", footer="album_index is 0-based into the still albums list."))
 @_guard_missing_params
 def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Gallery album management.
-
-    Actions:
-      get_album_name(album_index?) -> {name}
-      set_album_name(name, album_index?) -> {success}
-      get_current_album() -> {available}
-      set_current_album(album_index) -> {success}
-      get_still_albums() -> {albums}
-      get_power_grade_albums() -> {albums}
-      create_still_album() -> {success}
-      create_power_grade_album() -> {success}
-
-    album_index is 0-based into the still albums list.
-    """
+    """Dispatches to _GALLERY_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
     _, proj, err = _check()
     if err:
@@ -32831,41 +32891,7 @@ def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, A
     gal = proj.GetGallery()
     if not gal:
         return _err("Gallery not available")
-
-    if action == "get_album_name":
-        albums = gal.GetGalleryStillAlbums() or []
-        idx = p.get("album_index", 0)
-        if _index_in_range(idx, len(albums)):
-            return {"name": gal.GetAlbumName(albums[idx])}
-        return _err("Album index out of range")
-    elif action == "set_album_name":
-        albums = gal.GetGalleryStillAlbums() or []
-        idx = p.get("album_index", 0)
-        if _index_in_range(idx, len(albums)):
-            return {"success": bool(gal.SetAlbumName(albums[idx], p["name"]))}
-        return _err("Album index out of range")
-    elif action == "get_current_album":
-        album = gal.GetCurrentStillAlbum()
-        return {"available": album is not None}
-    elif action == "set_current_album":
-        albums = gal.GetGalleryStillAlbums() or []
-        idx = p.get("album_index", 0)
-        if _index_in_range(idx, len(albums)):
-            return {"success": bool(gal.SetCurrentStillAlbum(albums[idx]))}
-        return _err("Album index out of range")
-    elif action == "get_still_albums":
-        albums = gal.GetGalleryStillAlbums() or []
-        return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
-    elif action == "get_power_grade_albums":
-        albums = gal.GetGalleryPowerGradeAlbums() or []
-        return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
-    elif action == "create_still_album":
-        album = gal.CreateGalleryStillAlbum()
-        return _ok() if album else _err("Failed to create still album")
-    elif action == "create_power_grade_album":
-        album = gal.CreateGalleryPowerGradeAlbum()
-        return _ok() if album else _err("Failed to create power grade album")
-    return _unknown(action, ["get_album_name","set_album_name","get_current_album","set_current_album","get_still_albums","get_power_grade_albums","create_still_album","create_power_grade_album"])
+    return _GALLERY_ACTIONS.run(action, p, gal, unknown=_unknown)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -36582,6 +36608,7 @@ def knowledge(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str,
       topics(category?) -> {topics}  — the index: id, summary, size, sections, related.
         Categories: workflow (task playbooks), guide, kernel (per-surface tool maps),
         reference (exhaustive ledgers), repo (contributing to this project).
+        Adds `missing_corpus` only when this install lacks part of the corpus.
       get(topic, section?, inline?) -> {content}  — resolved prose. Accepts natural
         aliases ("tighten", "dead air", "grading"). `section` returns one heading's
         subtree; `inline=false` skips the referenced documents.
@@ -36597,8 +36624,12 @@ def knowledge(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str,
         if action == "topics":
             category = p.get("category")
             listing = _knowledge_mod.topics(category=str(category) if category else None)
-            return _ok(topics=listing, count=len(listing),
-                       categories=list(_knowledge_mod.CATEGORIES))
+            result = _ok(topics=listing, count=len(listing),
+                         categories=list(_knowledge_mod.CATEGORIES))
+            missing_corpus = _knowledge_mod.missing_corpus()
+            if missing_corpus:
+                result["missing_corpus"] = missing_corpus
+            return result
         if action == "get":
             err, _clean = _validate_params(p, {
                 "topic": {"type": str, "required": True, "non_empty": True},
@@ -36624,8 +36655,12 @@ def knowledge(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str,
     except _knowledge_mod.KnowledgeError as exc:
         # The message already names the real topics or sections, so an agent that
         # guessed wrong can correct itself without a second round-trip.
-        return _err(str(exc), code="UNKNOWN_TOPIC", category="invalid_params",
-                    retryable=False)
+        failure = _err(str(exc), code="UNKNOWN_TOPIC", category="invalid_params",
+                       retryable=False)
+        missing_corpus = _knowledge_mod.missing_corpus()
+        if missing_corpus:
+            failure["missing_corpus"] = missing_corpus
+        return failure
 
     return _unknown(action, _KNOWLEDGE_ACTIONS)
 
@@ -36838,6 +36873,28 @@ def _resource_install_guidance() -> Dict[str, Any]:
 # Server Startup
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _mcp_sdk_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("mcp")
+    except Exception:
+        return "unknown version"
+
+
+def _report_dispatch_problem(message: str) -> None:
+    """Log it, and say it on stderr.
+
+    The server log is a file most users never open, and it is off entirely when
+    RESOLVE_MCP_LOG_FILE is empty. stderr is what an MCP client shows or keeps
+    for a server that misbehaves, and unlike stdout it is not the protocol.
+    """
+    logger.warning(message)
+    try:
+        print(f"davinci-resolve-mcp: {message}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 def _install_threaded_tool_dispatch(fastmcp) -> int:
     """Run synchronous tool bodies in a worker thread instead of inline on the
     event loop.
@@ -36853,8 +36910,17 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     and its result is then discarded rather than sent.
 
     Couples to mcp SDK private attrs (ToolManager._tools, Tool.fn /
-    Tool.is_async; verified on mcp 1.27 and 1.30). Best-effort: if that shape
+    Tool.is_async; verified on mcp 1.30). Best-effort: if that shape
     changes, leave the tools as-is, falling back to the current inline behavior.
+
+    That fallback is a real regression (one slow Resolve call freezes the
+    transport again), and requirements.txt allows any mcp 1.x, so an SDK minor
+    can cause it with no change here. So it is reported: an unknown shape, or
+    any sync tool left unwrapped, is written to the server log and to stderr
+    (stdout is the protocol channel) naming the installed SDK, and
+    tests/test_threaded_tool_dispatch.py runs this against the real FastMCP so
+    the suite, which CI runs on the newest allowed SDK, fails on one that no
+    longer fits. Nothing here stops an install from resolving such an SDK.
     """
     import functools
     import anyio
@@ -36862,7 +36928,13 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
 
     manager = getattr(fastmcp, "_tool_manager", None)
     tools = getattr(manager, "_tools", None)
-    if not isinstance(tools, dict) or not tools:
+    if isinstance(tools, dict) and not tools:
+        return 0  # a server with no tools registered: nothing to wrap, nothing wrong
+    if not isinstance(tools, dict):
+        _report_dispatch_problem(
+            f"Threaded tool dispatch NOT installed: this MCP SDK ({_mcp_sdk_version()}) does not "
+            "expose its tools the way this server expects. Tools will run inline on the event "
+            "loop, so a slow Resolve call blocks the connection until it returns.")
         return 0
 
     def _offloaded(fn):
@@ -36889,15 +36961,82 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     for tool in tools.values():
         if getattr(tool, "is_async", False):
             continue
+        original = getattr(tool, "fn", None)
         try:
-            tool.fn = _offloaded(tool.fn)
+            tool.fn = _offloaded(original)
             tool.is_async = True
         except Exception as exc:  # unexpected SDK shape — keep the original tool
+            # Both or neither: an async function the SDK still believes is sync
+            # would be called without being awaited and return a coroutine.
+            try:
+                tool.fn = original
+            except Exception:
+                pass
             logger.warning(f"threaded tool dispatch skipped for {getattr(tool, 'name', '?')}: {exc}")
             continue
         wrapped += 1
+    left_inline = sorted(
+        str(getattr(tool, "name", "?")) for tool in tools.values()
+        if not getattr(tool, "is_async", False))
+    if left_inline:
+        _report_dispatch_problem(
+            f"Threaded tool dispatch left {len(left_inline)} tool(s) running inline on MCP SDK "
+            f"{_mcp_sdk_version()}: {', '.join(left_inline)}")
     logger.info(f"Threaded tool dispatch installed for {wrapped} tools")
     return wrapped
+
+
+def _advertise_tool_actions(fastmcp) -> int:
+    """Put each tool's valid actions into the schema a client is sent.
+
+    Every compound tool takes a free-text `action`, and until now the only list
+    of valid ones was prose in the description. The schema's `action` becomes
+    "one of these names, or any string": the list is what a client or model
+    reads, and any string is still accepted on purpose. With a bare enum a
+    client that validates before sending (or the SDK itself) rejects a wrong
+    name, and the caller gets a generic validation error in place of this
+    server's reply, which lists the valid actions.
+
+    The lists come from src/utils/tool_action_index.py, generated from this file
+    (see scripts/gen_tool_action_index.py). A tool with no entry keeps its plain
+    string. Nothing here changes what a tool accepts: FastMCP validates calls
+    against the function signature, not against this schema.
+
+    Like the threaded dispatch below, this reaches into the SDK's tool objects
+    (`ToolManager._tools`, `Tool.parameters`), so a shape it does not recognise
+    is reported, and tests/test_tool_action_index.py runs it against the real SDK.
+    """
+    from src.utils.tool_action_index import TOOL_ACTIONS
+
+    if type(fastmcp).__module__.endswith("mcp_import_stubs"):
+        return 0  # the stand-in used to import this module without the SDK: it has no schemas
+    manager = getattr(fastmcp, "_tool_manager", None)
+    tools = getattr(manager, "_tools", None)
+    if not isinstance(tools, dict):
+        logger.warning(
+            "Tool actions NOT advertised: this MCP SDK (%s) does not expose its tools the way "
+            "this server expects. Tools still work; their schemas list no actions.", _mcp_sdk_version())
+        return 0
+    advertised = 0
+    for name, tool in tools.items():
+        actions = TOOL_ACTIONS.get(name)
+        parameters = getattr(tool, "parameters", None)
+        properties = parameters.get("properties") if isinstance(parameters, dict) else None
+        current = properties.get("action") if isinstance(properties, dict) else None
+        if not actions or not isinstance(current, dict):
+            continue
+        described = {"anyOf": [{"type": "string", "enum": list(actions)}, {"type": "string"}]}
+        for key in ("title", "description"):
+            if key in current:
+                described[key] = current[key]
+        properties["action"] = described
+        advertised += 1
+    return advertised
+
+
+# At import, not only under __main__: the networked transports and the tests
+# import this module and list its tools without going through the block below.
+_advertise_tool_actions(mcp)
 
 
 if __name__ == "__main__":
@@ -36907,9 +37046,9 @@ if __name__ == "__main__":
     start_background_update_check(VERSION, project_dir, logger, env=_setup_update_env())
     _install_threaded_tool_dispatch(mcp)
 
-    # Support --full flag to run the 377-tool granular server instead
+    # Support --full flag to run the 390-tool granular server instead
     if "--full" in sys.argv:
-        logger.info("Starting full 377-tool granular server...")
+        logger.info("Starting full 390-tool granular server...")
         sys.argv = [arg for arg in sys.argv if arg != "--full"]
         from src.granular import mcp as granular_mcp
         from src.granular.common import connect_at_startup
