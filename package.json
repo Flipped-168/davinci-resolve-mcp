@@ -15,7 +15,8 @@
   "type": "module",
   "bin": {
     "davinci-resolve-mcp": "./bin/davinci-resolve-mcp.mjs",
-    "davinci-resolve-advanced-mcp": "./bin/davinci-resolve-advanced-mcp.mjs"
+    "davinci-resolve-advanced-mcp": "./bin/davinci-resolve-advanced-mcp.mjs",
+    "davinci-resolve-cli": "./bin/davinci-resolve-cli.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

@@ -15,6 +15,9 @@ const SYNC_LOCK = ".davinci-resolve-mcp-sync.lock";
 // A lock older than this is treated as abandoned even if its pid is alive (pids
 // are reused). A full sync is a few seconds of local copying.
 const SYNC_LOCK_STALE_MS = 90 * 1000;
+// How long "permission denied, and no lock file" must last before it is the
+// directory and not a lock that is part-way through being deleted.
+const SYNC_LOCK_REFUSED_MS = 1500;
 // Longer than the stale threshold, so a lock whose dead holder's pid has been
 // reused by an unrelated live process is still taken over inside one wait.
 const SYNC_LOCK_WAIT_MS = envMilliseconds("DAVINCI_RESOLVE_MCP_SYNC_LOCK_WAIT_MS", 120 * 1000);
@@ -83,6 +86,7 @@ Usage:
   davinci-resolve-mcp server [server.py options]
   davinci-resolve-mcp control-panel [control panel options]
   davinci-resolve-mcp batch <plan|run|status|list|resume|cancel> [options]
+  davinci-resolve-mcp cli <tool> <action> [options]   (also installed as davinci-resolve-cli)
   davinci-resolve-mcp sync [--no-deps] [--if-needed] [--force]
   davinci-resolve-mcp --version
   davinci-resolve-mcp --help
@@ -424,6 +428,7 @@ function removeAbandonedLock(lockPath, judgedToken) {
 function acquireSyncLock(root) {
   const lockPath = path.join(root, SYNC_LOCK);
   const deadline = Date.now() + SYNC_LOCK_WAIT_MS;
+  let refusedSince = 0;
   for (;;) {
     try {
       const descriptor = fs.openSync(lockPath, "wx");
@@ -436,10 +441,27 @@ function acquireSyncLock(root) {
       if (!["EEXIST", "EPERM", "EACCES"].includes(error.code)) {
         throw error;
       }
-      // With no lock file there, a permission error is the directory itself
-      // being unwritable. Waiting will not change that; say so now.
-      if (error.code !== "EEXIST" && (!fs.existsSync(lockPath) || Date.now() >= deadline)) {
-        throw error;
+      // With no lock file there, a permission error that persists is the
+      // directory itself being unwritable, and waiting will not change that.
+      // But it has to persist: on Windows a file another launcher has just
+      // deleted refuses the open AND reads as absent until its last handle
+      // closes, which looks exactly the same for a moment.
+      if (error.code !== "EEXIST") {
+        if (Date.now() >= deadline) {
+          throw error;
+        }
+        if (fs.existsSync(lockPath)) {
+          refusedSince = 0;
+        } else {
+          refusedSince = refusedSince || Date.now();
+          if (Date.now() - refusedSince >= SYNC_LOCK_REFUSED_MS) {
+            throw error;
+          }
+          sleepMs(20);
+          continue;
+        }
+      } else {
+        refusedSince = 0;
       }
     }
 
@@ -1099,6 +1121,17 @@ function commandBatch(args) {
   run(command, commandArgs, { cwd: root });
 }
 
+function commandCli(args) {
+  // The command-line surface over the same tools the server exposes. It runs
+  // from the managed install on the managed Python, exactly as the server
+  // does, because that is where the server's dependencies are. Its stdout is
+  // the caller's JSON: nothing here may print to it.
+  const root = syncManagedInstall(installRoot());
+  const python = venvPython(root) || findSupportedPython();
+  const [command, ...commandArgs] = pythonCommandLine(python, ["-m", "src.cli", ...args]);
+  run(command, commandArgs, { cwd: root });
+}
+
 function commandSync(args) {
   const provision = !args.includes("--no-deps");
   // `sync` is the repair command, so it re-copies even when the version
@@ -1150,6 +1183,10 @@ function main() {
     }
     if (command === "sync") {
       commandSync(args);
+      return;
+    }
+    if (command === "cli") {
+      commandCli(args);
       return;
     }
 
