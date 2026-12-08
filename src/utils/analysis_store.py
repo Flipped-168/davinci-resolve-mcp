@@ -78,6 +78,26 @@ def _ma():
     return media_analysis
 
 
+#: Kept shot rows are parked at (this - rowid) while a re-ingest re-indexes
+#: them. Far below any index a report can carry, so a parked row never
+#: collides with an incoming one.
+_PARKED_SHOT_INDEX_BASE = -(2 ** 40)
+
+
+def _shot_index(entry: Dict[str, Any], position: int) -> int:
+    """The entry's shot_index, or its 1-based position when absent or unreadable.
+
+    Falling back to 0 for every unindexed entry collapsed them onto one row.
+    """
+    raw = entry.get("shot_index")
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    return position + 1
+
+
 def shot_uuid_for(clip_uuid: str, start: Any, end: Any) -> str:
     """Stable shot id: clip + time region rounded to the nearest second.
 
@@ -93,6 +113,45 @@ def shot_uuid_for(clip_uuid: str, start: Any, end: Any) -> str:
     except (TypeError, ValueError):
         end_r = -1
     return _ma().short_hash(f"shot:{clip_uuid}:{start_r}:{end_r}", 12)
+
+
+def _millis(value: Any) -> int:
+    try:
+        return int(round(float(value) * 1000))
+    except (TypeError, ValueError):
+        return -1
+
+
+def shot_uuids_for_entries(clip_uuid: str, entries: List[Any]) -> Tuple[List[Optional[str]], int]:
+    """One uuid per entry (None for non-dicts), plus the number of collisions.
+
+    `shot_uuid_for` rounds to whole seconds, so two distinct shots inside one
+    second share a uuid and the second write replaced the first. The first
+    entry keeps the rounded uuid (existing shots keep their ids); a later
+    entry with different bounds that rounds to a taken uuid gets one derived
+    from millisecond bounds instead. Entries with identical bounds still share
+    a uuid: they are the same shot.
+    """
+    uuids: List[Optional[str]] = []
+    taken: Dict[str, Tuple[int, int]] = {}
+    collisions = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            uuids.append(None)
+            continue
+        start, end = entry.get("time_seconds_start"), entry.get("time_seconds_end")
+        base = shot_uuid_for(clip_uuid, start, end)
+        bounds = (_millis(start), _millis(end))
+        owner = taken.get(base)
+        if owner is None or owner == bounds:
+            taken.setdefault(base, bounds)
+            uuids.append(base)
+            continue
+        collisions += 1
+        uuid_ = _ma().short_hash(f"shot-ms:{clip_uuid}:{bounds[0]}:{bounds[1]}", 12)
+        taken.setdefault(uuid_, bounds)
+        uuids.append(uuid_)
+    return uuids, collisions
 
 
 def _flatten_fields(value: Any, prefix: str, out: Dict[str, Any]) -> None:
@@ -453,22 +512,63 @@ def ingest_report(
             (clip_uuid, _dumps(report), signature.get("signature_hash"), report.get("analyzed_at"), now),
         )
 
-        # Shots: rebuild rows, preserving created_at for stable shot_uuids.
+        # Shots: update in place, never delete-and-rebuild. shot_relationships
+        # cascades from shots on both ends, so the old DELETE-then-REPLACE wiped
+        # every relationship — confirmed and human ones included — on each
+        # commit_vision, deep-vision pass or re-analysis. Now only shots that
+        # are not in this report are deleted (their relationships go with
+        # them); every other shot row is updated and keeps its relationships.
         prior_shots = {
             str(r["shot_uuid"]): r
             for r in conn.execute("SELECT * FROM shots WHERE clip_uuid = ?", (clip_uuid,)).fetchall()
         }
-        conn.execute("DELETE FROM shots WHERE clip_uuid = ?", (clip_uuid,))
+        entry_uuids, shot_uuid_collisions = shot_uuids_for_entries(clip_uuid, shot_entries)
+        shot_plan: List[Tuple[Dict[str, Any], str, int]] = [
+            (entry, str(entry_uuids[position]), _shot_index(entry, position))
+            for position, entry in enumerate(shot_entries)
+            if isinstance(entry, dict)
+        ]
+        # A report with no shot list (vision still pending, failed, or never
+        # run) says nothing about shots: leave the stored ones alone rather than
+        # retiring them all and cascading their relationships away.
+        shots_untouched = not shot_plan
+        incoming_uuids = {s_uuid for _, s_uuid, _ in shot_plan}
+        relationships_lost = 0
+
+        def _retire_shot(shot_uuid: str) -> None:
+            nonlocal relationships_lost
+            relationships_lost += int(conn.execute(
+                "SELECT COUNT(*) FROM shot_relationships "
+                "WHERE (source_shot_uuid = ? OR target_shot_uuid = ?) AND superseded_at IS NULL",
+                (shot_uuid, shot_uuid),
+            ).fetchone()[0])
+            conn.execute("DELETE FROM shots WHERE shot_uuid = ?", (shot_uuid,))
+
+        if not shots_untouched:
+            for u in prior_shots:
+                if u not in incoming_uuids:
+                    _retire_shot(u)
+            # Kept shots may change shot_index. Park every remaining row far
+            # below any real index (rowid keeps them distinct) so the
+            # UNIQUE(clip_uuid, shot_index) constraint cannot trip mid-update.
+            conn.execute(
+                "UPDATE shots SET shot_index = ? - rowid WHERE clip_uuid = ?",
+                (_PARKED_SHOT_INDEX_BASE, clip_uuid),
+            )
         frame_to_shot: Dict[int, str] = {}
         subj_written = 0
         subj_skipped_human = 0
-        for entry in shot_entries:
-            if not isinstance(entry, dict):
-                continue
+        for entry, s_uuid, shot_index in shot_plan:
             start = entry.get("time_seconds_start")
             end = entry.get("time_seconds_end")
-            s_uuid = shot_uuid_for(clip_uuid, start, end)
             prior = prior_shots.get(s_uuid)
+            # Two entries sharing a shot_index: the later one wins, as the old
+            # INSERT OR REPLACE did. Only a different shot is removed.
+            for row in conn.execute(
+                "SELECT shot_uuid FROM shots WHERE clip_uuid = ? AND shot_index = ? AND shot_uuid != ?",
+                (clip_uuid, shot_index, s_uuid),
+            ).fetchall():
+                _retire_shot(str(row["shot_uuid"]))
             frame_indices = entry.get("frame_indices_used") or entry.get("frame_indices") or []
             if not isinstance(frame_indices, list):
                 frame_indices = []
@@ -479,16 +579,26 @@ def ingest_report(
             }
             conn.execute(
                 """
-                INSERT OR REPLACE INTO shots
+                INSERT INTO shots
                     (shot_uuid, clip_uuid, shot_index, time_seconds_start,
                      time_seconds_end, description, qc_flags_json,
                      frame_indices_json, extra_json, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(shot_uuid) DO UPDATE SET
+                    clip_uuid=excluded.clip_uuid,
+                    shot_index=excluded.shot_index,
+                    time_seconds_start=excluded.time_seconds_start,
+                    time_seconds_end=excluded.time_seconds_end,
+                    description=excluded.description,
+                    qc_flags_json=excluded.qc_flags_json,
+                    frame_indices_json=excluded.frame_indices_json,
+                    extra_json=excluded.extra_json,
+                    updated_at=excluded.updated_at
                 """,
                 (
                     s_uuid,
                     clip_uuid,
-                    int(entry.get("shot_index") or 0),
+                    shot_index,
                     start if isinstance(start, (int, float)) else None,
                     end if isinstance(end, (int, float)) else None,
                     entry.get("description"),
@@ -510,6 +620,16 @@ def ingest_report(
             )
             subj_written += stats["written"]
             subj_skipped_human += stats["skipped_human"]
+
+        if shots_untouched and prior_shots:
+            conn.execute("UPDATE clips SET shot_count = ? WHERE clip_uuid = ?",
+                         (len(prior_shots), clip_uuid))
+        final_uuids = {
+            str(r["shot_uuid"])
+            for r in conn.execute("SELECT shot_uuid FROM shots WHERE clip_uuid = ?", (clip_uuid,))
+        }
+        shots_kept = len(final_uuids & set(prior_shots))
+        shots_added = len(final_uuids - set(prior_shots))
 
         stats = _write_subjective(
             conn, "clip", clip_uuid, clip_subjective_fields(visual),
@@ -550,12 +670,12 @@ def ingest_report(
         # with a time-containment fallback (some commit paths don't record
         # which frame indices fed which shot).
         shot_intervals: List[Tuple[float, float, str]] = []
-        for entry in shot_entries:
+        for entry, uuid_ in zip(shot_entries, entry_uuids):
             if not isinstance(entry, dict):
                 continue
             s, e = entry.get("time_seconds_start"), entry.get("time_seconds_end")
             if isinstance(s, (int, float)) and isinstance(e, (int, float)):
-                shot_intervals.append((float(s), float(e), shot_uuid_for(clip_uuid, s, e)))
+                shot_intervals.append((float(s), float(e), str(uuid_)))
 
         def _shot_for_time(t: Any) -> Optional[str]:
             if not isinstance(t, (int, float)):
@@ -647,6 +767,12 @@ def ingest_report(
         "success": True,
         "clip_uuid": clip_uuid,
         "shot_count": len(shot_entries),
+        "shots_kept": shots_kept,
+        "shots_added": shots_added,
+        "shots_retired": len(set(prior_shots) - final_uuids),
+        "relationships_lost": relationships_lost,
+        "shots_untouched": shots_untouched,
+        "shot_uuid_collisions": shot_uuid_collisions,
         "subjective_fields_written": subj_written,
         "subjective_fields_preserved_human": subj_skipped_human,
         "transcript_words_written": words_written,
@@ -707,21 +833,88 @@ def _overlay_human_fields(conn: sqlite3.Connection, clip_uuid: str, report: Dict
     return applied
 
 
+# Every key a writer stamps when it changes a report. The newest of them is the
+# report's revision: analysis sets analyzed_at, a vision commit sets
+# vision_committed_at, deep vision and the pending sweep set theirs.
+REVISION_KEYS = ("analyzed_at", "vision_committed_at", "deep_shots_committed_at", "vision_expired_at")
+
+
+def report_revision(report: Any) -> Optional[float]:
+    """The newest change timestamp a report carries, as epoch seconds (None if none)."""
+    if not isinstance(report, dict):
+        return None
+    stamps = [_ma()._timestamp_from_analyzed_at(report.get(key)) for key in REVISION_KEYS]
+    stamps = [s for s in stamps if s is not None]
+    return max(stamps) if stamps else None
+
+
+def _sidecar_path(project_root: str, clip_dir: Any) -> Optional[str]:
+    if not clip_dir:
+        return None
+    name = os.path.basename(str(clip_dir).rstrip("/\\"))
+    return os.path.join(project_root, "clips", name, "analysis.json") if name else None
+
+
+def _iso(epoch: Optional[float]) -> Optional[str]:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch)) if epoch is not None else None
+
+
+def _newer_sidecar(project_root: str, clip_dir: Any, db_report: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """The clip's analysis.json if it is strictly newer than the DB row, with a divergence note.
+
+    The DB is written first and the sidecar second, and a failed DB write is
+    reported but not fatal, so a sidecar newer than its row means the row is
+    stale. Equal or older sidecars (the normal case) leave the DB in charge.
+    """
+    path = _sidecar_path(project_root, clip_dir)
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            sidecar = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(sidecar, dict):
+        return None
+    db_rev, side_rev = report_revision(db_report), report_revision(sidecar)
+    if side_rev is None or (db_rev is not None and side_rev <= db_rev):
+        return None
+    return sidecar, {
+        "served": "sidecar",
+        "reason": "analysis.json is newer than the database row, so a database write after "
+                  "the last analysis or vision commit probably failed. Run "
+                  "media_analysis(action='db_ingest') to bring the database up to date.",
+        "database_revision": _iso(db_rev),
+        "sidecar_revision": _iso(side_rev),
+        "sidecar_path": path,
+    }
+
+
 def export_report(project_root: str, clip_ref: Any) -> Optional[Dict[str, Any]]:
-    """Return the canonical report (blob + human overlay) or None if absent."""
+    """Return the canonical report (blob + human overlay) or None if absent.
+
+    If the clip's analysis.json is newer than its DB row, the sidecar is served
+    instead (still with the human overlay) and `_store_divergence` says so.
+    """
     try:
         conn = timeline_brain_db.connect(project_root)
         clip_uuid = resolve_clip_uuid(conn, clip_ref)
         if not clip_uuid:
             return None
         row = conn.execute(
-            "SELECT report_json FROM analysis_reports WHERE clip_uuid = ?", (clip_uuid,)
+            "SELECT r.report_json, c.clip_dir FROM analysis_reports r "
+            "LEFT JOIN clips c ON c.clip_uuid = r.clip_uuid WHERE r.clip_uuid = ?",
+            (clip_uuid,),
         ).fetchone()
         if not row:
             return None
         report = json.loads(row["report_json"])
         if not isinstance(report, dict):
             return None
+        newer = _newer_sidecar(project_root, row["clip_dir"], report)
+        if newer is not None:
+            report, divergence = newer
+            report["_store_divergence"] = divergence
         _overlay_human_fields(conn, clip_uuid, report)
         return report
     except (sqlite3.Error, ValueError, OSError) as exc:
@@ -754,6 +947,112 @@ def export_report_file(project_root: str, clip_ref: Any, path: str) -> Optional[
         return None
     _ma()._write_json(path, report)
     return path
+
+
+def human_shot_fields(conn: sqlite3.Connection, shot_uuid: Any) -> Dict[str, Any]:
+    """Current human corrections for one shot: {field_path: value}."""
+    out: Dict[str, Any] = {}
+    for row in conn.execute(
+        "SELECT field_path, value_json FROM subjective_fields WHERE entity_type = 'shot' "
+        "AND entity_uuid = ? AND superseded_at IS NULL AND source = 'human'",
+        (str(shot_uuid),),
+    ).fetchall():
+        try:
+            out[str(row["field_path"])] = json.loads(row["value_json"])
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def effective_shot_fields(conn: sqlite3.Connection, shot_row: Dict[str, Any],
+                          groups: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """A shot's machine field groups with current human corrections laid on top.
+
+    `groups` is the shot's extra_json (deep-vision groups such as `editorial`).
+    A human row at `editorial.select_potential` replaces that value; one at
+    `description` replaces the shot description. Returns (fields, human), where
+    `fields` holds the groups plus `description`, and `human` is what was applied.
+    Planners read through this so an editor's correction changes the next plan.
+    """
+    human = human_shot_fields(conn, shot_row.get("shot_uuid"))
+    fields: Dict[str, Any] = json.loads(json.dumps(groups or {}, default=str))
+    fields["description"] = shot_row.get("description")
+    for path, value in human.items():
+        parts = [p for p in path.split(".") if p]
+        if not parts:
+            continue
+        node = fields
+        for part in parts[:-1]:
+            if not isinstance(node.get(part), dict):
+                node[part] = {}
+            node = node[part]
+        node[parts[-1]] = value
+    return fields, human
+
+
+def _segment_time(seg: Dict[str, Any], key: str) -> Optional[float]:
+    value = seg.get(f"{key}_seconds") if seg.get(f"{key}_seconds") is not None else seg.get(key)
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def replace_transcript(project_root: str, clip_refs: List[Any], segments: List[Dict[str, Any]],
+                       *, source: str) -> Dict[str, Any]:
+    """Rewrite a clip's transcript_segments and transcript_words in one transaction.
+
+    The rows the tighten planners read. Segments may be report-shaped
+    (start/end) or panel-shaped (start_seconds/end_seconds); words likewise.
+    Existing words are replaced, so deleting a segment removes its words too.
+    `source` is recorded in the result ("human" for an editor's corrections).
+    """
+    with timeline_brain_db.transaction(project_root) as conn:
+        clip_uuid = next((u for u in (resolve_clip_uuid(conn, ref) for ref in clip_refs if ref) if u), None)
+        if not clip_uuid:
+            return {"success": False, "error": f"clip not found in DB: {clip_refs!r}"}
+        conn.execute("DELETE FROM transcript_segments WHERE clip_uuid = ?", (clip_uuid,))
+        conn.execute("DELETE FROM transcript_words WHERE clip_uuid = ?", (clip_uuid,))
+        report_segments: List[Dict[str, Any]] = []
+        for idx, seg in enumerate(s for s in segments if isinstance(s, dict)):
+            start, end = _segment_time(seg, "start"), _segment_time(seg, "end")
+            conn.execute(
+                "INSERT INTO transcript_segments (clip_uuid, segment_index, start_seconds, end_seconds, text, speaker_id)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (clip_uuid, idx, start, end, seg.get("text"), seg.get("speaker") or seg.get("speaker_id")),
+            )
+            words = [
+                {"word": w.get("word", w.get("text")), "start": _segment_time(w, "start"), "end": _segment_time(w, "end"),
+                 **({"probability": w["probability"]} if "probability" in w else {})}
+                for w in (seg.get("words") or []) if isinstance(w, dict)
+            ]
+            report_segments.append({"start": start, "end": end, "text": seg.get("text"), "words": words})
+        from src.utils import strata as _strata
+
+        words_written = _strata.ingest_transcript_words(conn, clip_uuid, {"segments": report_segments})
+    return {"success": True, "clip_uuid": clip_uuid, "source": source,
+            "segments_written": len(report_segments), "words_written": words_written}
+
+
+def store_divergence(project_root: str) -> List[Dict[str, Any]]:
+    """Clips whose analysis.json is newer than their DB row (a DB write failed)."""
+    out: List[Dict[str, Any]] = []
+    try:
+        conn = timeline_brain_db.connect(project_root)
+        rows = conn.execute(
+            "SELECT r.clip_uuid, r.report_json, c.clip_dir, c.clip_name FROM analysis_reports r "
+            "LEFT JOIN clips c ON c.clip_uuid = r.clip_uuid"
+        ).fetchall()
+    except (sqlite3.Error, OSError) as exc:
+        logger.debug("store_divergence could not read the DB under %s: %s", project_root, exc)
+        return out
+    for row in rows:
+        try:
+            report = json.loads(row["report_json"])
+        except (TypeError, ValueError):
+            continue
+        newer = _newer_sidecar(project_root, row["clip_dir"], report if isinstance(report, dict) else {})
+        if newer is not None:
+            out.append({"clip_uuid": row["clip_uuid"], "clip_dir": row["clip_dir"],
+                        "clip_name": row["clip_name"], **newer[1]})
+    return out
 
 
 def list_clip_rows(project_root: str) -> List[Dict[str, Any]]:

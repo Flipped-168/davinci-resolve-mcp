@@ -118,8 +118,7 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
     'media_pool_item_markers': [
         "add", "get_all", "get_by_custom_data", "update_custom_data", "get_custom_data",
         "delete_by_color", "delete_at_frame", "delete_by_custom_data", "add_flag", "get_flags",
-        "clear_flags", "get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
-        "replace_clip_preserve_sub_clip",
+        "clear_flags",
     ],
     'media_storage': [
         "get_volumes", "get_subfolders", "get_files", "reveal", "import_to_pool", "add_clip_mattes",
@@ -277,5 +276,9 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
         "probe_annotations", "normalize_marker_payload", "copy_annotations", "move_annotations",
         "sync_marker_custom_data", "clear_annotations_by_scope", "export_review_report",
         "annotation_boundary_report",
+    ],
+    'timeline_versioning': [
+        "begin_run", "end_run", "list_runs", "archive_current", "list_versions", "diff_versions",
+        "diff_timelines", "get_history", "rollback", "prune", "registry", "media_pool_changes",
     ],
 }

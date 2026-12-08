@@ -80,7 +80,9 @@ actions **above** the connection check, and every not-connected error carries an
 `offline_alternative` block naming them.
 
 - `author_offline(clips[], output_path, target?, name?, fps?, start_timecode?,
-  resolution?)` — write an importable timeline from a file-path clip plan.
+  resolution?, overwrite?)` — write an importable timeline from a file-path clip plan.
+  `output_path` must be absolute and inside an output root (see "Where tools may
+  write" in `docs/SKILL.md`); an existing file needs `overwrite=true`.
   Targets, in preference order:
   - **`drt`** (default) — Resolve-native, carries track structure. Stamped at project
     version 17 (Resolve 21.0); older builds need the advanced server's
@@ -168,9 +170,10 @@ Gotchas the live path shares:
   server to pick up the sanitize fix.
 - **`.drt` version.** For DaVinci Resolve 19.1.3, set `DbPrjVer` 17 → 16 when
   authoring a `.drt`.
-- **`project_db` patches** require the project **CLOSED** plus
-  `iConfirmProjectClosed:true`; writes auto-back-up and read-back verify. Resolve
-  caches open projects — **fully quit and relaunch** after patching.
+- **`project_db` patches** require Resolve **fully quit** (checked) plus
+  `iConfirmProjectClosed:true`; each write takes a unique Project.db snapshot
+  first and read-back verifies. Resolve caches open projects — **relaunch**
+  after patching.
 - **Deps.** `better-sqlite3` gates lineage/reverse/DB; `sharp`/ffmpeg gate frame
   compare — call the advanced `capabilities` tool.
 

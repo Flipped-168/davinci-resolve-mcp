@@ -90,6 +90,9 @@ Inside the root:
 - `offline_ref` `set`/`clear` take a required `outputPath`. To rewrite the source in place,
   pass its own path with `overwrite: true`; the source is first copied to a new
   `<file>.bak` (or `.bak.1`, `.bak.2`, ...), never over an older backup.
+- `pipeline` `dbPath` names the pipeline's own SQLite database, which every action creates or
+  reuses. It must be inside the root. An existing file is opened only if it already holds the
+  pipeline's tables, so a Resolve `Project.db` or any other SQLite file is refused unchanged.
 
 The rule applies to calls arriving through MCP, where the arguments may have been steered by
 content the agent read. Code that imports the library functions chooses its own paths.
@@ -130,6 +133,11 @@ Each dispatches on an `action`. Highlights:
   confirm_token for the batch, timeline archived first, full per-clip report to a file).
   Live-validated 2026-09-08: 878-clip conform, 254 grades carried, 0 failures.
 - **`project_read` / `project_db`** — read/patch the Resolve project DB (SQLite or Postgres).
+  Every SQLite write (`project_db`, `offline_ref` on a disk database, and the `fairlight`
+  writes) needs Resolve fully quit, which is checked in the process list, plus
+  `iConfirmProjectClosed: true`. A file without the expected Resolve table is refused
+  untouched. Each write first takes its own snapshot,
+  `Project.db.<action>-<time>-<uuid>.bak`, through SQLite's backup API, WAL included.
   For routine live subtitle preset changes use the Python server's
   `timeline_ai.set_subtitle_preset` instead: Resolve stays open and the original
   timeline is retained beside the selected revision. The full-quit requirement
@@ -234,13 +242,17 @@ status + install hints):
 | Feature | Needs | Why not bundled / Install |
 |---|---|---|
 | `audio` (split/trim/convert), conform frame ops | **ffmpeg + ffprobe on PATH** | FFmpeg binaries are **GPL** — bundling them would taint this MIT package. `brew install ffmpeg` / `apt install ffmpeg` / `choco install ffmpeg`. |
-| grading/QC catalog, `conform.verify` (frame compare) | `sharp` (optional) | native module; `npm i sharp` |
-| `pipeline` (project DB), `fairlight` live-DB path, conform lineage/reverse | `better-sqlite3` (optional) | native module; `npm i better-sqlite3`. (The `.drp`-zip Fairlight path needs none.) |
-| YAML authoring (`pipeline compile` from a YAML dir) | `js-yaml` (optional) | pure JS; `npm i js-yaml` |
+| grading/QC catalog, `conform.verify` (frame compare) | `sharp` (optional) | native module |
+| `pipeline` (project DB), `project_db`/`fairlight` live-DB paths, conform lineage/reverse | `better-sqlite3` (optional) | native module. Project.db patching also runs on Node 22.16+ through `node:sqlite`; the `.drp`-zip Fairlight path needs neither. |
+| YAML authoring (`pipeline compile` from a YAML dir) | `js-yaml` (optional) | pure JS |
+| Postgres project libraries (lineage ingest, reversed-clip, `offline_ref`) | `pg` (optional) | pure JS |
 | `editorial` AAF offline preview (`parse_interchange` format `aaf`, `list_sequences` on `.aaf`) | **Python 3 + `pyaaf2`** | AAF is binary; no trustworthy pure-JS reader. The server shells out to `aaf_probe.py` (pure-Python `aaf2`). `pip install pyaaf2`. Without it, AAF **honest-refuses** with a convert-upstream hint (EDL/OTIO/`.drt` need nothing). Live AAF import is on the Python `davinci-resolve` MCP (Resolve reads AAF natively). |
 
-Missing features fail with a clear, actionable message rather than crashing; the server logs a one-line
-"needs setup" summary to stderr at startup.
+The managed install (`davinci-resolve-mcp setup`) leaves optional dependencies out, so a native build
+failure cannot break it. A feature that needs one refuses with the exact command that installs it where
+this server loads it from, `npm install --no-save --prefix "<package dir>" "<name>@<range>"`. The
+`capabilities` tool lists the same command for each, plus `install_all_optional` for all four. The server
+logs a one-line "needs setup" summary to stderr at startup.
 
 > **Choosing binaries is the operator's job, not the caller's.** A tool call cannot name the program
 > the server runs: an argument such as `ffmpegPath`, `ffprobe`, `pgDumpPath`, `findPath` or `python`

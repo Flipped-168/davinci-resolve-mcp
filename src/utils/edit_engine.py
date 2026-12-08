@@ -7,8 +7,10 @@ server.py behind the confirm-token gate and the destructive hook, which
 supplies versioning + brain_edits for free.
 
 Plans persist under ``memory/edit_plans/<plan_id>.json`` with a content
-fingerprint; execution revalidates the fingerprint so a stale plan cannot
-run against a changed project.
+fingerprint. Execution revalidates it, which proves the plan file was not
+altered after it was saved. It does NOT prove the project is unchanged since
+planning: a plan can still run against a timeline that was edited after it
+was made.
 
 Loops:
 - E1 selects  — rank shots by select potential / best moments (deep-tier
@@ -230,14 +232,15 @@ def plan_selects(
         end = shot.get("time_seconds_end")
         if start is None or end is None or float(end) - float(start) < 0.4:
             continue
-        groups = _shot_groups(shot)
+        groups, human = analysis_store.effective_shot_fields(conn, shot, _shot_groups(shot))
         editorial = groups.get("editorial") if isinstance(groups.get("editorial"), dict) else {}
         select_potential = str(editorial.get("select_potential") or "").lower()
         best_moment = editorial.get("best_moment") if isinstance(editorial.get("best_moment"), dict) else None
         rank = _SELECT_RANK.get(select_potential, 0)
         evidence: List[str] = []
         if rank:
-            evidence.append(f"editorial.select_potential={select_potential} (deep vision)")
+            origin = "human correction" if "editorial.select_potential" in human else "deep vision"
+            evidence.append(f"editorial.select_potential={select_potential} ({origin})")
         if best_moment:
             evidence.append(f"best_moment at {best_moment.get('time_seconds')}s: {best_moment.get('why')}")
         if rank == 0:
@@ -272,7 +275,8 @@ def plan_selects(
             "duration_seconds": round(float(end) - float(start), 3),
             "fps": _clip_fps(clip),
             "rank": rank,
-            "description": shot.get("description"),
+            "description": groups.get("description"),
+            **({"human_corrected": sorted(human)} if human else {}),
             "rationale": "; ".join(evidence) or "shot present in analysis",
             "_order": (clip_order[str(shot["clip_uuid"])], int(shot["shot_index"])),
         })

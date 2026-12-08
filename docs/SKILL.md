@@ -327,7 +327,8 @@ Example trace shape returned by `resolve_control(action="get_execution_trace")`:
   Writes a Markdown or JSON audit report for a trace. The default destination is
   `logs/execution-reports/<execution_id>.md`; pass `format: "json"` for
   structured output, `include_steps: false` for a shorter summary, or
-  `overwrite: true` to replace an existing report.
+  `overwrite: true` to replace an existing report. A caller-named `path` must
+  be inside an output root (see "Where tools may write").
 - **`clear_executions(dry_run?)`**: Clears the in-memory execution trace buffer.
 - **`inspect_operation(tool?, target_action?, target_params?)`**: Evaluates operation risk
   level (`low`, `medium`, `high`, `critical`), destructive potential, confirmation
@@ -456,10 +457,16 @@ Operating rules an agent must know:
   Layout is topology-aware (rank by RGB wiring, branches stacked into lanes at
   `spacingY`, key links untouched); the lane pitch is NOT measured against native
   Cleanup on a mixer graph yet — the x row is.
-- **project_db patches** require the project CLOSED in Resolve plus
-  `iConfirmProjectClosed:true`; every write auto-backs-up and read-back
-  verifies. Resolve caches open projects in memory: after patching, fully QUIT
-  and relaunch Resolve or the patch will not be visible.
+- **Project.db patches** (`project_db`, `offline_ref` on a disk database, and the
+  `fairlight` writes `expand_buses`, `import_template`, `restore`) need Resolve
+  fully QUIT, which the server checks in the process list, plus
+  `iConfirmProjectClosed:true`. A file without the expected Resolve table is
+  refused untouched. Each write first takes its own snapshot,
+  `Project.db.<action>-<time>-<uuid>.bak`, through SQLite's backup API (WAL
+  included, never over an older one), and read-back verifies. Fairlight
+  `restore` reads only a `.blob` that `backup` wrote. Resolve caches open
+  projects in memory: relaunch Resolve after patching or the patch will not be
+  visible.
 - **Live subtitle effects**: use `timeline_ai.set_subtitle_preset` with Resolve
   open. `timeline_ai.list_title_presets` discovers installed title/subtitle names
   and full IDs. `preset` accepts a bundled or installed subtitle preset; omit it
@@ -510,8 +517,11 @@ Operating rules an agent must know:
 - **Guards are load-bearing.** Advanced tools refuse rather than fabricate
   (silent-lie guards): a thrown "refused" error usually means wrong input space,
   log-encoded frames, or missing media — read the message before retrying.
-  Optional native deps (`better-sqlite3`, `sharp`, ffmpeg) gate some actions;
-  call the advanced `capabilities` tool for live status and install hints.
+  Optional deps (`sharp`, `better-sqlite3`, `js-yaml`, `pg`, plus ffmpeg on
+  PATH) gate some actions, and the managed install leaves the npm ones out. A
+  refusal names the exact install command; the advanced `capabilities` tool and
+  `setup(action='schema')` → `advanced_optional_dependencies` list each one
+  with what it enables and that command.
 
 Per-domain depth for both servers lives in the kernels (`docs/kernels/`), each of
 which carries an "Advanced (offline) server" section where an offline counterpart
@@ -885,6 +895,22 @@ Resolve is unreachable, and `offline_fallback_capabilities` reports whether it c
 not-connected error carries an `offline_alternative` block naming it. Authoring a file
 does not complete a failed live operation — the timeline is not in a project until it is
 imported. See `docs/kernels/timeline-conform-interchange-kernel.md`.
+
+**Where tools may write** — a caller-named output path on `timeline.author_offline`
+(`output_path`), `media_analysis.mix_plan` (`output_path`), `media_analysis.grade_loop`
+(`output_dir`), `media_pool_item.extract_frames` (`output_dir`),
+`resolve_control.export_execution_report` (`path`) and
+`fusion_comp.group_settings_splice_inputs` (`dest_path`) must be absolute and resolve
+inside an output root. By default the roots are the system temp directory, `/tmp`, and the `outputs`
+folder in the analysis root (not the analysis root itself). `DAVINCI_RESOLVE_MCP_OUTPUT_DIR`
+(path-separator delimited) replaces them. Symlink escapes are refused. An existing file
+is replaced only with `overwrite=true`, and never if it has a second hard link. Files are
+written beside the destination and moved into place. `grade_loop` and `extract_frames`
+write into a new subfolder of `output_dir`. The correction actions
+(`update_shot_field`, `update_clip_field`, `get_field_history`, `revert_field`,
+`list_corrections`) take a `clip_dir` only if it is a directory directly inside the
+project's `clips/` folder, given as a path or by name. Leaving the path out keeps the default location. A refusal is
+`OUTPUT_PATH_REFUSED`.
 
 **Offline audio and image QC on `media_analysis`** — no Resolve connection required:
 `measure_loudness`, `mix_plan` / `mix_plan_capabilities` (dialogue-anchored rough mix
@@ -1325,8 +1351,18 @@ vision_token})` per clip to merge the visual report, rebuild Media Pool clip
 markers, and publish vision-dependent metadata to Resolve. Each Resolve shot
 marker inherits its description from `shot_descriptions[shot_index]`; missing
 entries fall back to an in-range `analysis_keyframe` and finally to a
-clip-summary-tagged fallback — never to a neighbour shot's description. The manifest exposes
-`vision_pending=True` and `pending_action` so callers know what is incomplete.
+clip-summary-tagged fallback — never to a neighbour shot's description. Pass the
+payload's `vision_token`: a wrong token, or one from an older analysis of the clip,
+is refused (`VISION_TOKEN_MISMATCH`). Omitting it while the clip waits for vision
+warns now and will be refused from the next release unless `force=true`. A commit
+leaves a `vision_receipt`; replaying the same token with the same visual returns
+it (`replayed: true`) without writing or publishing again, and the same token with
+a different visual is refused (`VISION_TOKEN_CONSUMED`). If the brain-DB write
+fails, the result carries `db_ingest.ok: false` and a warning; readers then serve
+the newer `analysis.json` and mark it `_store_divergence`, and `coverage_report`
+lists such clips under `store_divergence` until `db_ingest` repairs them. The
+manifest exposes `vision_pending=True` and `pending_action` so callers know what
+is incomplete.
 Pass `include_visuals=false`, `include_transcription=false`,
 `publish_metadata=false`, or `timed_markers=no` to opt out. Agents must not add
 those opt-out flags preemptively; use them only when requested or when a target
@@ -1376,15 +1412,21 @@ tighten, swap.
 Every loop is plan → confirm → execute. plan_* actions are dry-run by
 construction: they query the DB-canonical analysis store and return a
 per-decision rationale plus a stored `plan_id` (plans persist under
-`memory/edit_plans/` with a content fingerprint, so a stale plan cannot run
-against a changed project). execute_* actions require a `confirm_token`, run
-under the version-on-mutate hook, and return before/after duration and
-clip-count readback plus `brain_edits` rationale rows.
+`memory/edit_plans/` with a content fingerprint, which proves the plan file
+was not altered; it does not detect a project changed since planning).
+execute_* actions require a `confirm_token` and return before/after duration
+and clip-count readback plus `brain_edits` rationale rows. execute_selects,
+execute_tighten and execute_silence_ripple build a NEW timeline and archive
+nothing; execute_swap edits the plan's timeline in place and archives the
+timeline that is current at confirm time, so make the plan's timeline current
+first.
 
 - `plan_selects(min_select_potential?, max_duration_seconds?, max_shots?,
   timeline_name?, analysis_root?)` — ranks shots by deep-tier
   `editorial.select_potential` / best moments (clip-level fallback for
-  standard-analyzed clips), story-spine order.
+  standard-analyzed clips), story-spine order. A current human correction to
+  `editorial.select_potential` or `description` replaces the machine value;
+  the rationale says `(human correction)` and the shot lists `human_corrected`.
   `execute_selects(plan_id)` creates a NEW selects timeline from the plan's
   per-shot source ranges — additive; nothing existing is touched.
 - `plan_tighten(timeline_name?, target_ratio?, min_pause_seconds?,
@@ -1614,10 +1656,14 @@ through chat with the confirm-token gate.
 
 **`timeline_versioning`** — Version-on-mutate, archive, rollback, brain-edit history (C6).
 
-Every destructive timeline op (compound, captions, ripple delete, gap close,
-retime, marker batch, track add/delete, take swaps, color grade, etc.) auto-
-archives the working timeline to the `Archive` bin under an `analysis_run_id`
-before the mutation runs. This tool surfaces and controls that history.
+A destructive timeline op (compound, captions, ripple delete, gap close,
+retime, marker batch, track add/delete, take swaps, color grade, etc.) archives
+the current timeline to the `Archive` bin under an `analysis_run_id` before the
+mutation runs. Actions that build a new timeline and leave the current one
+unchanged (`timeline.duplicate`, `edit_engine` execute_selects /
+execute_tighten / execute_silence_ripple) and plan-only dry runs skip the
+archive; each response's `_versioning` block says whether a version was made.
+This tool surfaces and controls that history.
 
 Key actions:
 - `begin_run(label?, initiator?, analysis_run_id?)` — open a multi-step run.
@@ -1660,10 +1706,14 @@ Key actions:
 - `registry()` — cross-project brain-edits registry that lives at the analysis
   base root (one level above each project_root). Mirrors `analysis_registry.json`.
 
-**Strict mode** — `timeline.delete_timelines`, `timeline.delete_track`, and
+**Strict mode** — `timeline.delete_track` and
 `timeline.delete_clips(ripple=True)` REFUSE to run when the pre-mutation
 archive can't be created. Pass `strict=true` on any destructive op to opt in.
 This prevents catastrophic ops from proceeding when versioning is broken.
+`media_pool.delete_timelines` is confirm-token gated but not strict. Other
+destructive ops still run when the archive fails, and their `_versioning`
+block says `archived: false` with `archive_error`. No destructive timeline op
+runs while the current timeline is an `_archived_vNN` copy.
 
 **Action filtering** — `timeline_item.set_property(key='Notes')` and
 `timeline.set_clip_property(key='Notes'|'Comments')` bypass versioning because
@@ -1744,8 +1794,9 @@ the live timeline (using the metric vocabulary in `brain_edits.py`) and writes
 them to the `brain_edits` row. Without these, the edit is still logged but with
 null metric — gives history without requiring deliberate intent.
 
-Supported metrics: `duration_seconds`, `avg_performance_score`, `clip_count`,
-`gap_count`, `total_gap_seconds`, `redundancy_score`.
+Metrics captured live (`METRIC_CAPTURERS` in `brain_edits.py`):
+`clip_count`, `duration_seconds`, `gap_count`, `total_gap_seconds`. Any other
+metric name is recorded with null before/after values.
 
 **`timeline`** — Timeline operations: tracks, clips, import/export, generators.
 
@@ -1978,7 +2029,7 @@ Key actions: `capture(timecode?|frame?, quality?, max_width?, format?, timeline_
 Returns MCP image content, so a multimodal assistant can look at what Resolve is
 rendering — grade, Fusion, titles, transitions — rather than inferring it from
 metadata. (For the raw camera file instead, use
-`media_analysis(action="extract_frames")`.)
+`media_pool_item(action="extract_frames")`.)
 
 - `quality="frame"` (default) exports exactly that frame with
   `Project.ExportCurrentFrameAsStill`: frame-accurate, full resolution, about
@@ -2242,7 +2293,7 @@ Key actions:
   `input_name`, `expression`
 - `group_settings_export(group_name, path, include_advisory?)` — write a
   `GroupOperator` to disk and return a parsed published-input summary
-- `group_settings_splice_inputs(source_path, template_path, dest_path?, source_group_name?, template_group_name?)` —
+- `group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?)` —
   replace one `.setting` file's `Inputs = ordered() { ... }` block with the
   matching block from another, preserving inner tools and outer structure;
   balanced-brace parser handles nested `UserControls`

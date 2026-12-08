@@ -2695,16 +2695,29 @@ def _release_session_root(manifest: Dict[str, Any], project_root: str,
 def _ingest_report_into_db(project_root: str, report: Dict[str, Any], clip_dir: Optional[str]) -> Dict[str, Any]:
     """C1 — write a report into the DB-canonical store (rows in a transaction).
 
-    Best-effort by design: a DB failure must never break the analysis run,
-    because the JSON export still lands on disk and every reader falls back
-    to it. The failure is surfaced in the result for the caller to report.
+    A DB failure does not break the analysis run: the JSON export still lands
+    on disk, and readers serve it when it is newer than the DB row
+    (analysis_store.export_report). The failure is returned, never dropped:
+    every result carries `ok`, and callers put it in their response.
     """
     try:
         from src.utils import analysis_store
 
-        return analysis_store.ingest_report(project_root, report, clip_dir=clip_dir)
+        result = analysis_store.ingest_report(project_root, report, clip_dir=clip_dir)
     except Exception as exc:  # noqa: BLE001 — DB trouble must not kill analysis
-        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+        result = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+    result["ok"] = bool(result.get("success"))
+    return result
+
+
+def _db_ingest_summary(db_ingest: Dict[str, Any]) -> Dict[str, Any]:
+    """The part of an ingest result a response carries: ok, and the error if not."""
+    summary: Dict[str, Any] = {"ok": bool(db_ingest.get("ok", db_ingest.get("success")))}
+    if not summary["ok"]:
+        summary["error"] = db_ingest.get("error") or "database ingest failed"
+        summary["effect"] = ("analysis.json was written; readers serve it because it is newer than "
+                             "the database row. Run media_analysis(action='db_ingest') to repair the database.")
+    return summary
 
 
 def _fraction_to_float(value: Any) -> Optional[float]:
@@ -5867,6 +5880,7 @@ async def execute_plan_async(
                     reused_report,
                     os.path.dirname(artifacts["analysis_json"]),
                 )
+                clip_result["db_ingest"] = _db_ingest_summary(db_ingest)
                 if not db_ingest.get("success"):
                     clip_result["db_ingest_error"] = db_ingest.get("error")
                 if os.path.normpath(artifacts["analysis_json"]) != os.path.normpath(existing_report["path"]):
@@ -5988,6 +6002,7 @@ async def execute_plan_async(
             analysis,
             os.path.dirname(artifacts["analysis_json"]),
         )
+        clip_result["db_ingest"] = _db_ingest_summary(db_ingest)
         if not db_ingest.get("success"):
             clip_result["db_ingest_error"] = db_ingest.get("error")
         _write_json(artifacts["analysis_json"], analysis)
@@ -6021,6 +6036,15 @@ async def execute_plan_async(
         1 for row in manifest["clips"] if row.get("vision_status") == "pending_host_analysis"
     )
     manifest["vision_pending"] = bool(manifest["vision_pending_clip_count"])
+    db_failures = [row.get("clip_id") or row.get("clip_name") for row in manifest["clips"]
+                   if (row.get("db_ingest") or {}).get("ok") is False]
+    if db_failures:
+        # Not a clip failure: analysis.json landed and readers serve it. Said
+        # at the top level so a caller reading only `success` still sees it.
+        manifest["db_ingest_failed_clips"] = db_failures
+        manifest.setdefault("warnings", []).append(
+            f"The database ingest failed for {len(db_failures)} clip(s); their analysis.json files are "
+            "served instead. Run media_analysis(action='db_ingest') to repair the database.")
     manifest["success"] = manifest["failed_clip_count"] == 0
     # D3 — partial-success preservation. When some clips succeeded and others
     # failed, surface explicit completed/failed clip-id lists so callers can
@@ -6477,8 +6501,15 @@ def commit_visual_analysis(
     clip_dir: Optional[str] = None,
     vision_token: Optional[str] = None,
     options: Optional[Dict[str, Any]] = None,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """Merge host-chat visual analysis into an already-persisted clip report.
+
+    Token rules: a report waiting for vision carries a vision_token, and the
+    commit must present it (`force=True` overrides a missing token, never a
+    wrong one). A commit records a `vision_receipt`; replaying the same token
+    with the same visual returns that receipt and writes nothing, and the same
+    token with a different visual is refused as already used.
 
     Reads analysis.json under <project_root>/clips/<clip_dir>/, validates the
     optional vision_token against the stored deferred payload, normalizes the
@@ -6504,13 +6535,42 @@ def commit_visual_analysis(
 
     existing_vision = report.get("visual") if isinstance(report.get("visual"), dict) else {}
     stored_token = existing_vision.get("vision_token") or report.get("vision_token")
-    if vision_token and stored_token and str(vision_token) != str(stored_token):
+    receipt = report.get("vision_receipt") if isinstance(report.get("vision_receipt"), dict) else None
+    visual_sha256 = hashlib.sha256(
+        json.dumps(visual, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    if vision_token and not stored_token and receipt and str(receipt.get("vision_token")) == str(vision_token):
+        if receipt.get("visual_sha256") == visual_sha256:
+            return {
+                "success": True,
+                "replayed": True,
+                "note": "This vision result was already committed with this token; nothing was written again.",
+                "vision_receipt": receipt,
+                "analysis_json": analysis_json_path,
+                "clip_dir": clip_dir_path,
+                "record": report.get("clip") or {},
+            }
         return {
             "success": False,
+            "code": "VISION_TOKEN_CONSUMED",
+            "error": "vision_token was already used to commit a different visual result. Run analyze again "
+                     "for a new deferred payload, or commit with that payload's token.",
+            "vision_receipt": receipt,
+        }
+    if vision_token and (stored_token or receipt) and str(vision_token) != str(stored_token or receipt.get("vision_token")):
+        return {
+            "success": False,
+            "code": "VISION_TOKEN_MISMATCH",
             "error": "vision_token mismatch; the analysis report has been re-analyzed since the deferred payload was issued.",
             "expected_vision_token": stored_token,
             "received_vision_token": vision_token,
         }
+    token_warnings: List[str] = []
+    if stored_token and not vision_token and not force:
+        # Warned for one release, then refused (VISION_TOKEN_REQUIRED) unless force=true.
+        token_warnings.append(
+            "commit_vision without vision_token is deprecated: this clip is waiting for vision under a "
+            "specific deferred payload, and the next release will refuse a commit without its token "
+            "(pass vision_token from that payload, or force=true).")
 
     record = report.get("clip") or {}
     normalized_visual, normalize_err = _normalize_host_chat_visual(visual, fallback_record=record)
@@ -6567,6 +6627,13 @@ def commit_visual_analysis(
     report.pop("vision_status", None)
     report.pop("vision_token", None)
     report["vision_committed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    report["vision_receipt"] = {
+        "vision_token": str(vision_token or stored_token) if (vision_token or stored_token) else None,
+        "visual_sha256": visual_sha256,
+        "committed_at": report["vision_committed_at"],
+        "forced": bool(force and stored_token and not vision_token),
+        "tokenless": bool(stored_token and not vision_token and not force),
+    }
     # C1 — DB rows first (canonical), then the derived JSON export.
     db_ingest = _ingest_report_into_db(root, report, clip_dir_path)
     _write_json(analysis_json_path, report)
@@ -6609,7 +6676,13 @@ def commit_visual_analysis(
         "index": index_status_info,
         "analysis_registry": registry_status,
         "corrections": corrections_metrics,
-        "db_ingest": db_ingest,
+        "vision_receipt": report["vision_receipt"],
+        "db_ingest": {**db_ingest, **_db_ingest_summary(db_ingest)},
+        **({"warnings": token_warnings + ([f"Database ingest failed: {db_ingest.get('error')}. The vision result is "
+                                            "saved in analysis.json and readers serve it; run "
+                                            "media_analysis(action='db_ingest') to repair the database."]
+                                           if not db_ingest.get("ok") else [])}
+           if (token_warnings or not db_ingest.get("ok")) else {}),
     })
 
 
@@ -7046,6 +7119,14 @@ def build_coverage_report(
             "recommended_action": recommended_action,
         })
 
+    divergent: List[Dict[str, Any]] = []
+    if plan.get("output_root"):
+        try:
+            from src.utils import analysis_store as _store
+
+            divergent = _store.store_divergence(plan["output_root"])
+        except Exception:  # noqa: BLE001 — a pure read must not fail on the DB
+            divergent = []
     total = len(coverage_clips)
     summary = {
         "clips_total": total,
@@ -7054,6 +7135,7 @@ def build_coverage_report(
         "clips_stale": summary_counts["stale"],
         "clips_reuse_blocked": summary_counts["reuse_blocked"],
         "clips_needs_higher_trust": summary_counts["needs_higher_trust"],
+        "clips_store_divergent": len(divergent),
         "coverage_percent": (summary_counts["analyzed"] / total * 100.0) if total else 0.0,
         "layer_coverage": layer_coverage,
         "source_trust_distribution": source_trust_dist,
@@ -7067,6 +7149,7 @@ def build_coverage_report(
         "evidence_base": _coverage_evidence_line(summary),
         "summary": summary,
         "clips": coverage_clips,
+        "store_divergence": divergent,
         "output_root": plan.get("output_root"),
         "reuse_project_roots": plan.get("reuse_project_roots"),
         "related_project_roots": plan.get("related_project_roots"),

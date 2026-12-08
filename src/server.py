@@ -417,7 +417,23 @@ mcp.tool = _tool_with_default_annotations
 @mcp.prompt()
 def davinci_resolve_workflow() -> str:
     """Recommended agent workflow for this DaVinci Resolve MCP server."""
-    return """Use this DaVinci Resolve MCP server as a guarded post-production control surface.
+    return _WORKFLOW_PROMPT_TEMPLATE.format(**_workflow_prompt_facts())
+
+
+def _workflow_prompt_facts() -> Dict[str, str]:
+    """Lists in the workflow prompt, read from the code that enforces them."""
+    def tick(names):
+        return ", ".join(f"`{n}`" for n in names)
+    strict = sorted(f"{t}.{a}" for t, a in _destructive_hook.STRICT_DEFAULT_ACTIONS)
+    strict.append("timeline.delete_clips(ripple=True)")
+    return {
+        "non_mutating": tick(sorted(f"{t}.{a}" for t, a in _destructive_hook.NON_MUTATING_TIMELINE_ACTIONS)),
+        "metrics": tick(sorted(_brain_edits.METRIC_CAPTURERS)),
+        "strict": tick(strict),
+    }
+
+
+_WORKFLOW_PROMPT_TEMPLATE = """Use this DaVinci Resolve MCP server as a guarded post-production control surface.
 
 Core pattern:
 - Prefer the 37 compound tools and their action names over raw scripting.
@@ -444,10 +460,10 @@ High-value workflows:
 - Extension authoring: use script_plugin.extension_boundary_report and safe_install_extension/safe_remove_extension. Respect refresh/restart requirements.
 
 Editorial improvements + versioning (C6 — always on for destructive timeline ops):
-- Every destructive timeline op (compound, captions, ripple delete, gap close, retime, marker batch, take swap, color grade, etc.) auto-archives the working timeline to the `Archive` bin BEFORE the mutation runs. You don't need to call archive yourself.
+- A destructive timeline op (compound, captions, ripple delete, gap close, retime, marker batch, take swap, color grade, etc.) archives the CURRENT timeline to the `Archive` bin BEFORE the mutation runs. You don't need to call archive yourself. Actions that build a new timeline and leave the current one unchanged ({non_mutating}) and plan-only dry runs skip the archive. The response's `_versioning` block says what happened: `archived`, and when it is false, `skipped_reason` and `archive_error`. If the archive fails, non-strict actions still run and say so; nothing runs while the current timeline is an `_archived_vNN` copy.
 - For multi-step editorial operations, call `timeline_versioning(action="begin_run", label="<short description>", initiator="brain.chat")` first. Every subsequent destructive call within that run will reuse the same `analysis_run_id` and produce ONE archived predecessor, not N. Pair with `timeline_versioning(action="end_run")` to write a cumulative per-metric summary.
-- When you're making a deliberate edit you can measure, pass `metric`, `direction`, and `rationale` in the action params. The hook captures the live `before_value` and `after_value` from the timeline and writes a `brain_edits` row with the delta — that's the measurement substrate for tuning. Supported metrics: `duration_seconds`, `avg_performance_score`, `clip_count`, `gap_count`, `total_gap_seconds`, `redundancy_score`. `direction` is `increase` | `decrease` | `target_value`.
-- For catastrophic ops (`timeline.delete_timelines`, `timeline.delete_track`, `timeline.delete_clips(ripple=True)`), strict mode is on by default — the call REFUSES to run if the pre-mutation archive can't be created. Pass `strict=true` on any destructive op to opt in to the same protection.
+- When you're making a deliberate edit you can measure, pass `metric`, `direction`, and `rationale` in the action params. The hook captures the live `before_value` and `after_value` from the timeline and writes a `brain_edits` row with the delta — that's the measurement substrate for tuning. Metrics captured live: {metrics}. Any other metric name is recorded without before/after values. `direction` is `increase` | `decrease` | `target_value`.
+- Strict actions REFUSE to run if the pre-mutation archive can't be created: {strict}. Pass `strict=true` on any destructive op to opt in to the same protection. `media_pool.delete_timelines` is confirm-token gated but not strict.
 - Read-only inspection (list, get_current, get_property, etc.) bypasses versioning entirely — no setup needed.
 - Inspect history via `timeline_versioning(action="get_history", timeline_name=…)`, `list_versions`, `diff_versions(from_version, to_version)`, or `list_runs`. Roll back via `timeline_versioning(action="rollback", timeline_name=…, version=…)`.
 
@@ -634,7 +650,7 @@ def prep_color_handoff(output_dir: str = "") -> str:
     return f"""Prepare a color/online handoff packet.
 
 1. Call media_analysis(action="summarize") and capture provenance.source_reports.
-2. Call render(action="list_render_presets") and timeline(action="probe_timeline_structure").
+2. Call render(action="list_presets") and timeline(action="probe_timeline_structure").
 3. Call timeline_versioning(action="list_versions") for the current timeline.
 4. Write a handoff manifest to: {target_dir}/handoff_<timestamp>.json containing:
    - provenance source_reports list (clip signatures + paths)
@@ -1482,6 +1498,19 @@ def _resolve_safe_dir(path):
     if _is_sandbox:
         return os.path.join(os.path.expanduser("~"), "Documents", "resolve-stills")
     return path
+
+def _output_path_refused(exc: Exception) -> Dict[str, Any]:
+    """The error a tool returns when a caller-named output path is refused."""
+    from src.utils import output_paths as _output_paths
+
+    return _err(str(exc), code="OUTPUT_PATH_REFUSED", category="invalid_input", retryable=False,
+                remediation=(
+                    "Name a path inside an output root (the system temp directory or the "
+                    f"analysis root by default; set {_output_paths.OUTPUT_ROOT_ENV} to allow "
+                    "others), or omit it to use the default location. Pass overwrite=true "
+                    "to replace an existing file."
+                ))
+
 
 #: Prefix of the private per-call directory `gallery_stills(grab_and_export)`
 #: exports into. Named so that the only thing this server ever deletes is a
@@ -10758,16 +10787,28 @@ def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
         return _err("extract_frames requires 'timestamps' (a non-empty list of seconds)")
     if not shutil.which("ffmpeg"):
         return _err("ffmpeg not found on PATH")
-    out_dir = p.get("output_dir") or tempfile.mkdtemp(prefix="mcp_frames_")
+    from src.utils import output_paths as _output_paths
+
+    requested_dir = p.get("output_dir") or p.get("outputDir")
     # Each frame path is ffmpeg's bare output operand, so a directory starting
     # with "-" would make it an option (#350).
-    refused = option_like_path_error(out_dir, "output_dir")
+    refused = option_like_path_error(requested_dir, "output_dir") if requested_dir else None
     if refused:
         return _err(refused, code=OPTION_LIKE_PATH_REFUSED, category="invalid_input", retryable=False)
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-    except OSError as exc:
-        return _err(f"Could not create output_dir: {exc}")
+    if requested_dir:
+        # A caller-named directory must sit inside an output root, and the
+        # frames go into a fresh directory inside it: ffmpeg runs with -y, so
+        # writing frame_0000.jpg straight into the caller's directory would
+        # replace whatever file of that name is already there.
+        try:
+            parent = _output_paths.confine_output_path(requested_dir, field="output_dir", kind="dir")
+            out_dir = _output_paths.fresh_output_dir(parent, prefix="mcp_frames_")
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
+        except OSError as exc:
+            return _err(f"Could not create output_dir: {exc}")
+    else:
+        out_dir = tempfile.mkdtemp(prefix="mcp_frames_")
     paths, errors = [], []
     for i, ts in enumerate(timestamps):
         out_path = os.path.join(out_dir, f"frame_{i:04d}.jpg")
@@ -19114,13 +19155,21 @@ def _setup_clear_defaults(keys: Any, dry_run: bool) -> Dict[str, Any]:
     return _ok(**result)
 
 
+def _advanced_optional_report() -> Dict[str, Any]:
+    try:
+        from src.utils import advanced_optional as _advanced_optional_mod
+        return _advanced_optional_mod.report()
+    except Exception as exc:  # orientation must not fail on a probe
+        return {"present": None, "error": str(exc)}
+
+
 @mcp.tool()
 @_guard_missing_params
 def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Configure MCP conversational defaults and setup preferences.
 
     Actions:
-      schema() -> {defaults, actions}
+      schema() -> {defaults, actions, advanced_optional_dependencies}
       get_defaults() -> {defaults}
       set_defaults(defaults?|media_analysis?|updates?|destructive?|dry_run?) -> {defaults, changes}
       clear_defaults(keys?, dry_run?) -> {defaults, cleared}
@@ -19145,6 +19194,10 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                     "where the reasoning and the measured numbers live."
                 ),
             },
+            # The managed install leaves the advanced server's optional npm
+            # dependencies out. Name what each turns on and the one command
+            # that adds it, so a refusal is never a dead end.
+            "advanced_optional_dependencies": _advanced_optional_report(),
             "defaults": {
                 "media_analysis.timed_markers_default": {
                     "description": "Default answer for writing source-time analysis notes as Media Pool clip markers.",
@@ -19761,11 +19814,19 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         report_format = p.get("format") or p.get("report_format") or "markdown"
         include_steps = _setup_bool(p.get("include_steps", p.get("includeSteps")), True)
         overwrite = _setup_bool(p.get("overwrite"), False)
+        from src.utils import output_paths as _output_paths
+
+        try:
+            report_path = _output_paths.confine_optional_output_path(
+                p.get("path") or p.get("output_path") or p.get("outputPath"),
+                field="path", overwrite=overwrite)
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
         try:
             res = _execution_trace.export_execution_report(
                 execution_id=exec_id,
                 report_format=report_format,
-                output_path=p.get("path") or p.get("output_path") or p.get("outputPath"),
+                output_path=report_path,
                 overwrite=overwrite,
                 include_steps=include_steps,
             )
@@ -20085,13 +20146,30 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
 
 
 def _v2_corrections_path_for_clip(project_root: str, clip_dir: Optional[str], clip_id: Optional[str]) -> Optional[str]:
-    """Find the corrections.json path for a clip. Returns None if clip_dir can't be resolved."""
-    if clip_dir and os.path.isabs(clip_dir):
-        return os.path.join(clip_dir, "corrections.json")
+    """Find the corrections.json path for a clip. Returns None if clip_dir can't be resolved.
+
+    A caller-named clip_dir must be one of the project's clip directories: an
+    absolute path that resolves inside <project_root>/clips, or the name of a
+    directory there. Anything else raises OutputPathRefused, because the
+    corrections file is written into it.
+    """
+    clips_root = os.path.join(project_root, "clips")
+    if clip_dir:
+        from src.utils import output_paths as _output_paths
+
+        text = str(clip_dir)
+        real_root = os.path.realpath(clips_root)
+        if "\0" in text:
+            raise _output_paths.OutputPathRefused(f"clip_dir {text!r} refused: it contains a NUL byte")
+        candidate = text if os.path.isabs(text) else os.path.join(clips_root, text)
+        real_dir = os.path.realpath(candidate)
+        if os.path.dirname(real_dir) != real_root:
+            raise _output_paths.OutputPathRefused(
+                f"clip_dir {text!r} refused: it must be a directory directly inside {real_root}")
+        return os.path.join(real_dir, "corrections.json")
     # Walk clips/ to find a directory containing analysis.json with this clip_id
     if not clip_id:
         return None
-    clips_root = os.path.join(project_root, "clips")
     if not os.path.isdir(clips_root):
         return None
     for entry in os.listdir(clips_root):
@@ -20134,12 +20212,12 @@ def _v2_read_corrections(path: str, *, strict: bool = False) -> Dict[str, Any]:
 
 
 def _v2_write_corrections(path: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    from src.utils import output_paths as _output_paths
+
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp_path = path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True, default=str)
-        os.replace(tmp_path, path)
+        with _output_paths.write_atomically(path) as staging:
+            with open(staging, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, sort_keys=True, default=str)
         return {"success": True, "path": path}
     except OSError as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -20175,7 +20253,7 @@ def _v2_update_field(project_root: str, p: Dict[str, Any], *, entity_type: str) 
 
     path = _v2_corrections_path_for_clip(project_root, clip_dir, clip_id)
     if not path:
-        return _err(f"Could not locate clip directory for clip_id={clip_id} under {project_root}/clips/. Pass clip_dir explicitly if the clip directory is non-standard.")
+        return _err(f"Could not locate clip directory for clip_id={clip_id} under {project_root}/clips/. Pass clip_dir (the name of a directory there) explicitly.")
 
     try:
         data = _v2_read_corrections(path, strict=True)
@@ -24946,6 +25024,43 @@ def _keyed_get(getter, key):
     return getter(key), None
 
 
+# Clip actions that media_pool_item owns and media_pool_item_markers also
+# accepts, for callers written before they moved. One implementation serves
+# both tools, so they cannot drift, and the action registry rates them the same
+# on either tool. media_pool_item_markers no longer advertises them. Each
+# dispatch names them as a literal so the action-list drift test can read it.
+def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) -> Dict[str, Any]:
+    if action == "get_name":
+        return {"name": clip.GetName()}
+    if action == "set_name":
+        missing = _requires_method(clip, "SetName", "20.2")
+        if missing:
+            return missing
+        return {"success": bool(clip.SetName(p["name"]))}
+    if action == "link_full_resolution_media":
+        missing = _requires_method(clip, "LinkFullResolutionMedia", "20.0")
+        if missing:
+            return missing
+        full_res_path = p.get("path") or p.get("full_res_media_path") or p.get("fullResMediaPath")
+        if not full_res_path:
+            return _err("Provide path or full_res_media_path")
+        return {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}
+    if action == "monitor_growing_file":
+        missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
+        if missing:
+            return missing
+        return {"success": bool(clip.MonitorGrowingFile())}
+    if action == "replace_clip_preserve_sub_clip":
+        missing = _requires_method(clip, "ReplaceClipPreserveSubClip", "20.0")
+        if missing:
+            return missing
+        replacement_path = p.get("path") or p.get("file_path") or p.get("filePath")
+        if not replacement_path:
+            return _err("Provide path or file_path")
+        return {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}
+    return _err(f"not a shared clip action: {action}")
+
+
 @mcp.tool()
 @_guard_missing_params
 @_destructive_op("media_pool_item")
@@ -25204,32 +25319,9 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         return {"success": bool(clip.UnlinkProxyMedia())}
     elif action == "replace_clip":
         return {"success": bool(clip.ReplaceClip(p["path"]))}
-    elif action == "set_name":
-        missing = _requires_method(clip, "SetName", "20.2")
-        if missing:
-            return missing
-        return {"success": bool(clip.SetName(p["name"]))}
-    elif action == "link_full_resolution_media":
-        missing = _requires_method(clip, "LinkFullResolutionMedia", "20.0")
-        if missing:
-            return missing
-        full_res_path = p.get("path") or p.get("full_res_media_path") or p.get("fullResMediaPath")
-        if not full_res_path:
-            return _err("Provide path or full_res_media_path")
-        return {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}
-    elif action == "monitor_growing_file":
-        missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
-        if missing:
-            return missing
-        return {"success": bool(clip.MonitorGrowingFile())}
-    elif action == "replace_clip_preserve_sub_clip":
-        missing = _requires_method(clip, "ReplaceClipPreserveSubClip", "20.0")
-        if missing:
-            return missing
-        replacement_path = p.get("path") or p.get("file_path") or p.get("filePath")
-        if not replacement_path:
-            return _err("Provide path or file_path")
-        return {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}
+    elif action in ("get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
+                    "replace_clip_preserve_sub_clip"):
+        return _media_pool_item_shared_action(clip, action, p)
     elif action == "get_unique_id":
         return {"id": clip.GetUniqueId()}
     elif action == "transcribe_audio":
@@ -25429,10 +25521,9 @@ def media_pool_item_markers(action: str, params: Optional[Dict[str, Any]] = None
       add_flag(clip_id, color) -> {success}
       get_flags(clip_id) -> {flags}
       clear_flags(clip_id, color) -> {success}
-      set_name(clip_id, name) -> {success}
-      link_full_resolution_media(clip_id, path) -> {success}
-      monitor_growing_file(clip_id) -> {success}
-      replace_clip_preserve_sub_clip(clip_id, path) -> {success}
+
+    Clip name, full-resolution relink, growing-file and replace actions are on
+    media_pool_item.
     """
     p = _params(params)
     _, _, mp, err = _get_mp()
@@ -25478,35 +25569,10 @@ def media_pool_item_markers(action: str, params: Optional[Dict[str, Any]] = None
         return {"flags": clip.GetFlagList()}
     elif action == "clear_flags":
         return {"success": bool(clip.ClearFlags(p["color"]))}
-    elif action == "get_name":
-        return {"name": clip.GetName()}
-    elif action == "set_name":
-        missing = _requires_method(clip, "SetName", "20.2")
-        if missing:
-            return missing
-        return {"success": bool(clip.SetName(p["name"]))}
-    elif action == "link_full_resolution_media":
-        missing = _requires_method(clip, "LinkFullResolutionMedia", "20.0")
-        if missing:
-            return missing
-        full_res_path = p.get("path") or p.get("full_res_media_path") or p.get("fullResMediaPath")
-        if not full_res_path:
-            return _err("Provide path or full_res_media_path")
-        return {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}
-    elif action == "monitor_growing_file":
-        missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
-        if missing:
-            return missing
-        return {"success": bool(clip.MonitorGrowingFile())}
-    elif action == "replace_clip_preserve_sub_clip":
-        missing = _requires_method(clip, "ReplaceClipPreserveSubClip", "20.0")
-        if missing:
-            return missing
-        replacement_path = p.get("path") or p.get("file_path") or p.get("filePath")
-        if not replacement_path:
-            return _err("Provide path or file_path")
-        return {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}
-    return _unknown(action, ["add","get_all","get_by_custom_data","update_custom_data","get_custom_data","delete_by_color","delete_at_frame","delete_by_custom_data","add_flag","get_flags","clear_flags","get_name","set_name","link_full_resolution_media","monitor_growing_file","replace_clip_preserve_sub_clip"])
+    elif action in ("get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
+                    "replace_clip_preserve_sub_clip"):
+        return _media_pool_item_shared_action(clip, action, p)
+    return _unknown(action, ["add","get_all","get_by_custom_data","update_custom_data","get_custom_data","delete_by_color","delete_at_frame","delete_by_custom_data","add_flag","get_flags","clear_flags"])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -25609,7 +25675,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
       detect_sync_events(paths?|target?, event_types?, windows?) -> {files, alignment}
       add_sync_event_markers(target?|paths?|detections?, confirm?) -> {added, skipped}
       publish_clip_metadata(target?, fields?, slate_detection?, timed_markers?|write_markers?, dry_run?, confirm?) -> {results}
-      commit_vision(clip_id|file_path|clip_dir, visual, vision_token?, analysis_root?, publish_metadata?, dry_run?, confirm?) -> {analysis_json, marker_plan_json, metadata_publish}
+      commit_vision(clip_id|file_path|clip_dir, visual, vision_token?, force?, analysis_root?, publish_metadata?, dry_run?, confirm?) -> {analysis_json, marker_plan_json, metadata_publish, vision_receipt, db_ingest, warnings?}  (pass the payload's vision_token: a tokenless commit while vision is pending warns now and is refused next release unless force; a replay returns replayed:true)
       review_timeline_markers(max_samples?, analysis_root?, vision?) -> {path, samples, vision_review?}
       summarize(analysis_root?) -> project summary from existing clip reports
       get_report(report_path?) -> load manifest or a report under the analysis root
@@ -25774,9 +25840,20 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             # and the plan names that budget before anyone commits to it.
             if _coerce_bool(p.get("dry_run"), True):
                 return _ok(**_grade_loop_mod.plan(source, lut, **kwargs))
+            from src.utils import output_paths as _output_paths
+
+            try:
+                grade_dir = _output_paths.confine_optional_output_path(
+                    p.get("output_dir") or p.get("outputDir"), field="output_dir", kind="dir")
+            except _output_paths.OutputPathRefused as exc:
+                return _output_path_refused(exc)
+            if grade_dir:
+                # A fresh folder inside the one named: the ladder never replaces a
+                # .cube already there, and nothing planted in it is followed.
+                grade_dir = _output_paths.fresh_output_dir(grade_dir, prefix="grade_loop_")
             return _ok(**_grade_loop_mod.run(
                 source, lut,
-                output_dir=(p.get("output_dir") or p.get("outputDir")) or None,
+                output_dir=grade_dir,
                 **kwargs,
             ))
         except (_grade_loop_mod.GradeLoopError, _grade_loop_mod.cube_lut.CubeLutError) as exc:
@@ -25826,12 +25903,26 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             )
             if _coerce_bool(p.get("dry_run"), True):
                 return _ok(**_mix_plan_mod.plan(dialogue, **kwargs))
-            return _ok(**_mix_plan_mod.render(
-                dialogue,
-                output_path=(p.get("output_path") or p.get("outputPath")) or None,
-                program_normalize=p.get("program_normalize"),
-                **kwargs,
-            ))
+            from src.utils import output_paths as _output_paths
+
+            try:
+                mix_target = _output_paths.confine_optional_output_path(
+                    p.get("output_path") or p.get("outputPath"), field="output_path",
+                    overwrite=_coerce_bool(p.get("overwrite"), False))
+            except _output_paths.OutputPathRefused as exc:
+                return _output_path_refused(exc)
+            if not mix_target:
+                return _ok(**_mix_plan_mod.render(
+                    dialogue, output_path=None,
+                    program_normalize=p.get("program_normalize"), **kwargs,
+                ))
+            with _output_paths.write_atomically(mix_target) as staging:
+                rendered = _mix_plan_mod.render(
+                    dialogue, output_path=staging,
+                    program_normalize=p.get("program_normalize"), **kwargs,
+                )
+            rendered["premix_path"] = mix_target
+            return _ok(**rendered)
         except _mix_plan_mod.MixPlanError as exc:
             return _err(str(exc), code="MIX_PLAN_REFUSED", category="invalid_input",
                         remediation=(
@@ -26114,16 +26205,22 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             from src.utils.analysis_memory import session_start_context
             return session_start_context(project_root)
         # V2 C4: correction tools — per-clip sidecar JSON with provenance + changelog
-        if action == "update_shot_field":
-            return _v2_update_field(project_root, p, entity_type="shot")
-        if action == "update_clip_field":
-            return _v2_update_field(project_root, p, entity_type="clip")
-        if action == "get_field_history":
-            return _v2_get_field_history(project_root, p)
-        if action == "revert_field":
-            return _v2_revert_field(project_root, p)
-        if action == "list_corrections":
-            return _v2_list_corrections(project_root, p)
+        if action in ("update_shot_field", "update_clip_field", "get_field_history",
+                      "revert_field", "list_corrections"):
+            from src.utils import output_paths as _output_paths
+
+            try:
+                if action == "update_shot_field":
+                    return _v2_update_field(project_root, p, entity_type="shot")
+                if action == "update_clip_field":
+                    return _v2_update_field(project_root, p, entity_type="clip")
+                if action == "get_field_history":
+                    return _v2_get_field_history(project_root, p)
+                if action == "revert_field":
+                    return _v2_revert_field(project_root, p)
+                return _v2_list_corrections(project_root, p)
+            except _output_paths.OutputPathRefused as exc:
+                return _output_path_refused(exc)
         # C1 — DB-canonical analysis store (Phase A).
         if action == "db_status":
             from src.utils import analysis_store
@@ -26505,8 +26602,16 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             file_path=file_path,
             clip_dir=clip_dir,
             vision_token=str(vision_token) if vision_token else None,
+            force=_coerce_bool(p.get("force"), False),
         )
         if not commit.get("success"):
+            return commit
+        if commit.get("replayed"):
+            commit["metadata_publish"] = {
+                "success": True,
+                "status": "skipped",
+                "reason": "Replay of an already-committed vision result: metadata was published by the first commit.",
+            }
             return commit
 
         record = commit.get("record") or {}
@@ -26875,8 +26980,10 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
 def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Timeline version-on-mutate, archive, rollback, and brain-edit history (C6).
 
-    Every destructive timeline op auto-archives the working timeline to the Archive
-    bin under an analysis_run_id; these actions let you inspect and control that.
+    A destructive timeline op archives the current timeline to the Archive bin
+    under an analysis_run_id before it runs (actions that build a new timeline
+    skip it, and `_versioning` on each response says what happened); these
+    actions let you inspect and control that history.
 
     Actions:
       begin_run(label?, initiator?, analysis_run_id?) -> {success, analysis_run_id, label, initiator, started_at}
@@ -27026,7 +27133,9 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
                 limit=_safe_int(p.get("limit"), 50, minimum=1, maximum=1000),
             ),
         }
-    return _err(f"Unknown action: {action}")
+    return _unknown(action, ["begin_run", "end_run", "list_runs", "archive_current",
+                             "list_versions", "diff_versions", "diff_timelines", "get_history",
+                             "rollback", "prune", "registry", "media_pool_changes"])
 
 
 def _edit_engine_collect_items(tl, *, track_index: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -27379,8 +27488,11 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     Every loop is plan → confirm → execute. plan_* actions are dry-run by
     construction: they query the DB-canonical analysis store and return a
     per-decision rationale plus a stored plan_id. execute_* actions require a
-    confirm_token, run under the version-on-mutate hook (the timeline is
-    archived first), and return before/after metrics as readback.
+    confirm_token and return before/after metrics as readback.
+    execute_selects, execute_tighten and execute_silence_ripple build a NEW
+    timeline and leave the current one unchanged, so no version of the current
+    timeline is archived. execute_swap edits the current timeline in place and
+    archives a version of it first.
 
     Actions:
     - plan_selects(min_select_potential?, max_duration_seconds?, timeline_name?,
@@ -27409,8 +27521,59 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     - plan_swap(track_index?, timeline_start_frame | item_name, kind?, limit?)
       — alternates for one timeline item via the similarity index.
     - execute_swap(plan_id, alternate_index, confirm_token?) — replaces the
-      item in place (lift + positioned append, same slot) on the current
-      timeline (version-archived first).
+      item in place (lift + positioned append, same slot) on the plan's
+      timeline. The timeline current at confirm time is archived first, so make
+      the plan's timeline current before confirming.
+    - plan_dead_space_markers(timeline_name?, track_index?, threshold_db?,
+      tightness?, min_strip_frames?, pre_head_frames?, post_tail_frames?) —
+      finds dead space and proposes MARKERS for a human to review. Cuts nothing.
+    - conform_lint(timeline_name?, track_index?) — every conform check over a
+      timeline snapshot. Read-only.
+    - rule_of_six_audit(timeline_name?, track_index?) — audits the cut against
+      the Rule of Six. Read-only.
+    - split_edit_audit(timeline_name?, track_index?) — classifies every join as
+      L-cut, J-cut or straight. Read-only.
+    - setup_sheet(timeline_name?, track_index?) — one representative frame per
+      camera setup, ordered by first appearance.
+    - sound_density_audit(track_media, stream_limit?, duration_seconds?) — the
+      two-and-a-half rule over a set of audio stems. Read-only.
+    - first_impression(op, log_id?, timeline_name?, viewer?, time_seconds?,
+      text?, first_log_id?, later_log_id?) — first-viewing logs. Opening a log
+      fails rather than overwrite an existing one.
+    - journal(op, kind?, summary?, detail?, ref?, data?, session_kind?, ready?,
+      outstanding?, project?, to?, timeline_name?, technical?, included?) —
+      append-only session journal. Never rewrites or deletes a record.
+    - plan_prebalance(timeline_name?, track_index?, max_items?) — measures
+      levels per item and proposes a neutral pre-balance. Dry run.
+    - plan_reference_match(reference_media, timeline_name?,
+      reference_at_seconds?, max_items?, track_index?) — matches timeline clips
+      to a graded reference still. Dry run.
+    - plan_beat_cuts(timeline_fps, clip_ref | media_path, mode?, beats_per_bar?,
+      bars_per_phrase?, beat_offset?, min_shot_seconds?) — cut points from the
+      music's pulse, for footage with no speech. Dry run.
+    - plan_string_out(shots, order?) — a string-out for footage with no speech,
+      from shots and motion rather than silence. Dry run.
+    - propose_structure(topics) — no-script mode: proposes an order and requires
+      approval. Cuts nothing.
+    - plan_broll(beats, candidates, allow_reuse?) — places B-roll against A-roll
+      beats. Relevance comes from the caller. Dry run.
+    - plan_turnover(destinations, handle_frames?, contents?, version?) —
+      validates turnover manifests against their specs. Exports nothing.
+    - plan_transcript_tighten(clip_ref, remove_fillers?, remove_false_starts?,
+      collapse_pauses?, max_pause?, handle?, min_cut?) — word-level tightening
+      for one clip: fillers, false starts, long pauses. Dry run.
+    - rank_takes(clip_refs, script?) — ranks several clips as takes of the same
+      material by measurable fluency.
+    - generate_captions(clip_ref, format?, with_chapters?, max_chars_per_line?,
+      max_lines?, max_block_seconds?, min_block_seconds?, min_gap_seconds?,
+      pause_break_seconds?) — captions (srt by default) from the clip's
+      word-level transcript.
+    - search_spoken_content(query, mode?, context_seconds?, handle_seconds?,
+      max_hits?) — searches the spoken content of every transcribed clip and
+      builds selects.
+    - plan_report(plan_id, max_detail_rows?) — renders any stored plan as
+      Markdown: what changes, why, what was left alone, what could not be
+      checked.
     - list_plans(limit?) / get_plan(plan_id)
     """
     p = _params(params)
@@ -28347,7 +28510,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                     "operation": "edit_engine.execute_swap",
                     "warning": (
                         "Replaces one timeline item in place (lift + positioned append). "
-                        "A timeline version is archived first."
+                        "The timeline that is current when you confirm is archived first, then "
+                        "the plan's timeline is made current and edited: make the plan's "
+                        "timeline current before confirming, or the archive will not cover it."
                     ),
                     "timeline_name": plan.get("timeline_name"),
                     "slot": [item_block.get("timeline_start_frame"), item_block.get("timeline_end_frame")],
@@ -28828,16 +28993,30 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         })
         if err:
             return _err(err)
+        from src.utils import output_paths as _output_paths
+
         try:
-            return _ok(**_offline_mod.author(
-                p.get("clips") or [],
-                str(p["output_path"]),
-                target=str(p.get("target") or _offline_mod.DEFAULT_TARGET),
-                name=str(p.get("name") or "Offline Conform"),
-                fps=float(p.get("fps") or _offline_mod.DEFAULT_FPS),
-                start_timecode=str(p.get("start_timecode") or "01:00:00:00"),
-                resolution=str(p.get("resolution") or "1920x1080"),
-            ))
+            offline_target = _output_paths.confine_output_path(
+                str(p["output_path"]), field="output_path",
+                overwrite=_coerce_bool(p.get("overwrite"), False))
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
+        try:
+            # Author into a private file beside the destination, then move it into
+            # place: a symlink planted at the destination after the check is
+            # replaced, not written through.
+            with _output_paths.write_atomically(offline_target) as staging:
+                authored = _offline_mod.author(
+                    p.get("clips") or [],
+                    staging,
+                    target=str(p.get("target") or _offline_mod.DEFAULT_TARGET),
+                    name=str(p.get("name") or "Offline Conform"),
+                    fps=float(p.get("fps") or _offline_mod.DEFAULT_FPS),
+                    start_timecode=str(p.get("start_timecode") or "01:00:00:00"),
+                    resolution=str(p.get("resolution") or "1920x1080"),
+                )
+            authored["output_path"] = offline_target
+            return _ok(**authored)
         except _offline_mod.OfflineFallbackError as exc:
             return _err(str(exc), code="OFFLINE_AUTHORING_REFUSED",
                         category="invalid_input", retryable=False,
@@ -29817,7 +29996,7 @@ def timeline_frame(action: str, params: Optional[Dict[str, Any]] = None) -> Any:
 
     Captures Resolve's processed output — grade, Fusion, titles, transitions —
     not the source file. For the raw camera file use
-    media_analysis(action="extract_frames").
+    media_pool_item(action="extract_frames").
 
     Actions:
       capture(timecode?|frame?, quality?, max_width?, format?, timeline_name?) -> MCP image content
@@ -31432,6 +31611,20 @@ def _trace_compact(rows: List[Dict[str, Any]], max_rows: int) -> Dict[str, Any]:
     return {"count": len(rows), "truncated": len(rows) > max_rows, "rows": rows[:max_rows]}
 
 
+def _trace_active_version_name(item: Any) -> Optional[str]:
+    """The item's active grade version name, or None when it cannot be read."""
+    try:
+        current = item.GetCurrentVersion()
+    except Exception:
+        return None
+    if isinstance(current, dict):
+        for key in ("versionName", "VersionName", "name"):
+            name = current.get(key)
+            if name is not None:
+                return str(name)
+    return None
+
+
 def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
     if p.get("report_path"):
         problem = _trace_report_path_problem(p.get("report_path"))
@@ -31549,8 +31742,37 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 if version_name:
                     # AddVersion switches the item to the NEW version, so the apply
-                    # lands there and the previous version stays intact.
+                    # lands there and the previous version stays intact. If that did
+                    # not happen, the apply would replace the very grade the caller
+                    # asked to keep, so this clip stops before ApplyGradeFromDRX.
+                    wanted = str(version_name).strip()
+                    rec["active_version_before"] = _trace_active_version_name(item)
                     rec["version_added"] = bool(item.AddVersion(version_name, 0))
+                    active = _trace_active_version_name(item)
+                    rec["version_verified"] = active is not None
+                    if not rec["version_added"]:
+                        if active is not None and active.strip() == wanted:
+                            # A re-run: the version already exists and is active,
+                            # which is exactly where the apply should land.
+                            rec["version_reused"] = True
+                        else:
+                            rec["reason"] = "version_not_created"
+                            rec["error"] = (
+                                f"version_not_created: AddVersion({version_name!r}) returned False "
+                                "(a version of that name may already exist without being active); "
+                                "DRX not applied, the active grade was not touched")
+                            rec["status"] = "failed"
+                            failed.append(rec)
+                            continue
+                    elif active is not None and active.strip() != wanted:
+                        rec["reason"] = "version_not_active"
+                        rec["error"] = (
+                            f"version_not_active: AddVersion({version_name!r}) returned True but the "
+                            f"active version is {active!r}; DRX not applied")
+                        rec["active_version"] = active
+                        rec["status"] = "failed"
+                        failed.append(rec)
+                        continue
                 graph = item.GetNodeGraph()
                 if not _has_method(graph, "ApplyGradeFromDRX"):
                     rec["error"] = "item graph does not expose ApplyGradeFromDRX"
@@ -33426,7 +33648,13 @@ def _fusion_group_settings_splice_inputs(p: Dict[str, Any]) -> Dict[str, Any]:
         return _err(f"template_path not found: {template_path}")
     dest_path = p.get("dest_path")
     if dest_path:
-        dest_path = os.path.abspath(str(dest_path))
+        from src.utils import output_paths as _output_paths
+
+        try:
+            dest_path = _output_paths.confine_output_path(
+                str(dest_path), field="dest_path", overwrite=_coerce_bool(p.get("overwrite"), False))
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
     else:
         root, ext = os.path.splitext(source_path)
         dest_path = f"{root}.patched{ext or '.setting'}"
@@ -34547,7 +34775,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       bulk_set_inputs(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, value
       bulk_set_expressions(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, expression
       group_settings_export(group_name, path, include_advisory?) -> {path, published_inputs, input_count}
-      group_settings_splice_inputs(source_path, template_path, dest_path?, source_group_name?, template_group_name?) -> {dest_path, summary}
+      group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?) -> {dest_path, summary}
         Replace a source .setting's `Inputs = ordered() { ... }` block with the matching block from template_path.
         Both files are read; neither GroupOperator is loaded into Resolve. Inner tools and outer structure are preserved.
       group_settings_load(group_name, settings_path, backup_path?, undo_name?) -> {settings_path, backup_path}
