@@ -27,7 +27,9 @@ def _scan_native_dry_run_actions() -> set:
     with open(_SERVER_PY, encoding="utf-8") as handle:
         src = handle.read()
     tree = ast.parse(src)
-    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    # Async helpers too: media_analysis's body runs them through
+    # `_run_coroutine_here(helper, *args)`, which reaches() reads as a call.
+    funcs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
     def reads_dry_run(nodes) -> bool:
         return any(
@@ -60,6 +62,10 @@ def _scan_native_dry_run_actions() -> set:
             for c in ast.walk(n):
                 if isinstance(c, ast.Call):
                     name = getattr(c.func, "id", None)
+                    if name == "_run_coroutine_here" and c.args and isinstance(c.args[0], ast.Name):
+                        # _run_coroutine_here(helper, *args) calls helper(*args).
+                        name = c.args[0].id
+                        c = ast.Call(func=c.args[0], args=c.args[1:], keywords=c.keywords)
                     if name in funcs and name not in seen and passes_params(c):
                         seen.add(name)
                         if reaches([funcs[name]], depth + 1, seen):
@@ -128,9 +134,9 @@ class ActionFiltering(unittest.TestCase):
         # Issue #83: renaming a timeline is content-preserving, so it must NOT
         # trigger version-on-mutate (renames were spawning redundant _archived
         # copies, and renaming an archive archived the archive).
-        self.assertFalse(
-            destructive_hook.is_destructive("timeline", "set_name", {"name": "New Name"})
-        )
+        # Since v5.14.28 the rename is registered so every gate sees it, and
+        # NON_MUTATING_TIMELINE_ACTIONS is what keeps it from archiving.
+        self.assertIn(("timeline", "set_name"), destructive_hook.NON_MUTATING_TIMELINE_ACTIONS)
         # A content-changing timeline edit still archives.
         self.assertTrue(destructive_hook.is_destructive("timeline", "add_track"))
 
@@ -295,12 +301,13 @@ class SecurityPolicy(unittest.TestCase):
 
         Every registered action is rated now, so this uses a deliberately
         unrated one: the reporting path still has to work for the next action
-        somebody registers before rating it, and safe mode still must not block
-        on a default it did not actually assess. Using a real action here would
-        make the test fail the day that action gets classified, which is how the
-        earlier version of it broke.
+        somebody registers before rating it. With safe mode off it runs and is
+        reported as unestablished; with safe mode on it is refused, because
+        safe mode fails closed on a default it did not actually assess
+        (v5.14.29). Using a real action here would make the test fail the day
+        that action gets classified, which is how the earlier version broke.
         """
-        self._prefs(safe_mode=True)
+        self._prefs(safe_mode=False)
         destructive_hook.register_project_root_provider(lambda: None)
         destructive_hook.register_pending_confirm_check(lambda *_args: False)
 
@@ -325,6 +332,15 @@ class SecurityPolicy(unittest.TestCase):
         [event] = self._audit_events()
         self.assertEqual(event["status"], "allowed")
         self.assertFalse(event["risk_established"])
+
+        self._prefs(safe_mode=True)
+        with mock.patch.object(
+            destructive_hook, "is_destructive", lambda *_a, **_k: True
+        ):
+            blocked = fake_timeline(unrated, {"trackType": "video"})
+        self.assertFalse(blocked["success"])
+        self.assertFalse(blocked["security"]["risk_established"])
+        self.assertEqual(self._audit_events()[-1]["status"], "blocked")
 
     def test_classified_actions_report_risk_as_established(self) -> None:
         self._prefs(safe_mode=False)

@@ -164,7 +164,7 @@ from src.utils.media_analysis import (
     summarize_reports as summarize_media_analysis_reports,
 )
 from src.utils.sync_detection import detect_sync_events_for_records as detect_media_sync_events
-from src.utils import actor_identity, background_jobs, resolve_busy
+from src.utils import actor_identity, background_jobs, client_session, resolve_busy, timeline_locks
 from src.utils.resolve_busy import long_resolve_op
 from src.utils.media_analysis_jobs import (
     MEDIA_EXTENSIONS,
@@ -902,13 +902,13 @@ dvr_script = None
 _resolve_lock = threading.RLock()
 from src.utils import resolve_acquire as _resolve_acquire  # noqa: E402
 from src.utils.action_registry import Action, ActionTable  # noqa: E402
-# Serializes synchronous tool bodies once they run off the event loop (see
-# _install_threaded_tool_dispatch): the Resolve scripting bridge executes one
-# call at a time, so two sync tool bodies must never enter it concurrently. No
-# body re-acquires it, so a plain Lock (not RLock) states the invariant. The
-# async media_analysis tool is not wrapped and does not take this lock; it is
-# assumed not to run concurrently with another tool (true for a serial client).
-_bridge_lock = threading.Lock()
+# Every tool body runs under the Resolve gate (src/utils/resolve_gate.py): one
+# re-entrant lock in this process plus a file lock shared with the control panel
+# and any other server instance, because the scripting bridge executes one call
+# at a time for the whole machine. Sync tools take it in
+# _install_threaded_tool_dispatch; media_analysis, the async tool, takes it in
+# its own wrapper (_run_gated_off_loop).
+from src.utils import resolve_gate  # noqa: E402
 
 # On Windows the fusionscript native bridge DLL must be locatable before the
 # Python import machinery attempts to load it.  Setting PYTHONHOME, prepending
@@ -1410,6 +1410,25 @@ _TOKEN_GATED_DESTRUCTIVE_ACTIONS = frozenset({
     ("folder", "remove_motion_blur"),
     ("media_pool_item", "remove_motion_blur"),
     ("project_settings", "generate_speech"),
+    # Retention deletes archive copies from the bin (each kept as a .drt).
+    ("timeline_versioning", "prune"),
+    # Media identity: which file a clip points at. The token's preview names
+    # every clip and its current path.
+    ("media_pool", "relink"),
+    ("media_pool", "unlink"),
+    ("media_pool", "safe_relink"),
+    ("media_pool", "safe_unlink"),
+    ("media_pool", "link_full_resolution_checked"),
+    ("media_pool_item", "replace_clip"),
+    ("media_pool_item", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item", "link_full_resolution_media"),
+    ("media_pool_item_markers", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item_markers", "link_full_resolution_media"),
+    # Grade writers that carry their own token: the issuing call writes nothing.
+    ("timeline_item_color", "bulk_match_to_hero"),
+    ("timeline_item_color", "safe_copy_grade"),
+    ("timeline_item_color", "safe_apply_drx"),
+    ("timeline_item_color", "propose_grade"),
 })
 
 
@@ -1816,6 +1835,9 @@ _TIMELINE_SCOPED_TOOLS = frozenset({
 #: by `timeline_id`, and the imports use `timeline_name` for the new timeline.
 _TIMELINE_PIN_EXEMPT = frozenset({
     ("timeline", "list"), ("timeline", "set_current"),
+    # Locks name their timeline by id without making it current: switching
+    # would move every other client's current timeline for the call.
+    ("timeline", "lock"), ("timeline", "unlock"), ("timeline", "list_locks"),
     ("timeline", "import_timeline_checked"), ("timeline", "import_from_drp"),
 })
 #: Actions of other tools that write to the current timeline and so take a pin
@@ -2436,6 +2458,20 @@ def _confirm_target_timeline(action: str, timeline=None) -> Optional[Dict[str, A
     return _timeline_ref(timeline) if timeline is not None else None
 
 
+def _confirm_target_project() -> Optional[Dict[str, Any]]:
+    """The open project as {name, id}, to bind every confirm token to; None if unknown."""
+    try:
+        r = resolve if resolve is not None else None
+        pm = r.GetProjectManager() if r is not None else None
+        proj = pm.GetCurrentProject() if pm is not None else None
+        if proj is None:
+            return None
+        return {"name": str(proj.GetName()), "id": str(proj.GetUniqueId())}
+    except Exception as exc:  # a stale handle must not fail the call it guards
+        logger.debug("Could not describe the current project: %s", exc)
+        return None
+
+
 def _issue_confirm_token(
     *, action: str, params: Optional[Dict[str, Any]], preview: Dict[str, Any], timeline=None,
 ) -> Dict[str, Any]:
@@ -2445,6 +2481,7 @@ def _issue_confirm_token(
         params=params,
         preview=preview,
         target_timeline=_confirm_target_timeline(action, timeline),
+        target_project=_confirm_target_project(),
     )
 
 
@@ -2459,6 +2496,7 @@ def _consume_confirm_token(
         action=action,
         params=params,
         target_timeline=_confirm_target_timeline(action, timeline),
+        target_project=_confirm_target_project(),
     )
 
 
@@ -3582,6 +3620,177 @@ def _annotation_boundary_report(tl, p: Dict[str, Any]):
         "capabilities": _annotation_capabilities(),
         "annotations": _probe_annotations(tl, p),
     }
+
+def _no_client_for_lock_error(action: str) -> Dict[str, Any]:
+    return _err(
+        f"timeline.{action} needs an MCP client: a lock belongs to the client session "
+        "that takes it, and this call arrived outside one",
+        code="NO_MCP_CLIENT", category="invalid_input", retryable=False,
+        remediation="Call it through an MCP client of the server.",
+    )
+
+
+def _lock_target(proj, p) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
+    """(timeline, error) for lock/unlock: params timeline_id, else the current one."""
+    want = next((p.get(k) for k in _PIN_ID_KEYS if p.get(k)), None)
+    if want:
+        tl = _find_timeline_by_id(proj, want)[0]
+        if tl is None:
+            return None, _err(
+                f"No timeline with id {want!r} in this project",
+                code="TIMELINE_NOT_FOUND", category="invalid_input",
+                remediation="List timelines with timeline(action='list') and pass one of their ids.",
+                state={"timeline_id": str(want)})
+        return tl, None
+    tl = proj.GetCurrentTimeline()
+    if tl is None:
+        return None, _err("No current timeline to lock; pass timeline_id",
+                          code="NO_CURRENT_TIMELINE", category="invalid_input")
+    return tl, None
+
+
+def _timeline_locked_error(held: Dict[str, Any], what: str) -> Dict[str, Any]:
+    owner = client_session.client_label(held.get("client")) or "another client"
+    name = (held.get("timeline") or {}).get("name") or (held.get("timeline") or {}).get("id")
+    return _err(
+        f"Timeline {name!r} is locked by {owner}; refusing {what} rather than editing a "
+        "timeline another client is working on",
+        code="TIMELINE_LOCKED", category="busy", retryable=False,
+        remediation=(
+            "Work on another timeline (timeline duplicate makes a copy you can lock), or "
+            "wait for the holder to unlock. A lock lapses when its holder disconnects or "
+            f"is idle for {int(timeline_locks.idle_limit())}s; timeline list_locks shows it."),
+        state={"lock": held, "stage": "timeline lock"},
+    )
+
+
+def _timeline_lock_action(action: str, proj, p) -> Dict[str, Any]:
+    me = client_session.current_client()
+    if me is None:
+        return _no_client_for_lock_error(action)
+    tl, err = _lock_target(proj, p)
+    if err:
+        return err
+    ref = _timeline_ref(tl)
+    if ref is None:
+        return _err("Could not read the timeline's id", code="RESOLVE_API_FAILED",
+                    category="resolve_api_failed")
+    if action == "lock":
+        got = timeline_locks.acquire(ref, _confirm_target_project(), me,
+                                     note=p.get("note") if p.get("note") is not None else None)
+        if not got["acquired"]:
+            return _timeline_locked_error(got["held_by"], "the lock")
+        return _ok(lock=got["lock"], already_held=got["already_held"],
+                   idle_limit_seconds=timeline_locks.idle_limit())
+    out = timeline_locks.release(ref["id"], me["id"])
+    if not out["released"] and out.get("reason") == "held_by_another_client":
+        return _timeline_locked_error(out["held_by"], "the unlock")
+    return _ok(**out)
+
+
+def _timeline_lock_check(tool_name: str, action: str, params, timeline_ids=None):
+    """destructive_hook's lock check: refuse a write onto another client's locked timeline."""
+    if not timeline_locks.any_locks():
+        return None  # the common case: no Resolve read at all
+    me = client_session.current_client_id()
+    if me is None:
+        return None  # no MCP client (batch CLI, panel): nobody to refuse
+    if timeline_ids is None:
+        tl = _pinned_timeline.get()
+        if tl is None:
+            _, proj, err = _check()
+            tl = _current_timeline_of(proj) if proj is not None and not err else None
+        ref = _timeline_ref(tl) if tl is not None else None
+        ids = [ref["id"]] if ref else []
+    else:
+        ids = [str(t) for t in timeline_ids]
+    for tid in ids:
+        held = timeline_locks.holder(tid)
+        if held and not held["yours"]:
+            return _timeline_locked_error(held, f"{tool_name}.{action}")
+    return None
+
+
+_destructive_hook.register_timeline_lock_check(_timeline_lock_check)
+
+
+def _client_gate_label(label: str) -> str:
+    """Count the request against its MCP client; on a networked server, name the
+    client in the gate label so another client's RESOLVE_BUSY says who holds Resolve."""
+    client_session.note_request(label)
+    if not actor_identity.is_networked():
+        return label
+    who = client_session.client_label()
+    return f"{label} [client {who}]" if who else label
+
+
+async def _run_gated_off_loop(label: str, fn, *args):
+    """Run ``fn(*args)`` in a worker thread under the Resolve gate.
+
+    The async tool's counterpart of _install_threaded_tool_dispatch's wrapper:
+    the event loop keeps servicing the transport, and a client cancellation is
+    re-raised after the body finishes rather than answered twice (#272).
+    """
+    import anyio
+    from anyio.lowlevel import checkpoint_if_cancelled
+
+    def call():
+        try:
+            with resolve_gate.hold(label):
+                return fn(*args)
+        except resolve_gate.ResolveGateBusy as exc:
+            return _gate_busy_error(exc)
+    try:
+        return await anyio.to_thread.run_sync(call)
+    finally:
+        await checkpoint_if_cancelled()
+
+
+def _run_coroutine_here(fn, *args, **kwargs):
+    """Run the coroutine function ``fn`` to completion from synchronous code.
+
+    Uses a private event loop in this thread. When this thread already runs a
+    loop (a caller awaiting the tool inline), runs it on a helper thread instead.
+    The coroutines run this way use neither the MCP session nor the request
+    context, so they need no particular loop.
+    """
+    import asyncio
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(fn(*args, **kwargs))
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, fn(*args, **kwargs)).result()
+
+
+def _gate_busy_error(exc: "resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
+    """The RESOLVE_BUSY error for a call that timed out waiting on the Resolve gate.
+
+    Names the long operation when one is registered (resolve_busy), else the
+    gate holder from its sidecar.
+    """
+    op = resolve_busy.current_long_op() or {}
+    holder = exc.holder or {}
+    label = op.get("label") or holder.get("label") or "another process"
+    age = op.get("age_seconds") if op else holder.get("age_seconds")
+    return _err(
+        f"Resolve is busy with {label}"
+        + (f" (running for {age}s)" if age is not None else "")
+        + f"; this call waited {exc.waited:.0f}s for the scripting bridge. Retry after it completes.",
+        code="RESOLVE_BUSY", category="busy",
+        remediation="Wait for the named operation to finish, then retry this call.",
+        state={
+            "busy_with": label,
+            "age_seconds": age,
+            "same_process": False,
+            "holder_pid": holder.get("pid") or op.get("pid"),
+            "waited_seconds": round(exc.waited, 1),
+        },
+    )
+
 
 def _check():
     busy = resolve_busy.wait_until_free()
@@ -15654,7 +15863,16 @@ def _safe_relink(mp, root, p: Dict[str, Any]):
     clips, missing = resolved
     if _coerce_bool(p.get("dry_run")):
         return _ok(folder_path=folder_path, clips=_clip_summaries(clips), missing=missing)
-    return {"success": bool(mp.RelinkClips(clips, folder_path)), "count": len(clips), "missing": missing}
+    gate = _media_identity_gate(
+        "media_pool.safe_relink", p, clips, new_path=folder_path,
+        warning="Relinks these clips to files found under folder_path. Every timeline use "
+                "shows the new files; the old paths are recorded in media_pool_changes.")
+    if gate:
+        return gate
+    before = [_clip_identity(c) for c in clips]
+    return _with_media_identity(
+        {"success": bool(mp.RelinkClips(clips, folder_path)), "count": len(clips), "missing": missing},
+        before, clips)
 
 
 def _safe_unlink(mp, root, p: Dict[str, Any]):
@@ -15664,7 +15882,16 @@ def _safe_unlink(mp, root, p: Dict[str, Any]):
     clips, missing = resolved
     if _coerce_bool(p.get("dry_run")):
         return _ok(clips=_clip_summaries(clips), missing=missing)
-    return {"success": bool(mp.UnlinkClips(clips)), "count": len(clips), "missing": missing}
+    gate = _media_identity_gate(
+        "media_pool.safe_unlink", p, clips,
+        warning="Takes these clips offline. The paths they pointed at are recorded in "
+                "media_pool_changes; relink restores them.")
+    if gate:
+        return gate
+    before = [_clip_identity(c) for c in clips]
+    return _with_media_identity(
+        {"success": bool(mp.UnlinkClips(clips)), "count": len(clips), "missing": missing},
+        before, clips)
 
 
 def _parse_rate(value):
@@ -16553,6 +16780,7 @@ def _link_proxy_checked(root, p: Dict[str, Any]):
             ),
         )
         return out
+    identity_before = [_clip_identity(clip)]
     verification = verify_by_readback(
         mutate=lambda: clip.LinkProxyMedia(proxy_path),
         observe=lambda: _proxy_link_readback(clip),
@@ -16586,7 +16814,7 @@ def _link_proxy_checked(root, p: Dict[str, Any]):
             compatibility=compatibility,
         ),
     )
-    return out
+    return _with_media_identity(out, identity_before, [clip])
 
 
 def _link_full_resolution_checked(root, p: Dict[str, Any]):
@@ -16602,7 +16830,12 @@ def _link_full_resolution_checked(root, p: Dict[str, Any]):
         return _err(path_err)
     if _coerce_bool(p.get("dry_run")):
         return _ok(clip=_media_pool_item_summary(clip), path=path)
-    return {"success": bool(clip.LinkFullResolutionMedia(path))}
+    gate = _media_identity_gate("media_pool.link_full_resolution_checked", p, [clip],
+                                warning=_REPLACE_WARNING, new_path=path)
+    if gate:
+        return gate
+    before = [_clip_identity(clip)]
+    return _with_media_identity({"success": bool(clip.LinkFullResolutionMedia(path))}, before, [clip])
 
 
 def _set_clip_marks(root, mp, p: Dict[str, Any]):
@@ -19165,6 +19398,7 @@ def _advanced_optional_report() -> Dict[str, Any]:
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("setup")
 def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Configure MCP conversational defaults and setup preferences.
 
@@ -19258,7 +19492,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.safe_mode": {
-                    "description": "When enabled, safe mode blocks high/dangerous destructive actions unless allow_risky_operation=true is passed. It can be switched on from here; switching it off is operator-only (edit the preferences file).",
+                    "description": "When enabled, safe mode blocks high/critical-risk actions, and any action with no established risk rating, unless allow_risky_operation=true is passed. It can be switched on from here; switching it off is operator-only (edit the preferences file).",
                     "values": [True, False],
                     "storage": _media_analysis_preferences_path(),
                 },
@@ -19451,7 +19685,10 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
         )
 
     if action in {"clear_defaults", "clear", "reset"}:
-        return _setup_clear_defaults(p.get("keys"), dry_run)
+        # Read from p in this branch so the dry-run drift guard sees the
+        # caller's flag reach the clear (it is the same value as `dry_run`).
+        return _setup_clear_defaults(
+            p.get("keys"), _setup_bool(p.get("dry_run", p.get("dryRun")), False))
 
     return _unknown(action, ["schema", "get_defaults", "set_defaults", "clear_defaults"])
 
@@ -19585,6 +19822,13 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           fragment (#token=…); the panel refuses every request without it, so
           give the user that exact URL, not a bare http://127.0.0.1:8765.
       control_panel_status() -> {running, pid, port, url}
+      connected_clients() -> {instance, networked, transport, you, clients, count}
+        — Which MCP clients this server process is serving. On a networked server
+          (--transport streamable-http|sse) several clients share one Resolve, one
+          open project and one current timeline; check here before a destructive
+          edit to see whether another client is active. `you` is the calling
+          client. transport is {transport, url, loopback} — never the token.
+          No connection needed.
       close_control_panel() -> {success, was_running}
       save_state() -> {state_token, page, current_timeline_id, current_timecode, selected_clip_ids}
         — Captures the current Resolve UI state so it can be restored after a preview.
@@ -19864,6 +20108,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         return _open_control_panel(p)
     elif action == "control_panel_status":
         return _control_panel_status()
+    elif action == "connected_clients":
+        return _connected_clients_payload()
     elif action == "close_control_panel":
         return _close_control_panel()
     elif action == "save_state":
@@ -20114,7 +20360,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         if err:
             return _err(err)
         return {"success": bool(r.ExportUserPreferencesPreset(clean["name"], clean["path"]))}
-    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","close_control_panel","save_state","restore_state"])
+    return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state"])
 
 
 # ─── V2 C4: Per-field corrections with provenance + changelog ────────────────
@@ -20534,6 +20780,27 @@ def _control_panel_pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _connected_clients_payload() -> Dict[str, Any]:
+    """resolve_control(action="connected_clients"): the MCP clients of this process."""
+    transport = None
+    if actor_identity.is_networked():
+        from src.utils.mcp_transport import read_transport_state
+
+        state = read_transport_state() or {}
+        if state.get("pid") == os.getpid():
+            transport = {k: state.get(k) for k in ("transport", "url", "loopback")}
+    clients = client_session.list_clients()
+    return _ok(
+        instance=actor_identity.get_instance(),
+        networked=actor_identity.is_networked(),
+        transport=transport,
+        you=client_session.current_client(),
+        clients=clients,
+        count=len(clients),
+        connected=sum(1 for c in clients if c.get("connected")),
+    )
 
 
 def _control_panel_status() -> Dict[str, Any]:
@@ -21130,6 +21397,7 @@ def _close_control_panel() -> Dict[str, Any]:
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("layout_presets")
 def layout_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Manage DaVinci Resolve UI layout presets.
 
@@ -22585,6 +22853,7 @@ _PROJECT_MANAGER_FOLDERS_ACTIONS = ActionTable("project_manager_folders", (
 @mcp.tool(description=_PROJECT_MANAGER_FOLDERS_ACTIONS.describe(
     "Navigate and manage project folders in the Project Manager."))
 @_guard_missing_params
+@_destructive_op("project_manager_folders")
 def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Dispatches to _PROJECT_MANAGER_FOLDERS_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
@@ -22601,6 +22870,7 @@ def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("project_manager_cloud")
 def project_manager_cloud(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Cloud project operations (requires DaVinci Resolve cloud infrastructure).
 
@@ -22640,6 +22910,7 @@ def project_manager_cloud(action: str, params: Optional[Dict[str, Any]] = None) 
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("project_manager_database")
 def project_manager_database(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Manage DaVinci Resolve project databases.
 
@@ -23647,6 +23918,9 @@ def _prepare_delivery_job(proj, p: Dict[str, Any]):
 
 
 def _render_job_lifecycle_probe(proj, p: Dict[str, Any]):
+    if _coerce_bool(p.get("dry_run")):
+        # A dry run plans the job it would add and delete, and adds nothing.
+        return _prepare_render_job(proj, {**p, "dry_run": True, "require_temp_target": True})
     prepared = _prepare_render_job(proj, {**p, "dry_run": False, "require_temp_target": True})
     if prepared.get("error") or not prepared.get("success"):
         return prepared
@@ -24195,6 +24469,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("media_storage")
 def media_storage(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Browse storage volumes and import media into the Media Pool.
 
@@ -24737,12 +25012,27 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="relinked")
         if clips_err:
             return clips_err
-        return {"success": bool(mp.RelinkClips(clips, p["folder_path"]))}
+        gate = _media_identity_gate(
+            "media_pool.relink", p, clips, new_path=p["folder_path"],
+            warning="Relinks these clips to files found under folder_path. Every timeline use "
+                    "shows the new files; the old paths are recorded in media_pool_changes.")
+        if gate:
+            return gate
+        before = [_clip_identity(c) for c in clips]
+        return _with_media_identity(
+            {"success": bool(mp.RelinkClips(clips, p["folder_path"]))}, before, clips)
     elif action == "unlink":
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="unlinked")
         if clips_err:
             return clips_err
-        return {"success": bool(mp.UnlinkClips(clips))}
+        gate = _media_identity_gate(
+            "media_pool.unlink", p, clips,
+            warning="Takes these clips offline. The paths they pointed at are recorded in "
+                    "media_pool_changes; relink restores them.")
+        if gate:
+            return gate
+        before = [_clip_identity(c) for c in clips]
+        return _with_media_identity({"success": bool(mp.UnlinkClips(clips))}, before, clips)
     elif action == "export_metadata":
         path = p["path"]
         if p.get("clip_ids") is None:
@@ -25024,6 +25314,53 @@ def _keyed_get(getter, key):
     return getter(key), None
 
 
+def _clip_identity(clip: Any) -> Dict[str, Any]:
+    """Which file a pool clip points at: the state a media-identity write changes."""
+    out: Dict[str, Any] = {}
+    for key, getter in (("clip_id", lambda: clip.GetUniqueId()), ("name", lambda: clip.GetName()),
+                        ("file_path", lambda: clip.GetClipProperty("File Path")),
+                        ("proxy_path", lambda: clip.GetClipProperty("Proxy Media Path"))):
+        try:
+            out[key] = getter()
+        except Exception:
+            out[key] = None
+    return out
+
+
+def _media_identity_gate(
+    action_key: str, p: Dict[str, Any], clips: List[Any], *,
+    warning: str, new_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Confirm-token gate for a write that changes which file clips point at.
+
+    The preview names every clip and the path it points at now, so the caller
+    approves a specific change. Returns a response to send back (the token, or a
+    refusal), or None to proceed.
+    """
+    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        preview: Dict[str, Any] = {
+            "operation": action_key,
+            "warning": warning,
+            "clips": [_clip_identity(c) for c in clips][:50],
+            "clip_count": len(clips),
+        }
+        if new_path is not None:
+            preview["new_path"] = new_path
+        return _issue_confirm_token(action=action_key, params=p, preview=preview, timeline=None)
+    return _consume_confirm_token(action=action_key, params=p, timeline=None)
+
+
+def _with_media_identity(result: Any, before: List[Dict[str, Any]], clips: List[Any]) -> Any:
+    """Attach the before and read-back after identity; the write gate logs both."""
+    if isinstance(result, dict):
+        result["media_identity"] = {"before": before, "after": [_clip_identity(c) for c in clips]}
+    return result
+
+
+_REPLACE_WARNING = ("Points this clip at a different file. Every timeline use of the clip "
+                    "shows the new file; the old path is recorded in media_pool_changes.")
+
+
 # Clip actions that media_pool_item owns and media_pool_item_markers also
 # accepts, for callers written before they moved. One implementation serves
 # both tools, so they cannot drift, and the action registry rates them the same
@@ -25044,7 +25381,13 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
         full_res_path = p.get("path") or p.get("full_res_media_path") or p.get("fullResMediaPath")
         if not full_res_path:
             return _err("Provide path or full_res_media_path")
-        return {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}
+        gate = _media_identity_gate("media_pool_item.link_full_resolution_media", p, [clip],
+                                    warning=_REPLACE_WARNING, new_path=full_res_path)
+        if gate:
+            return gate
+        before = [_clip_identity(clip)]
+        return _with_media_identity(
+            {"success": bool(clip.LinkFullResolutionMedia(full_res_path))}, before, [clip])
     if action == "monitor_growing_file":
         missing = _requires_method(clip, "MonitorGrowingFile", "20.0")
         if missing:
@@ -25057,7 +25400,13 @@ def _media_pool_item_shared_action(clip: Any, action: str, p: Dict[str, Any]) ->
         replacement_path = p.get("path") or p.get("file_path") or p.get("filePath")
         if not replacement_path:
             return _err("Provide path or file_path")
-        return {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}
+        gate = _media_identity_gate("media_pool_item.replace_clip_preserve_sub_clip", p, [clip],
+                                    warning=_REPLACE_WARNING, new_path=replacement_path)
+        if gate:
+            return gate
+        before = [_clip_identity(clip)]
+        return _with_media_identity(
+            {"success": bool(clip.ReplaceClipPreserveSubClip(replacement_path))}, before, [clip])
     return _err(f"not a shared clip action: {action}")
 
 
@@ -25314,11 +25663,19 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     elif action == "clear_clip_color":
         return {"success": bool(clip.ClearClipColor())}
     elif action == "link_proxy":
-        return {"success": bool(clip.LinkProxyMedia(p["proxy_path"]))}
+        before = [_clip_identity(clip)]
+        return _with_media_identity(
+            {"success": bool(clip.LinkProxyMedia(p["proxy_path"]))}, before, [clip])
     elif action == "unlink_proxy":
-        return {"success": bool(clip.UnlinkProxyMedia())}
+        before = [_clip_identity(clip)]
+        return _with_media_identity({"success": bool(clip.UnlinkProxyMedia())}, before, [clip])
     elif action == "replace_clip":
-        return {"success": bool(clip.ReplaceClip(p["path"]))}
+        gate = _media_identity_gate("media_pool_item.replace_clip", p, [clip],
+                                    warning=_REPLACE_WARNING, new_path=p["path"])
+        if gate:
+            return gate
+        before = [_clip_identity(clip)]
+        return _with_media_identity({"success": bool(clip.ReplaceClip(p["path"]))}, before, [clip])
     elif action in ("get_name", "set_name", "link_full_resolution_media", "monitor_growing_file",
                     "replace_clip_preserve_sub_clip"):
         return _media_pool_item_shared_action(clip, action, p)
@@ -25721,6 +26078,20 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
     vision-dependent metadata to Resolve. Works with any MCP client whose chat
     model is vision-capable; no sampling/createMessage support required.
     """
+    if resolve_gate.held_by_current_thread():
+        # This thread already holds the gate (the control panel calling the tool
+        # directly from inside a gated block): a worker could never take it.
+        return _media_analysis_sync(action, params, ctx)
+    label = _client_gate_label(f"media_analysis.{action}" if action else "media_analysis")
+    return await _run_gated_off_loop(label, _media_analysis_sync, action, params, ctx)
+
+
+@_destructive_op("media_analysis")
+def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, ctx: Optional[Context] = None) -> Dict[str, Any]:
+    """The body of media_analysis. Synchronous: it runs in a worker thread under
+    the Resolve gate, so its Resolve calls and ffmpeg work neither block the event
+    loop nor run alongside another tool's Resolve calls. Its async helpers run on a
+    private event loop in the same thread (_run_coroutine_here)."""
     p = _params(_media_analysis_apply_setup_defaults(action, dict(params or {})))
 
     # First-run frame-sampling prompt: if the user has never chosen a sampling
@@ -26576,7 +26947,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
         return _apply_sync_event_markers(proj, detection, p)
 
     if action == "publish_clip_metadata":
-        return await _publish_clip_metadata_from_analysis(proj, p, ctx)
+        return _run_coroutine_here(_publish_clip_metadata_from_analysis, proj, p, ctx)
 
     if action == "commit_vision":
         visual = p.get("visual") or p.get("visual_analysis") or p.get("visualAnalysis")
@@ -26631,7 +27002,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
                 publish_params["_pre_resolved_report_paths"] = {
                     str(committed_clip_id): committed_report_path,
                 }
-            commit["metadata_publish"] = await _publish_clip_metadata_from_analysis(proj, publish_params, ctx)
+            commit["metadata_publish"] = _run_coroutine_here(_publish_clip_metadata_from_analysis, proj, publish_params, ctx)
         else:
             commit["metadata_publish"] = {
                 "success": True,
@@ -26737,12 +27108,12 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
         # vision/transcription. Default: unchanged blocking semantics.
         # The start_batch_job handler lives ABOVE this block in the dispatch
         # chain, so we can't just rewrite `action` and fall through — we
-        # re-enter the tool with the rewritten action via await so the
+        # re-enter the tool body with the rewritten action so the
         # handler chain restarts from the top.
         async_mode = _media_analysis_async_mode(p, dry_run_explicit=dry_run_explicit)
         if async_mode:
             p["_async_mode"] = async_mode
-            return await media_analysis("start_batch_job", p, ctx)
+            return _media_analysis_sync("start_batch_job", p, ctx)
         action = "plan"
 
     if action == "coverage_report":
@@ -26826,7 +27197,8 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
         ):
             return _e2_wrap(_media_analysis_missing_capabilities_response(plan))
         if not _coerce_bool(p.get("dry_run"), True):
-            executed = await execute_media_analysis_plan_async(
+            executed = _run_coroutine_here(
+                execute_media_analysis_plan_async,
                 plan,
                 params=p,
                 capabilities=caps,
@@ -26878,7 +27250,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
                 publish_params["target"] = normalized_target
                 if not _has_any_param(publish_params, "dry_run", "dryRun"):
                     publish_params["dry_run"] = False
-                publish_result = await _publish_clip_metadata_from_analysis(proj, publish_params, ctx)
+                publish_result = _run_coroutine_here(_publish_clip_metadata_from_analysis, proj, publish_params, ctx)
                 result["metadata_publish"] = _compact_metadata_publish_for_response(publish_result, verbose=verbose)
                 result["success"] = bool(result["success"] and publish_result.get("success"))
             return _e2_wrap(result)
@@ -26977,6 +27349,7 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("timeline_versioning")
 def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Timeline version-on-mutate, archive, rollback, and brain-edit history (C6).
 
@@ -27012,9 +27385,12 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
       rollback(timeline_name, version, analysis_run_id?) -> {success, restored_timeline_name, archive_of_previous}
         Restore an archived version. Archives current state first; restored copy
         gets a "_rolled_back_<HHMMSS>" suffix.
-      prune(timeline_name, keep_n=10) -> {success, pruned, kept, details}
+      prune(timeline_name, keep_n=10, confirm_token?) -> {success, pruned, kept, details}
         Collapse old versions to .drt exports under _soul/timeline_versions/<slug>/,
         delete the archived timeline from the bin, keep the DB row for rollback.
+        HIGH: the first call returns a confirm_token and the versions it would
+        prune; repeat the call with that token to prune. A version whose .drt
+        export fails is left in the bin.
       registry() -> {entries, registry_path}
         Read the cross-project brain_edits registry that lives one level above
         each project root (analogous to analysis_registry.json).
@@ -27114,12 +27490,35 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
     if action == "prune":
         if not p.get("timeline_name"):
             return _err("timeline_name required")
+        timeline_name = str(p["timeline_name"])
+        keep_n = _safe_int(p.get("keep_n"), 10, minimum=1, maximum=1000)
+        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+            plan = _timeline_versioning.plan_prune(
+                project_root=project_root, timeline_name=timeline_name, keep_n=keep_n,
+            )
+            if not plan["to_prune"]:
+                return {"success": True, "pruned": 0, "kept": plan["kept"],
+                        "note": "nothing to prune"}
+            return _issue_confirm_token(
+                action="timeline_versioning.prune", params=p,
+                preview={"operation": "timeline_versioning.prune",
+                         "warning": ("Deletes these archive copies from the Archive bin. "
+                                     "Each is exported to a .drt first, and rollback can "
+                                     "re-import it, but the bin copy is gone."),
+                         "timeline_name": timeline_name,
+                         "keep_n": keep_n,
+                         "versions_to_prune": plan["to_prune"][:50]},
+                timeline=None,
+            )
+        blocked = _consume_confirm_token(action="timeline_versioning.prune", params=p)
+        if blocked:
+            return blocked
         return _timeline_versioning.prune_archived_versions(
             resolve=resolve_h,
             project=project_h,
             project_root=project_root,
-            timeline_name=str(p["timeline_name"]),
-            keep_n=_safe_int(p.get("keep_n"), 10, minimum=1, maximum=1000),
+            timeline_name=timeline_name,
+            keep_n=keep_n,
         )
     if action == "registry":
         return {"success": True, **_brain_edits.read_brain_edits_registry(project_root)}
@@ -28201,7 +28600,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             readback["usage_summary"] = {"items": len(usage), "by_track_type": by_type}
         except Exception:
             pass
-        run_id = _analysis_runs.current_run_id()
+        run_id = _analysis_runs.current_run_id(project_root)
         try:
             _brain_edits.log_brain_edit(
                 project_root=project_root,
@@ -28298,7 +28697,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                 )
             except Exception as diff_exc:
                 structural_diff = {"error": f"{type(diff_exc).__name__}: {diff_exc}"}
-        run_id = _analysis_runs.current_run_id()
+        run_id = _analysis_runs.current_run_id(project_root)
         try:
             _brain_edits.log_brain_edit(
                 project_root=project_root,
@@ -28423,7 +28822,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                 )
             except Exception as diff_exc:
                 structural_diff = {"error": f"{type(diff_exc).__name__}: {diff_exc}"}
-        run_id = _analysis_runs.current_run_id()
+        run_id = _analysis_runs.current_run_id(project_root)
         try:
             _brain_edits.log_brain_edit(
                 project_root=project_root,
@@ -28597,7 +28996,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         appended = _guarded_append(mp, tl, [row])
         after = _edit_engine_capture(tl)
         after["track_counts"] = _edit_engine_track_counts(tl)
-        run_id = _analysis_runs.current_run_id()
+        run_id = _analysis_runs.current_run_id(project_root)
         try:
             _brain_edits.log_brain_edit(
                 project_root=project_root,
@@ -28682,6 +29081,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
 
 
 _TIMELINE_ACTIONS = [
+    "lock", "unlock", "list_locks",
     "set_output_blanking", "normalize_audio_level", "auto_align_clips", "get_normalize_audio_modes", "get_output_blanking",
     # Offline authoring — served without a Resolve connection, above the _check() gate.
     "author_offline", "offline_fallback_capabilities",
@@ -28739,6 +29139,18 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       get_output_blanking() -> {blanking} — documented on Resolve 21.1+. Pixel coordinates; empty on a clip inheriting timeline blanking.
       list() -> {timelines}
       get_current() -> {name, id, start_frame, end_frame, start_timecode}
+      lock(timeline_id?, note?) -> {success, lock, already_held} — claim a timeline for
+        the calling MCP client (default: the current timeline; never switches it). While
+        held, another client's timeline write that would land on it — including a
+        confirm-token preview and media_pool delete_timelines — is refused with
+        TIMELINE_LOCKED; reads, dry runs and other timelines are unaffected. Lapses when
+        the holder disconnects or is idle RESOLVE_MCP_TIMELINE_LOCK_IDLE seconds (1800).
+        For a networked server with several clients; it cannot stop the Resolve UI,
+        another server process, or the control panel.
+      unlock(timeline_id? | all?) -> {success, released} — release your lock (all=true:
+        every lock you hold). Another client's lock cannot be released; it lapses.
+      list_locks() -> {locks, count, lapsed, idle_limit_seconds} — each lock's timeline,
+        holder client and `yours`. No connection needed.
       film_stems_return(delivery_dir, preview?, expected_timeline_id?, expected_fingerprint?) -> verified new-track film stem import; preview defaults true
       film_snapshot() -> cue_sheet, structural snapshot and picture_fingerprint for later picture-change comparison; read-only
       film_preflight(delivery_dir?, expected_picture_fingerprint?, tempo_evidence?, calibration_evidence?, capture_profile?, loudness_path?, target_lufs?, true_peak_max?) -> read-only film handoff checks; missing evidence stays unknown
@@ -29026,9 +29438,19 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                             "media_start_tc_frame per clip so source frames are "
                             "timecode-absolute, or the import can produce an empty timeline."
                         ))
+    if action == "list_locks":
+        return _ok(**timeline_locks.list_locks())
+    if action == "unlock" and _coerce_bool(p.get("all"), False):
+        me = client_session.current_client_id()
+        if me is None:
+            return _no_client_for_lock_error(action)
+        return _ok(released=timeline_locks.release_all(me), all=True)
     pm, proj, err = _check()
     if err:
         return err
+
+    if action in ("lock", "unlock"):
+        return _timeline_lock_action(action, proj, p)
 
     if action == "film_stems_return":
         from src.utils.film_stem_return import prepare_return
@@ -33103,6 +33525,7 @@ _GALLERY_ACTIONS = ActionTable("gallery", (
 @mcp.tool(description=_GALLERY_ACTIONS.describe(
     "Gallery album management.", footer="album_index is 0-based into the still albums list."))
 @_guard_missing_params
+@_destructive_op("gallery")
 def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Dispatches to _GALLERY_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
@@ -33507,6 +33930,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
 
 @mcp.tool()
 @_guard_missing_params
+@_destructive_op("color_group")
 def color_group(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Manage color groups and their node graphs.
 
@@ -37132,8 +37556,8 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     60s launch wait) freezes the whole server — including the stdio read loop —
     until it returns. Wrapping each sync tool as an async function that offloads
     to a worker thread keeps the event loop servicing the transport. Bodies are
-    serialized on _bridge_lock so the single-threaded Resolve bridge is never
-    entered concurrently. A body that outlives a client cancellation runs to
+    serialized on the Resolve gate (resolve_gate.hold) so the single-threaded
+    Resolve bridge is never entered concurrently, by this process or another. A body that outlives a client cancellation runs to
     completion (the bridge is never left half-mutated) still holding the lock,
     and its result is then discarded rather than sent.
 
@@ -37165,12 +37589,18 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             "loop, so a slow Resolve call blocks the connection until it returns.")
         return 0
 
-    def _offloaded(fn):
+    def _offloaded(fn, tool_name):
         @functools.wraps(fn)
         async def run_off_thread(**kwargs):
+            label = _client_gate_label(
+                f"{tool_name}.{kwargs.get('action')}" if kwargs.get("action") else tool_name)
+
             def call():
-                with _bridge_lock:
-                    return fn(**kwargs)
+                try:
+                    with resolve_gate.hold(label):
+                        return fn(**kwargs)
+                except resolve_gate.ResolveGateBusy as exc:
+                    return _gate_busy_error(exc)
             try:
                 return await anyio.to_thread.run_sync(call)
             finally:
@@ -37191,7 +37621,7 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             continue
         original = getattr(tool, "fn", None)
         try:
-            tool.fn = _offloaded(original)
+            tool.fn = _offloaded(original, getattr(tool, "name", None) or getattr(original, "__name__", "tool"))
             tool.is_async = True
         except Exception as exc:  # unexpected SDK shape — keep the original tool
             # Both or neither: an async function the SDK still believes is sync
@@ -37274,6 +37704,20 @@ if __name__ == "__main__":
     start_background_update_check(VERSION, project_dir, logger, env=_setup_update_env())
     _install_threaded_tool_dispatch(mcp)
 
+    # --transport stdio (default) | sse | streamable-http, plus --host/--port for
+    # the networked modes. Networked modes bind loopback by default and require a
+    # bearer token (see src/utils/mcp_transport). Parsed before --full so the
+    # granular server can be served over the network too.
+    from src.utils.mcp_transport import TransportArgsError, parse_transport_args
+    try:
+        transport, net_host, net_port = parse_transport_args(sys.argv)
+    except TransportArgsError as exc:
+        logger.error(str(exc))
+        print(f"davinci-resolve-mcp: {exc}", file=sys.stderr, flush=True)
+        sys.exit(2)
+    if transport != "stdio":
+        actor_identity.set_instance("network-sse" if transport == "sse" else "network-http")
+
     # Support --full flag to run the 390-tool granular server instead
     if "--full" in sys.argv:
         logger.info("Starting full 390-tool granular server...")
@@ -37283,26 +37727,19 @@ if __name__ == "__main__":
 
         connect_at_startup()
         _install_threaded_tool_dispatch(granular_mcp)
-        run_fastmcp_stdio(granular_mcp)
+        if transport != "stdio":
+            from src.utils.mcp_transport import run_networked
+            logger.info(f"Starting granular server ({transport} transport)")
+            run_networked(granular_mcp, transport, host=net_host, port=net_port)
+        else:
+            run_fastmcp_stdio(granular_mcp)
         sys.exit(0)
 
-    # --transport stdio (default) | sse | streamable-http. Networked modes bind
-    # loopback by default and require a bearer token (see src/utils/mcp_transport).
-    transport = "stdio"
-    if "--transport" in sys.argv:
-        _i = sys.argv.index("--transport")
-        if _i + 1 < len(sys.argv):
-            transport = sys.argv[_i + 1]
-            del sys.argv[_i:_i + 2]
-    if transport in ("sse", "streamable-http"):
-        from src.utils.mcp_transport import run_networked
-        actor_identity.set_instance("network-sse" if transport == "sse" else "network-http")
-        logger.info(f"Starting DaVinci Resolve MCP Server ({transport} transport)")
-        run_networked(mcp, transport)
-        sys.exit(0)
     if transport != "stdio":
-        logger.error(f"Unknown --transport {transport!r}; use stdio|sse|streamable-http")
-        sys.exit(2)
+        from src.utils.mcp_transport import run_networked
+        logger.info(f"Starting DaVinci Resolve MCP Server ({transport} transport)")
+        run_networked(mcp, transport, host=net_host, port=net_port)
+        sys.exit(0)
 
     logger.info("Starting DaVinci Resolve MCP Server (37 compound tools)")
     run_fastmcp_stdio(mcp)

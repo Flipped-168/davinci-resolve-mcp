@@ -58,7 +58,7 @@ from pathlib import Path
 
 from src.granular.common import _annotations_for_tool_name
 from src.utils import destructive_hook
-from src.utils.action_registry import tables_in_source
+from src.utils.action_registry import tables_in_source, tool_bodies_in_source
 from src.utils.api_truth import API_TRUTH
 from src.utils.execution_lifecycle import RiskClassificationHook, RiskLevel, classify_operation_risk
 
@@ -67,155 +67,23 @@ GRANULAR = Path(__file__).resolve().parents[1] / "src" / "granular"
 RISK_TABLES = ("_CRITICAL_ACTIONS", "_HIGH_RISK_ACTIONS", "_MEDIUM_RISK_ACTIONS",
                "_LOW_RISK_ACTIONS", "_GRAPH_LUT_ACTIONS")
 WRITE_STYLE = re.compile(
-    r"^(set|delete|remove|create|add|import|install|move|apply|update|write|replace|rename|clear|reset|insert|append|link|relink|save|load|restore|archive|duplicate|ripple|lift|overwrite|bulk|safe_(?!.*(probe|report)))"
+    r"^(set|delete|remove|create|add|import|install|move|apply|update|write|replace|rename|clear|reset|insert|append|link|relink|save|load|restore|archive|duplicate|ripple|lift|overwrite|bulk|prune|rollback|unlink|expand|patch|safe_(?!.*(probe|report)))"
 )
 
-#: Write-style actions with no risk rating and no registry entry, as of v3.0.1.
+#: Write-style actions with no risk rating and no registry entry (v3.0.1; the
+#: name pattern widened to prune/rollback/unlink/expand/patch in v5.14.24).
 #: This list may only shrink. Rating or registering one of these makes the
 #: stale-entry test fail until it is removed here; adding a new unrated
 #: write-style action fails the other test until it is rated or listed.
-UNRATED_WRITE_BACKLOG = frozenset({
-    "color_group.set_name",
-    "edit_engine.setup_sheet",
-    "folder.clear_audio_classification",
-    "folder.clear_transcription",
-    "fusion_comp.add_fusion_mask",
-    "fusion_comp.add_keyframe",
-    "fusion_comp.add_tool",
-    "fusion_comp.bulk_set_expressions",
-    "fusion_comp.bulk_set_inputs",
-    "fusion_comp.safe_add_tool",
-    "fusion_comp.safe_connect_tools",
-    "fusion_comp.safe_set_inputs",
-    "fusion_comp.set_attrs",
-    "fusion_comp.set_frame_range",
-    "fusion_comp.set_input",
-    "fusion_comp.set_position",
-    "fusion_comp.set_text_plus",
-    "gallery.create_power_grade_album",
-    "gallery.create_still_album",
-    "gallery.set_album_name",
-    "gallery.set_current_album",
-    "gallery_stills.import_stills",
-    "gallery_stills.set_label",
-    "graph.set_node_cache",
-    "layout_presets.delete",
-    "layout_presets.import_preset",
-    "layout_presets.load",
-    "layout_presets.save",
-    "layout_presets.update",
-    "media_pool.add_subfolder",
-    "media_pool.import_folder",
-    "media_pool.import_media",
-    "media_pool.import_timeline",
-    "media_pool.link_full_resolution_checked",
-    "media_pool.link_proxy_checked",
-    "media_pool.relink",
-    "media_pool.safe_import_folder",
-    "media_pool.safe_import_media",
-    "media_pool.safe_import_sequence",
-    "media_pool.safe_relink",
-    "media_pool.safe_unlink",
-    "media_pool.set_current_folder",
-    "media_pool.set_selected",
-    "media_pool_item.clear_audio_classification",
-    "media_pool_item.clear_clip_color",
-    "media_pool_item.clear_mark_in_out",
-    "media_pool_item.clear_transcription",
-    "media_pool_item.link_full_resolution_media",
-    "media_pool_item.link_proxy",
-    "media_pool_item.replace_clip",
-    "media_pool_item.replace_clip_preserve_sub_clip",
-    "media_pool_item.set_clip_color",
-    "media_pool_item.set_clip_property",
-    "media_pool_item.set_mark_in_out",
-    "media_pool_item.set_metadata",
-    "media_pool_item.set_name",
-    "media_pool_item.set_third_party_metadata",
-    "media_pool_item_markers.add",
-    "media_pool_item_markers.add_flag",
-    "media_pool_item_markers.clear_flags",
-    "media_pool_item_markers.link_full_resolution_media",
-    "media_pool_item_markers.replace_clip_preserve_sub_clip",
-    "media_pool_item_markers.set_name",
-    "media_pool_item_markers.update_custom_data",
-    "media_storage.add_clip_mattes",
-    "media_storage.add_timeline_mattes",
-    "media_storage.import_to_pool",
-    "project_manager.create",
-    "project_manager.import_project",
-    "project_manager.load",
-    "project_manager.restore",
-    "project_manager.safe_project_create",
-    "project_manager.safe_project_export",
-    "project_manager.safe_project_import",
-    "project_manager.safe_project_restore",
-    "project_manager.safe_set_current_database",
-    "project_manager.safe_set_project_settings",
-    "project_manager.save",
-    "project_manager_cloud.create",
-    "project_manager_cloud.import_project",
-    "project_manager_cloud.load",
-    "project_manager_cloud.restore",
-    "project_manager_database.set_current",
-    "project_manager_folders.create",
-    "project_manager_folders.delete",
-    "project_settings.add_color_group",
-    "project_settings.apply_fairlight_preset",
-    "project_settings.insert_audio",
-    "project_settings.load_burnin_preset",
-    "project_settings.reset_intellisearch_analysis",
-    "project_settings.set_name",
-    "project_settings.set_preset",
-    "project_settings.set_setting",
-    "render.add_job",
-    "render.load_preset",
-    "render.safe_quick_export",
-    "render.safe_set_render_settings",
-    "render.save_preset",
-    "render.set_format_and_codec",
-    "render.set_mode",
-    "render.set_settings",
-    "render_presets.import_burnin",
-    "render_presets.import_render",
-    "resolve_control.clear_executions",
-    "resolve_control.clear_mcp_update_preferences",
-    "resolve_control.import_user_preferences_preset",
-    "resolve_control.load_user_preferences_preset",
-    "resolve_control.restore_state",
-    "resolve_control.save_state",
-    "resolve_control.save_user_preferences_preset",
-    "resolve_control.set_keyframe_mode",
-    "resolve_control.set_mcp_update_policy",
-    "setup.clear",
-    "setup.clear_defaults",
-    "setup.reset",
-    "setup.set",
-    "setup.set_defaults",
-    "timeline.apply_look_to_items",
-    "timeline.bulk_set_item_properties",
-    "timeline.bulk_set_title_text",
-    "timeline.create_variant_from_ranges",
-    "timeline.import_from_drp",
-    "timeline.import_timeline_checked",
-    "timeline.safe_auto_sync_audio",
-    "timeline.safe_set_audio_properties",
-    "timeline.set_current",
-    "timeline.set_name",
-    "timeline_item.add_keyframe",
-    "timeline_item.load_burnin_preset",
-    "timeline_item.set_keyframe_interpolation",
-    "timeline_item_color.bulk_match_to_hero",
-    "timeline_item_color.safe_apply_drx",
-    "timeline_item_color.safe_copy_grade",
-    "timeline_item_color.safe_export_lut",
-    "timeline_item_color.safe_set_cdl",
-    "timeline_item_fusion.set_cache",
-    "timeline_markers.clear_annotations_by_scope",
-    "timeline_markers.move_annotations",
-    "timeline_markers.set_current_timecode",
-    "timeline_versioning.archive_current",
+UNRATED_WRITE_BACKLOG: frozenset = frozenset({
 })
+
+#: Tools with no write gate at all (no `@_destructive_op`), so the rating and
+#: registration checks below do not apply to them yet. media_analysis is async,
+#: and the ratchet read only sync tools until v5.14.32, so it was never checked;
+#: it is gated (on its `_media_analysis_sync` body) since v5.14.33. The pin test
+#: below fails once a listed tool is decorated, until it is taken out of here.
+UNGATED_TOOLS: frozenset = frozenset()
 
 
 def _tools():
@@ -223,14 +91,13 @@ def _tools():
     tree = ast.parse(SERVER.read_text(encoding="utf-8"))
     tables = tables_in_source(tree)
     out = {}
-    for fn in tree.body:
-        if not isinstance(fn, ast.FunctionDef):
-            continue
-        decorators = [ast.unparse(d) for d in fn.decorator_list]
-        if not any(d.startswith("mcp.tool") for d in decorators):
-            continue
+    # Async tools too, read through their `_<tool>_sync` body: only FunctionDef
+    # was inspected before, so media_analysis was never under the ratchet.
+    for name, bodies in tool_bodies_in_source(tree).items():
+        fn = bodies[0]
+        decorators = [ast.unparse(d) for body in bodies for d in body.decorator_list]
         actions = set()
-        for node in ast.walk(fn):
+        for node in (n for body in bodies for n in ast.walk(body)):
             if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "action":
                 for comp in node.comparators:
                     if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
@@ -242,16 +109,25 @@ def _tools():
         # literal names in its ActionTable. Without this the ratchet goes blind
         # for exactly the tools that were converted, and a rated write on one of
         # them would read as "a rule that matches nothing".
-        actions |= set(tables.get(fn.name, {}).get("actions", ()))
-        out[fn.name] = (any("_destructive_op" in d for d in decorators), actions)
+        actions |= set(tables.get(name, {}).get("actions", ()))
+        out[name] = (any("_destructive_op" in d for d in decorators), actions)
     return out
 
 
 class WriteEnforcementRatchetTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.tools = _tools()
+        cls.all_tools = _tools()
+        cls.tools = {name: entry for name, entry in cls.all_tools.items() if name not in UNGATED_TOOLS}
         cls.registry = destructive_hook.DESTRUCTIVE_ACTIONS_BY_TOOL
+
+    def test_ungated_tools_are_still_ungated(self) -> None:
+        """An exemption expires when its tool is gated: take it out of UNGATED_TOOLS."""
+        for name in UNGATED_TOOLS:
+            self.assertIn(name, self.all_tools, f"{name} is no longer a tool")
+            decorated, actions = self.all_tools[name]
+            self.assertFalse(decorated, f"{name} is gated now: remove it from UNGATED_TOOLS")
+            self.assertTrue(actions, f"the ratchet reads no actions for {name}")
 
     def test_every_rated_write_is_enforced(self) -> None:
         """Raw registry membership, not is_destructive(): an action whose default
@@ -288,6 +164,17 @@ class WriteEnforcementRatchetTest(unittest.TestCase):
     def test_no_new_unrated_write_action(self) -> None:
         new = sorted(self._unrated() - UNRATED_WRITE_BACKLOG)
         self.assertEqual(new, [], "rate or register these write-style actions")
+
+    def test_every_dispatched_action_has_a_rating(self) -> None:
+        """Safe mode fails closed on an unrated action (v5.14.29), so an action
+        that ships without a rating would be refused whenever safe mode is on.
+        Rate it here instead: a write in a risk table (and registered), a read
+        in `_READ_ONLY_PAIRS` or a read verb prefix, navigation in
+        `_NAVIGATION_ACTIONS`."""
+        unrated = sorted(f"{tool}.{action}"
+                         for tool, (_, actions) in self.tools.items() for action in actions
+                         if not classify_operation_risk(tool, action, {}).recognised)
+        self.assertEqual(unrated, [], "dispatched actions with no risk rating")
 
     def test_the_backlog_has_no_stale_entries(self) -> None:
         """The ratchet: once an entry is rated or registered it comes off the

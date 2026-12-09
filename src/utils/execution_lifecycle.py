@@ -37,9 +37,20 @@ PREVIEW_DEFAULT_TRUE_ACTIONS: frozenset = frozenset({
     ("timeline", "film_stems_return"),
 })
 
+#: Actions that only plan unless `execute` is explicitly true. `propose_grade`
+#: validates a grade recommendation and returns it as a plan; with
+#: `execute=true` it applies it through the bulk-match, CDL or DRX path.
+EXECUTE_DEFAULT_FALSE_ACTIONS: frozenset = frozenset({
+    ("timeline_item_color", "propose_grade"),
+})
+
 
 def is_preview_only(tool_name: str, action: str, params: Optional[Dict[str, Any]]) -> bool:
-    """True iff this is a `preview`-gated action called in preview mode."""
+    """True iff this is a `preview`-gated (or `execute`-gated) action called
+    in plan mode: nothing is written."""
+    if (tool_name, action) in EXECUTE_DEFAULT_FALSE_ACTIONS:
+        value = params.get("execute") if isinstance(params, dict) else None
+        return not coerce_bool(value, False)
     if (tool_name, action) not in PREVIEW_DEFAULT_TRUE_ACTIONS:
         return False
     value = params.get("preview") if isinstance(params, dict) else None
@@ -213,6 +224,45 @@ class RiskClassificationHook(LifecycleHook):
         # original. No Resolve undo reaches it, and it changes how that media
         # is interpreted by every other application that reads it.
         ("timeline_item", "update_sidecar"),
+        # Version-chain retention: exports each old archive copy to a .drt and
+        # deletes it from the Archive bin. Rollback can re-import the .drt, but
+        # the bin copy every recovery path looks for first is gone, and a
+        # failed export is the only copy. Confirm-token gated.
+        ("timeline_versioning", "prune"),
+        # DeleteFolder removes the Project Manager folder and every project in it.
+        ("project_manager_folders", "delete"),
+        # Media identity: which file a pool clip points at. Every timeline use
+        # of the clip changes with it, and Resolve keeps no record of the old
+        # path. Each is confirm-token gated and logs the old and new path to
+        # media_pool_changes. The safe_/_checked variants add a dry-run preview,
+        # not a different effect, so they rate the same.
+        ("media_pool", "relink"),
+        ("media_pool", "unlink"),
+        ("media_pool", "safe_relink"),
+        ("media_pool", "safe_unlink"),
+        ("media_pool", "link_full_resolution_checked"),
+        ("media_pool_item", "replace_clip"),
+        ("media_pool_item", "replace_clip_preserve_sub_clip"),
+        ("media_pool_item", "link_full_resolution_media"),
+        ("media_pool_item_markers", "replace_clip_preserve_sub_clip"),
+        ("media_pool_item_markers", "link_full_resolution_media"),
+        # Grade writers that replace grades wholesale, like copy_grades and
+        # apply_grade_from_drx above. The safe_ variants and bulk_match_to_hero
+        # keep their own dry run and confirm token; apply_look_to_items copies a
+        # grade (or sets a CDL) across every item it names. propose_grade only
+        # plans unless execute=true (EXECUTE_DEFAULT_FALSE_ACTIONS), and then
+        # routes through the DRX path.
+        ("timeline", "apply_look_to_items"),
+        ("timeline_item_color", "bulk_match_to_hero"),
+        ("timeline_item_color", "safe_apply_drx"),
+        ("timeline_item_color", "safe_copy_grade"),
+        ("timeline_item_color", "propose_grade"),
+        # Deletes every marker/annotation in the scope it is given.
+        ("timeline_markers", "clear_annotations_by_scope"),
+        # CloseProject closes WITHOUT saving: unsaved work in the open project
+        # is lost. Quit ends Resolve the same way.
+        ("project_manager", "close"),
+        ("resolve_control", "quit"),
     }
 
     #: Mutating, but bounded and trivially reversible — a marker, a clip colour,
@@ -223,6 +273,33 @@ class RiskClassificationHook(LifecycleHook):
     #: them unrecognised, i.e. it warns that the risk is unestablished for the
     #: actions whose risk is the best established of any we dispatch.
     _LOW_RISK_ACTIONS: Set[Tuple[str, str]] = {
+        # media_analysis: analysis runs, commits, indexes and job control that write local
+        # analysis data only; add_sync_event_markers adds clip markers (markers are LOW).
+        ("media_analysis", "measure_loudness"),
+        ("media_analysis", "mix_plan"),
+        ("media_analysis", "grade_loop"),
+        ("media_analysis", "build_index"),
+        ("media_analysis", "rebuild_index"),
+        ("media_analysis", "build_embeddings"),
+        ("media_analysis", "backfill_words"),
+        ("media_analysis", "db_ingest"),
+        ("media_analysis", "strata_run"),
+        ("media_analysis", "deepen"),
+        ("media_analysis", "vision_pending_sweep"),
+        ("media_analysis", "commit_shot_vision"),
+        ("media_analysis", "commit_entities"),
+        ("media_analysis", "commit_shot_relationships"),
+        ("media_analysis", "commit_story_beats"),
+        ("media_analysis", "commit_bin_summary"),
+        ("media_analysis", "set_panel_state"),
+        ("media_analysis", "start_batch_job"),
+        ("media_analysis", "run_batch_job_slice"),
+        ("media_analysis", "cancel_batch_job"),
+        ("media_analysis", "resume_batch_job"),
+        ("media_analysis", "resolve_output_root"),
+        ("media_analysis", "detect_entities"),
+        ("media_analysis", "detect_shot_relationships"),
+        ("media_analysis", "add_sync_event_markers"),
         # Attaching a modifier to one Fusion input: one undo step, and
         # disconnect(tool, input) removes it. (#250)
         ("fusion_comp", "add_modifier"),
@@ -278,6 +355,121 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline_item_takes", "add"),
         ("timeline_item_takes", "select"),
         ("graph", "set_node_enabled"),
+        # Version chain: both only ADD a timeline. archive_current duplicates the
+        # current timeline into the Archive bin; rollback duplicates an archived
+        # version back out under a new name (archiving the current state first)
+        # and leaves every existing timeline as it was.
+        ("timeline_versioning", "archive_current"),
+        ("timeline_versioning", "rollback"),
+        # Names and empty containers: a renamed color group, a new or renamed
+        # gallery album, a new Project Manager folder. One inverse each.
+        ("color_group", "set_name"),
+        ("gallery", "create_still_album"),
+        ("gallery", "create_power_grade_album"),
+        ("gallery", "set_album_name"),
+        ("gallery", "set_current_album"),
+        ("project_manager_folders", "create"),
+        # Adds to the pool from Media Storage; nothing existing is altered.
+        ("media_storage", "import_to_pool"),
+        ("media_storage", "add_clip_mattes"),
+        ("media_storage", "add_timeline_mattes"),
+        # UI layout presets: Resolve's window layout, not project content.
+        ("layout_presets", "save"),
+        ("layout_presets", "load"),
+        ("layout_presets", "import_preset"),
+        # Cloud projects created or restored as NEW projects; nothing replaced.
+        ("project_manager_cloud", "create"),
+        ("project_manager_cloud", "import_project"),
+        ("project_manager_cloud", "restore"),
+        # Fusion graph additions and layout: a new tool, mask, keyframe or
+        # connection, a copied tool, node positions. One inverse each (delete,
+        # disconnect, undo).
+        ("fusion_comp", "add_tool"),
+        ("fusion_comp", "safe_add_tool"),
+        ("fusion_comp", "add_fusion_mask"),
+        ("fusion_comp", "add_keyframe"),
+        ("fusion_comp", "connect"),
+        ("fusion_comp", "safe_connect_tools"),
+        ("fusion_comp", "disconnect"),
+        ("fusion_comp", "copy_tool"),
+        ("fusion_comp", "set_position"),
+        ("fusion_comp", "auto_arrange"),
+        # Keyframes added, interpolation changed, caches toggled.
+        ("timeline_item", "add_keyframe"),
+        ("timeline_item", "set_keyframe_interpolation"),
+        ("timeline_item_fusion", "set_cache"),
+        ("graph", "set_node_cache"),
+        # Writes a LUT file from the item's grade; the grade is untouched.
+        ("timeline_item_color", "safe_export_lut"),
+        # New timelines (renames, imports, a variant built from ranges); the
+        # existing ones are untouched.
+        ("timeline", "set_name"),
+        ("timeline", "create_variant_from_ranges"),
+        ("timeline", "import_from_drp"),
+        ("timeline", "import_timeline_checked"),
+        # Adds to the pool: media, folders, image sequences, timelines, bins.
+        ("media_pool", "add_subfolder"),
+        ("media_pool", "import_media"),
+        ("media_pool", "import_folder"),
+        ("media_pool", "import_timeline"),
+        ("media_pool", "safe_import_media"),
+        ("media_pool", "safe_import_folder"),
+        ("media_pool", "safe_import_sequence"),
+        # Clip labels, colours, marks, markers and flags: one inverse each.
+        ("media_pool_item", "set_name"),
+        ("media_pool_item", "set_clip_color"),
+        ("media_pool_item", "clear_clip_color"),
+        ("media_pool_item", "set_mark_in_out"),
+        ("media_pool_item", "clear_mark_in_out"),
+        ("media_pool_item_markers", "set_name"),
+        ("media_pool_item_markers", "add"),
+        ("media_pool_item_markers", "add_flag"),
+        ("media_pool_item_markers", "clear_flags"),
+        ("media_pool_item_markers", "update_custom_data"),
+        ("gallery_stills", "import_stills"),
+        ("gallery_stills", "set_label"),
+        # New or imported projects, presets and jobs; nothing replaced, nothing
+        # opened. Export writes a .drp and changes no project.
+        ("project_manager", "import_project"),
+        ("project_manager", "safe_project_import"),
+        ("project_manager", "restore"),
+        ("project_manager", "safe_project_restore"),
+        ("project_manager", "safe_project_export"),
+        ("project_manager", "save"),
+        ("project_settings", "set_name"),
+        ("project_settings", "add_color_group"),
+        ("render", "add_job"),
+        ("render", "save_preset"),
+        ("render_presets", "import_render"),
+        ("render_presets", "import_burnin"),
+        ("resolve_control", "import_user_preferences_preset"),
+        ("resolve_control", "save_user_preferences_preset"),
+        # Additive analysis written onto clips (transcripts, classification,
+        # IntelliSearch and slate data), frames written to files, a growing-file
+        # watch, stills grabbed into the gallery, annotations copied, an
+        # interchange file or a spliced .setting written, a render stopped,
+        # an update reminder silenced.
+        ("folder", "transcribe_audio"),
+        ("folder", "perform_audio_classification"),
+        ("folder", "analyze_for_intellisearch"),
+        ("folder", "analyze_for_slate"),
+        ("media_pool_item", "transcribe_audio"),
+        ("media_pool_item", "perform_audio_classification"),
+        ("media_pool_item", "analyze_for_intellisearch"),
+        ("media_pool_item", "analyze_for_slate"),
+        ("media_pool_item", "extract_frames"),
+        ("media_pool_item", "monitor_growing_file"),
+        ("media_pool_item_markers", "monitor_growing_file"),
+        ("gallery_stills", "grab_and_export"),
+        ("timeline_ai", "grab_still"),
+        ("timeline_ai", "grab_all_stills"),
+        ("media_pool", "copy_clip_annotations"),
+        ("timeline_markers", "copy_annotations"),
+        ("timeline", "author_offline"),
+        ("fusion_comp", "group_settings_splice_inputs"),
+        ("render", "stop"),
+        ("resolve_control", "ignore_mcp_update"),
+        ("resolve_control", "snooze_mcp_update"),
     }
 
     #: A real assessment landing between LOW and HIGH: existing content or
@@ -286,6 +478,23 @@ class RiskClassificationHook(LifecycleHook):
     #: MEDIUM was overwhelmingly the `else` fallthrough, which made an assessed
     #: MEDIUM and an unrated action indistinguishable by level alone.
     _MEDIUM_RISK_ACTIONS: Set[Tuple[str, str]] = {
+        # media_analysis: settings, human field edits, and actions that can write clip
+        # metadata into Resolve. cleanup_artifacts is HIGH when frames_only=false (below).
+        ("media_analysis", "update_shot_field"),
+        ("media_analysis", "update_clip_field"),
+        ("media_analysis", "revert_field"),
+        ("media_analysis", "set_ai_governance"),
+        ("media_analysis", "set_caps_preset"),
+        ("media_analysis", "publish_clip_metadata"),
+        ("media_analysis", "commit_vision"),
+        ("media_analysis", "plan"),
+        ("media_analysis", "analyze_file"),
+        ("media_analysis", "analyze_clip"),
+        ("media_analysis", "analyze_bin"),
+        ("media_analysis", "analyze_project"),
+        ("media_analysis", "analyze_sequence"),
+        ("media_analysis", "analyze_timeline"),
+        ("media_analysis", "cleanup_artifacts"),
         # Plugin-folder installs: a new file, or a replaced one with
         # overwrite=true, that Resolve or Fusion will later load and run.
         # MEDIUM, not HIGH: audited and dry-run-honest, but not blocked by
@@ -392,6 +601,110 @@ class RiskClassificationHook(LifecycleHook):
         # Importing or switching the active comp changes what renders.
         ("timeline_item_fusion", "import_comp"),
         ("timeline_item_fusion", "load_comp"),
+        # Overwrites a saved layout preset, or deletes one. Window layout only,
+        # but neither has an inverse.
+        ("layout_presets", "update"),
+        ("layout_presets", "delete"),
+        # Switching the open project or database closes the current project.
+        # An unsaved Untitled Project is lost on the switch.
+        ("project_manager_cloud", "load"),
+        ("project_manager_database", "set_current"),
+        # MCP server preferences, the safe-mode and confirm-token switches among
+        # them. Every change is recorded and can be set back, but a changed
+        # gate changes what every later call is allowed to do.
+        ("setup", "set"),
+        ("setup", "set_defaults"),
+        ("setup", "configure"),
+        ("setup", "clear"),
+        ("setup", "clear_defaults"),
+        ("setup", "reset"),
+        # Proxy attachment. The original media is untouched and the proxy can be
+        # unlinked or relinked, but renders and playback read the proxy when
+        # proxies are in use. Logged to media_pool_changes with the old path.
+        ("media_pool_item", "link_proxy"),
+        ("media_pool_item", "unlink_proxy"),
+        ("media_pool", "link_proxy_checked"),
+        # Bulk item writes: properties, clip enable/colour or title text across
+        # every item named. Each is set back by hand, but there are many.
+        ("timeline", "bulk_set_item_properties"),
+        ("timeline", "bulk_set_title_text"),
+        # Grade state changed in place, like set_cdl and load_version.
+        ("timeline_item_color", "safe_set_cdl"),
+        ("timeline_item_color", "grade_version_restore"),
+        # Keyframe values and an item's burn-in preset.
+        ("timeline_item", "modify_keyframe"),
+        ("timeline_item", "load_burnin_preset"),
+        # Fusion writes that change an existing tool: input values, expressions,
+        # attributes, the comp's frame range, a loaded .setting.
+        ("fusion_comp", "set_input"),
+        ("fusion_comp", "safe_set_inputs"),
+        ("fusion_comp", "bulk_set_inputs"),
+        ("fusion_comp", "bulk_set_expressions"),
+        ("fusion_comp", "set_text_plus"),
+        ("fusion_comp", "set_attrs"),
+        ("fusion_comp", "set_frame_range"),
+        ("fusion_comp", "group_settings_load"),
+        # Switching the open project or database closes the current one; an
+        # unsaved Untitled Project is lost. CreateProject opens the new
+        # project, so creating one is a switch too.
+        ("project_manager", "load"),
+        ("project_manager", "create"),
+        ("project_manager", "safe_project_create"),
+        ("project_manager", "safe_set_current_database"),
+        # Project, render and preference settings changed in place.
+        ("project_manager", "safe_set_project_settings"),
+        ("project_settings", "set_setting"),
+        ("project_settings", "set_preset"),
+        ("project_settings", "apply_fairlight_preset"),
+        ("project_settings", "load_burnin_preset"),
+        ("render", "set_settings"),
+        ("render", "safe_set_render_settings"),
+        ("render", "set_format_and_codec"),
+        ("render", "set_mode"),
+        ("render", "load_preset"),
+        ("resolve_control", "load_user_preferences_preset"),
+        ("resolve_control", "set_mcp_update_policy"),
+        ("resolve_control", "clear_mcp_update_preferences"),
+        # Renders a file from the timeline: writes output, edits nothing.
+        ("render", "safe_quick_export"),
+        # Inserts audio into the current timeline at the playhead. Archived
+        # like a timeline write (TIMELINE_EDITS_FROM_OTHER_TOOLS).
+        ("project_settings", "insert_audio"),
+        # Analysis results and records cleared; re-runnable, not restorable.
+        ("project_settings", "reset_intellisearch_analysis"),
+        ("media_pool_item", "clear_transcription"),
+        ("media_pool_item", "clear_audio_classification"),
+        ("folder", "clear_transcription"),
+        ("folder", "clear_audio_classification"),
+        ("resolve_control", "clear_executions"),
+        # Clip metadata and properties: arbitrary keys (reel, timecode, input
+        # LUT among them), so the blast radius is whatever the caller set.
+        ("media_pool_item", "set_metadata"),
+        ("media_pool_item", "set_third_party_metadata"),
+        ("media_pool_item", "set_clip_property"),
+        # Timeline audio and markers changed in place; pool clips synced.
+        ("timeline", "safe_set_audio_properties"),
+        ("timeline", "safe_auto_sync_audio"),
+        ("timeline_markers", "move_annotations"),
+        # Writes the name pattern missed. Clip metadata copied, normalised or
+        # reorganised into bins; marker custom data synced.
+        ("media_pool", "copy_metadata"),
+        ("media_pool", "normalize_metadata"),
+        ("media_pool", "organize_clips"),
+        ("timeline_markers", "sync_marker_custom_data"),
+        # Saves the open project and switches to a scratch project and back.
+        ("media_pool", "capture_media_template"),
+        # 21.0 AI speech: renders NEW media (confirm-token gated).
+        ("project_settings", "generate_speech"),
+        # Render queue and output: jobs added with new render settings, renders
+        # started (output files written, existing ones replaced).
+        ("render", "start"),
+        ("render", "quick_export"),
+        ("render", "prepare_render_job"),
+        ("render", "prepare_delivery_job"),
+        ("render", "render_job_lifecycle_probe"),
+        ("edit_engine", "generate_captions"),
+        ("fusion_comp", "render"),
     }
 
     #: Raw graph LUT writes. Their level follows the graph they target (see
@@ -431,8 +744,243 @@ class RiskClassificationHook(LifecycleHook):
     #: "risk unestablished" — noise on the one call an agent makes before
     #: planning (project_manager.snapshot, #251).
     _READ_ONLY_PAIRS = frozenset({
+        # media_analysis: capability probes, status, queries, reports and plans.
+        ("media_analysis", "capabilities"),
+        ("media_analysis", "grade_loop_capabilities"),
+        ("media_analysis", "mix_plan_capabilities"),
+        ("media_analysis", "image_qc_capabilities"),
+        ("media_analysis", "recheck_capabilities"),
+        ("media_analysis", "install_guidance"),
+        ("media_analysis", "batch_job_status"),
+        ("media_analysis", "index_status"),
+        ("media_analysis", "db_status"),
+        ("media_analysis", "strata_status"),
+        ("media_analysis", "summarize"),
+        ("media_analysis", "session_start_context"),
+        ("media_analysis", "find_similar"),
+        ("media_analysis", "strata_query"),
+        ("media_analysis", "take_diff"),
+        ("media_analysis", "cut_candidates"),
+        ("media_analysis", "coverage_report"),
+        ("media_analysis", "timeline_strata"),
+        ("media_analysis", "prepare_bin_briefing"),
+        ("media_analysis", "plan_story_beats"),
+        ("media_analysis", "assess_grade"),
+        ("media_analysis", "review_timeline_markers"),
+        ("media_analysis", "detect_sync_events"),
         ("dctl", "validate_native"),
         ("project_manager", "snapshot"),
+        # Builds a setup sheet (shot list) from the timeline's items.
+        ("edit_engine", "setup_sheet"),
+        # Reads whose names carry no read verb: plans, audits, capability and
+        # boundary reports, lists, searches, probes that change nothing, file
+        # exports of what is already there, frame captures and contact sheets.
+        # Every dispatched action now has a rating, so safe mode can refuse the
+        # ones that do not (`destructive_hook._inner`).
+        # color_group
+        ("color_group", "list"),
+        # dctl
+        ("dctl", "list"),
+        ("dctl", "path"),
+        ("dctl", "template"),
+        ("dctl", "validate"),
+        # edit_engine
+        ("edit_engine", "conform_lint"),
+        ("edit_engine", "first_impression"),
+        ("edit_engine", "journal"),
+        ("edit_engine", "plan_beat_cuts"),
+        ("edit_engine", "plan_broll"),
+        ("edit_engine", "plan_dead_space_markers"),
+        ("edit_engine", "plan_prebalance"),
+        ("edit_engine", "plan_reference_match"),
+        ("edit_engine", "plan_report"),
+        ("edit_engine", "plan_selects"),
+        ("edit_engine", "plan_silence_ripple"),
+        ("edit_engine", "plan_string_out"),
+        ("edit_engine", "plan_swap"),
+        ("edit_engine", "plan_tighten"),
+        ("edit_engine", "plan_transcript_tighten"),
+        ("edit_engine", "plan_turnover"),
+        ("edit_engine", "propose_structure"),
+        ("edit_engine", "rank_takes"),
+        ("edit_engine", "rule_of_six_audit"),
+        ("edit_engine", "search_spoken_content"),
+        ("edit_engine", "sound_density_audit"),
+        ("edit_engine", "split_edit_audit"),
+        # folder
+        ("folder", "export"),
+        ("folder", "is_stale"),
+        # fuse_plugin
+        ("fuse_plugin", "list"),
+        ("fuse_plugin", "path"),
+        ("fuse_plugin", "template"),
+        ("fuse_plugin", "validate"),
+        # fusion_comp
+        ("fusion_comp", "find_tool"),
+        ("fusion_comp", "fusion_boundary_report"),
+        ("fusion_comp", "fusion_graph_capabilities"),
+        ("fusion_comp", "group_settings_export"),
+        # graph
+        ("graph", "action_help"),
+        # knowledge
+        ("knowledge", "capabilities"),
+        ("knowledge", "get"),
+        ("knowledge", "schema"),
+        ("knowledge", "search"),
+        ("knowledge", "topics"),
+        # layout_presets
+        ("layout_presets", "list"),
+        ("layout_presets", "export"),
+        # lut
+        ("lut", "capabilities"),
+        ("lut", "list"),
+        ("lut", "path"),
+        # media_pool
+        ("media_pool", "ingest_capabilities"),
+        ("media_pool", "media_pool_boundary_report"),
+        ("media_pool", "metadata_field_inventory"),
+        # project_manager
+        ("project_manager", "database_capabilities"),
+        ("project_manager", "diff_to_spec"),
+        ("project_manager", "lint"),
+        ("project_manager", "list"),
+        ("project_manager", "plan_spec"),
+        ("project_manager", "preset_lifecycle_probe"),
+        ("project_manager", "project_boundary_report"),
+        ("project_manager", "project_capabilities"),
+        ("project_manager", "project_settings_snapshot"),
+        # project_manager_database
+        ("project_manager_database", "list"),
+        # project_manager_folders
+        ("project_manager_folders", "list"),
+        # project_settings
+        ("project_settings", "project_summary"),
+        # render
+        ("render", "is_rendering"),
+        ("render", "quick_export_capabilities"),
+        ("render", "quick_export_presets"),
+        ("render", "render_capabilities"),
+        ("render", "resolve_delivery_target"),
+        ("render", "validate_render_settings"),
+        ("render", "verify_output"),
+        # resolve_control
+        ("resolve_control", "api_surface"),
+        ("resolve_control", "api_truth"),
+        ("resolve_control", "connected_clients"),
+        ("resolve_control", "control_panel_status"),
+        ("resolve_control", "describe_api"),
+        ("resolve_control", "is_studio"),
+        ("resolve_control", "job_status"),
+        ("resolve_control", "mcp_update_status"),
+        ("resolve_control", "report_issue"),
+        ("resolve_control", "runtime_mode"),
+        ("resolve_control", "search_api"),
+        ("resolve_control", "transport_status"),
+        ("resolve_control", "verification_stats"),
+        # script_plugin
+        ("script_plugin", "categories"),
+        ("script_plugin", "extension_boundary_report"),
+        ("script_plugin", "extension_capabilities"),
+        ("script_plugin", "list"),
+        ("script_plugin", "path"),
+        ("script_plugin", "refresh_or_restart_required"),
+        ("script_plugin", "template"),
+        ("script_plugin", "validate"),
+        # setup
+        ("setup", "capabilities"),
+        ("setup", "get"),
+        ("setup", "options"),
+        ("setup", "schema"),
+        # timeline
+        ("timeline", "action_help"),
+        ("timeline", "audio_capabilities"),
+        ("timeline", "audio_mapping_report"),
+        ("timeline", "audio_mix_capability_report"),
+        ("timeline", "build_relink_plan"),
+        ("timeline", "clip_where"),
+        ("timeline", "compare_timelines"),
+        ("timeline", "conform_boundary_report"),
+        ("timeline", "conform_capabilities"),
+        ("timeline", "detect_gaps_overlaps"),
+        ("timeline", "detect_missing_media"),
+        ("timeline", "edit_kernel_capabilities"),
+        ("timeline", "export"),
+        ("timeline", "extract_source_frame_ranges"),
+        ("timeline", "fairlight_boundary_report"),
+        ("timeline", "film_preflight"),
+        ("timeline", "film_snapshot"),
+        ("timeline", "list"),
+        ("timeline", "list_locks"),
+        # Per-client locks: process-local state, no Resolve or project write.
+        ("timeline", "lock"),
+        ("timeline", "unlock"),
+        ("timeline", "marker_thumbnail_review"),
+        ("timeline", "offline_fallback_capabilities"),
+        ("timeline", "propose_cuts"),
+        ("timeline", "source_range_report"),
+        ("timeline", "story_spine_report"),
+        ("timeline", "subtitle_generation_probe"),
+        ("timeline", "thumbnail_contact_sheet"),
+        ("timeline", "title_property_scan"),
+        ("timeline", "transcription_capabilities"),
+        ("timeline", "voice_isolation_capabilities"),
+        # timeline_frame
+        ("timeline_frame", "capabilities"),
+        ("timeline_frame", "capture"),
+        # timeline_item_color
+        ("timeline_item_color", "action_help"),
+        ("timeline_item_color", "color_group_capabilities"),
+        ("timeline_item_color", "gallery_capabilities"),
+        ("timeline_item_color", "grade_boundary_report"),
+        ("timeline_item_color", "grade_capabilities"),
+        ("timeline_item_color", "grade_evidence_base"),
+        ("timeline_item_color", "grade_version_snapshot"),
+        # timeline_markers
+        ("timeline_markers", "annotation_boundary_report"),
+        ("timeline_markers", "annotation_capabilities"),
+        ("timeline_markers", "compare_cue_sheets"),
+        ("timeline_markers", "normalize_marker_payload"),
+        # timeline_versioning
+        ("timeline_versioning", "diff_timelines"),
+        ("timeline_versioning", "diff_versions"),
+        ("timeline_versioning", "media_pool_changes"),
+        ("timeline_versioning", "registry"),
+    })
+    #: Navigation: what is current, selected or shown changes, and no content
+    #: does. Rated LOW and not destructive, so they need no gate and archive
+    #: nothing; safe mode never blocks them. Without this they fell to the
+    #: name heuristic ("set_"/"restore_") and read as unestablished writes.
+    _NAVIGATION_ACTIONS = frozenset({
+        ("timeline", "set_current"),
+        ("timeline_markers", "set_current_timecode"),
+        ("media_pool", "set_current_folder"),
+        ("media_pool", "set_selected"),
+        ("project_manager_folders", "open"),
+        ("project_manager_folders", "goto_parent"),
+        ("project_manager_folders", "goto_root"),
+        ("resolve_control", "open_page"),
+        ("resolve_control", "set_keyframe_mode"),
+        # A UI snapshot: page, current timeline and playhead, saved and put back.
+        ("resolve_control", "save_state"),
+        ("resolve_control", "restore_state"),
+        # UI and session state: the viewer, Finder reveal, playback transport,
+        # the control panel, Resolve launch, undo brackets, LUT list refresh,
+        # the MCP's own execution journal and analysis-run bookkeeping.
+        ("media_pool", "refresh"),
+        ("media_pool_item", "open_in_viewer"),
+        ("media_storage", "reveal"),
+        ("fusion_comp", "start_undo"),
+        ("fusion_comp", "end_undo"),
+        ("project_settings", "refresh_luts"),
+        ("resolve_control", "transport_press"),
+        ("resolve_control", "open_control_panel"),
+        ("resolve_control", "close_control_panel"),
+        ("resolve_control", "launch"),
+        ("resolve_control", "begin_execution"),
+        ("resolve_control", "end_execution"),
+        ("resolve_control", "disable_background_tasks_for_current_session"),
+        ("timeline_versioning", "begin_run"),
+        ("timeline_versioning", "end_run"),
     })
 
     @classmethod
@@ -474,6 +1022,11 @@ class RiskClassificationHook(LifecycleHook):
             and pair not in cls._MEDIUM_RISK_ACTIONS
             and pair not in cls._GRAPH_LUT_ACTIONS
             and (action.startswith("delete_") or action.startswith("remove_"))
+        ) or (
+            # frames_only=false deletes the whole analysis root, brain DB included,
+            # and with it every human correction. Frames alone are regenerable.
+            pair == ("media_analysis", "cleanup_artifacts")
+            and not coerce_bool(params.get("frames_only", params.get("framesOnly")), True)
         ):
             level = RiskLevel.HIGH
             destructive = True
@@ -517,6 +1070,11 @@ class RiskClassificationHook(LifecycleHook):
                 else BlastRadius.ITEM
             )
             reasons.append(f"Recoverable edit to existing state: {action}")
+        elif pair in cls._NAVIGATION_ACTIONS:
+            level = RiskLevel.LOW
+            destructive = False
+            radius = BlastRadius.ITEM
+            reasons.append(f"Navigation: '{action}' changes what is current or shown, not content")
         elif any(action.startswith(p) for p in cls._READ_ONLY_PREFIXES) or action in {"read", "status", "info"} or pair in cls._READ_ONLY_PAIRS:
             level = RiskLevel.LOW
             destructive = False

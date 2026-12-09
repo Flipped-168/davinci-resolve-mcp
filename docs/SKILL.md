@@ -258,6 +258,42 @@ the fix is the archive taken before the edit. These refusals are
 ran. This guard catches the switch; it does not lock clients out of each other.
 For concurrent agents, pin every call and give each agent its own timeline.
 
+Calls into Resolve are serialised machine-wide. Every tool body, including
+`media_analysis`, holds one gate that is shared by this server's threads, any
+other server instance and the control panel. A second call waits. If another
+process holds the gate for longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds
+(default 30), the call returns `RESOLVE_BUSY` with `state.busy_with` naming the
+holder. Retry once that operation finishes.
+
+A confirm token is bound to the project that was open when it was issued. Spent
+after a project switch, it is refused with `PROJECT_CHANGED`. The current
+analysis run is tracked per project, so edits made after a switch are recorded
+against that project's run. A networked server process can serve several MCP clients
+at once. They share one Resolve, one open project and one current timeline, but
+each client is told apart. A confirm token is bound to the client that was shown
+the preview: another client presenting it gets `CONFIRM_TOKEN_OTHER_CLIENT`, and
+the token stays good for its owner. Records written on a networked server carry
+the client in their actor (`network-http:<pid>:<client-id>`), and a
+`RESOLVE_BUSY` reply names the client holding Resolve. Call
+`resolve_control(action="connected_clients")` to see which clients are
+connected and which one you are; check it before a destructive edit on a shared
+server, and pin the timeline on every call.
+
+**Lock the timeline you are editing on a shared server.**
+`timeline(action="lock", params={"timeline_id": ...})` claims it for your
+client without switching to it. While you hold it, another client's write that
+would land on it is refused with `TIMELINE_LOCKED` before anything runs. That
+covers edits, a confirm-token preview, a rename and
+`media_pool(action="delete_timelines")`. Reads, dry runs, navigation and other
+timelines are unaffected. `unlock` (or `unlock` with `all=true`) releases it,
+and `list_locks` shows who holds what. A lock lapses when its holder
+disconnects or makes no request for `RESOLVE_MCP_TIMELINE_LOCK_IDLE` seconds
+(default 1800), and when the server restarts. Another client cannot release
+yours. Locks live in one server process. They do not stop the Resolve UI,
+another server process, the control panel or the batch CLI. On
+`TIMELINE_LOCKED`, work on a duplicate or another timeline; do not retry the
+write in a loop.
+
 The envelope is namespaced under `_operation` rather than merged into the top
 level because `status`, `operation`, `warnings`, `result` and `changes` are all
 already domain keys on this server (a background job's `status` is `"done"`, a
@@ -419,6 +455,16 @@ confirm-token gate. What the granular hook does **not** do is duplicate the
 timeline into an Archive bin first, as the compound hook does: a granular write
 has no recovery version, and a refused-or-audited call is the whole of its
 safety. Use the compound server when you want the archive.
+
+**Compound safe mode fails closed.** On the compound server every dispatched
+action carries a risk rating. While `destructive.safe_mode` is on, HIGH and
+CRITICAL actions are refused unless the call passes
+`allow_risky_operation: true`, and so is any action the server does not have a
+rating for. A refused call's message says which case applied. Reads,
+navigation and LOW/MEDIUM writes run as before. `media_analysis` is covered too.
+`cleanup_artifacts` is MEDIUM when it deletes frames only, and HIGH with
+`frames_only: false`, which deletes the whole analysis root, brain database and
+human corrections included.
 
 ### The advanced server (`davinci-resolve-advanced-mcp`)
 
@@ -1128,6 +1174,15 @@ flags a cut-off preview — `source` says which route ran),
 `remove_motion_blur(deblur_option?)` (Resolve 21+; AI Extras / confirm-token gated as noted above),
 `get_audio_mapping`, `get_mark_in_out`, `set_mark_in_out`
 
+Media identity: `replace_clip`, `replace_clip_preserve_sub_clip` and
+`link_full_resolution_media` here, like `media_pool`'s `relink`, `unlink`,
+`safe_relink`, `safe_unlink` and `link_full_resolution_checked`, are HIGH. Safe
+mode blocks them, and the first call returns a `confirm_token` whose preview
+lists each clip's current path. The proxy links are MEDIUM. Every applied
+identity write records the clip's paths before and after in
+`timeline_versioning(action="media_pool_changes")`; Resolve itself keeps no
+record of the old path.
+
 **`media_pool_item_markers`** — Markers and flags on clips in the Media Pool.
 All actions require a `clip_id`.
 
@@ -1700,9 +1755,12 @@ Key actions:
   addressable entity is a media_pool_item, not a timeline.
 - `rollback(timeline_name, version, analysis_run_id?)` — archive current first,
   then duplicate the archived version back as a new `<name>_rolled_back_<HHMMSS>`.
-- `prune(timeline_name, keep_n=10)` — collapse old versions to `.drt` exports
-  under `<project>/_soul/timeline_versions/<slug>/` and remove them from the
-  bin. DB row preserved with `drt_export_path` populated for later rollback.
+- `prune(timeline_name, keep_n=10, confirm_token?)` — collapse old versions to
+  `.drt` exports under `<project>/_soul/timeline_versions/<slug>/` and remove
+  them from the bin. DB row preserved with `drt_export_path` populated for later
+  rollback. Rated HIGH: safe mode blocks it, and the first call returns a
+  `confirm_token` with the versions it would prune. A version whose export
+  fails stays in the bin.
 - `registry()` — cross-project brain-edits registry that lives at the analysis
   base root (one level above each project_root). Mirrors `analysis_registry.json`.
 
@@ -2164,6 +2222,14 @@ boundary helpers: `grade_capabilities`, `probe_grade_item`,
 `grade_boundary_report`. See `docs/kernels/color-grade-kernel.md` for the live-tested
 support map, and `docs/guides/color-decision-guide.md` for the practical distinction
 between direct API color controls and opaque full-grade artifacts.
+
+The grade writers are rated and archive the timeline before they run (once per
+analysis run) with a `brain_edits` row: `bulk_match_to_hero`, `safe_copy_grade`,
+`safe_apply_drx` and `timeline.apply_look_to_items` are HIGH, so safe mode blocks
+them; `safe_set_cdl` and `grade_version_restore` are MEDIUM. `propose_grade` only
+plans unless `execute=true`. LUT exports (`export_lut`, `safe_export_lut`) write a
+file and archive nothing. Fusion graph writes (`fusion_comp` `add_tool`,
+`set_input`, `bulk_set_inputs`, `set_text_plus` and the rest) archive the same way.
 
 **`timeline_item_takes`** — Take management.
 

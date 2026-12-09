@@ -180,7 +180,7 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
         "save_user_preferences_preset", "load_user_preferences_preset",
         "delete_user_preferences_preset", "import_user_preferences_preset",
         "export_user_preferences_preset", "open_control_panel", "control_panel_status",
-        "close_control_panel", "save_state", "restore_state",
+        "connected_clients", "close_control_panel", "save_state", "restore_state",
     ],
     'script_plugin': [
         "path", "categories", "list", "install", "remove", "read", "validate", "template",
@@ -192,8 +192,8 @@ TOOL_ACTIONS: Dict[str, List[str]] = {
         "schema", "get_defaults", "set_defaults", "clear_defaults",
     ],
     'timeline': [
-        "set_output_blanking", "normalize_audio_level", "auto_align_clips",
-        "get_normalize_audio_modes", "get_output_blanking", "author_offline",
+        "lock", "unlock", "list_locks", "set_output_blanking", "normalize_audio_level",
+        "auto_align_clips", "get_normalize_audio_modes", "get_output_blanking", "author_offline",
         "offline_fallback_capabilities", "film_stems_return", "film_preflight", "film_snapshot",
         "list", "get_current", "set_current", "get_name", "set_name", "get_start_frame",
         "get_end_frame", "get_start_timecode", "set_start_timecode", "get_track_count", "add_track",

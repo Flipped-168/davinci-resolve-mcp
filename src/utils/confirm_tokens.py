@@ -6,6 +6,13 @@ second call carrying that token is allowed through. Tokens are short-lived,
 single-use, bound to one action name, and bound to a fingerprint of the params, so
 a token issued for one target set is refused when the targets change.
 
+A token is also bound to the MCP client session that asked for it. A networked
+server serves several clients from one process; without that binding one client
+could spend a token minted for another, confirming a mutation its own user never
+previewed. A token presented by another client is refused with
+CONFIRM_TOKEN_OTHER_CLIENT and stays valid for the client that holds it. Outside an
+MCP request (the control panel) no client is known and nothing is bound.
+
 Tokens live in the process that issued them. The compound server and the granular
 (`--full`) server are separate processes and therefore hold separate stores; a
 token from one is not honoured by the other, which is what the CONFIRM_TOKEN_INVALID
@@ -29,6 +36,8 @@ import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, Optional
+
+from src.utils import client_session
 
 #: Long enough for a human to read a preview and decide, short enough that a token
 #: left lying around in a transcript is not a standing authorisation.
@@ -168,11 +177,18 @@ class ConfirmTokenStore:
         params: Optional[Dict[str, Any]],
         preview: Dict[str, Any],
         target_timeline: Optional[Dict[str, Any]] = None,
+        target_project: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Mint a token and return the pending_user_decision response shape."""
+        """Mint a token and return the pending_user_decision response shape.
+
+        `target_project` ({name, id}) binds the token to the project that was open
+        when it was issued: a token is a confirmation of one mutation in one
+        project, and the same params can name a different object after a switch.
+        """
         token = uuid.uuid4().hex
         expires_at = time.time() + self.ttl_seconds
         bound_timeline = _normalized_timeline_ref(target_timeline)
+        bound_project = _normalized_timeline_ref(target_project)
         rec: Dict[str, Any] = {
             "action": action,
             "fingerprint": self.fingerprint(action, params),
@@ -181,6 +197,11 @@ class ConfirmTokenStore:
         }
         if bound_timeline is not None:
             rec["target_timeline"] = bound_timeline
+        if bound_project is not None:
+            rec["target_project"] = bound_project
+        client = client_session.current_client()
+        if client is not None:
+            rec["client"] = client
         with self.lock:
             self.gc()
             self.tokens[token] = rec
@@ -203,6 +224,8 @@ class ConfirmTokenStore:
         })
         if bound_timeline is not None:
             body["target_timeline"] = dict(bound_timeline)
+        if bound_project is not None:
+            body["target_project"] = dict(bound_project)
         return body
 
     def consume(
@@ -211,6 +234,7 @@ class ConfirmTokenStore:
         action: str,
         params: Optional[Dict[str, Any]],
         target_timeline: Optional[Dict[str, Any]] = None,
+        target_project: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Redeem a token.
 
@@ -225,9 +249,40 @@ class ConfirmTokenStore:
         token = next((supplied.get(key) for key in TOKEN_PARAM_KEYS if supplied.get(key)), None)
         if not token:
             return None  # Caller is expected to call issue() in this case.
+        current_client = client_session.current_client_id()
         with self.lock:
             self.gc()
-            rec = self.tokens.pop(token, None)  # one-time use, atomic with gc
+            rec = self.tokens.get(token)
+            owner = (rec or {}).get("client") or {}
+            foreign = (
+                rec is not None
+                and owner.get("id") is not None
+                and current_client is not None
+                and owner["id"] != current_client
+            )
+            if not foreign:
+                rec = self.tokens.pop(token, None)  # one-time use, atomic with gc
+        if foreign:
+            # Not popped: the token stays good for the client that was shown the
+            # preview. Spending it here would let one client confirm, or burn, a
+            # mutation another client's user is still deciding on.
+            owner_label = client_session.client_label(owner) or owner.get("id")
+            return self._err(
+                f"confirm_token was issued to another client ({owner_label}) of this "
+                "server; a client can only confirm a preview it was shown",
+                code="CONFIRM_TOKEN_OTHER_CLIENT",
+                category="destructive_blocked",
+                retryable=False,
+                remediation=(
+                    f"Re-call {action} without confirm_token to receive a preview and "
+                    "a token of your own."
+                ),
+                state={
+                    "issued_to": dict(owner),
+                    "presented_by": current_client,
+                    "stage": "confirm_token validation",
+                },
+            )
         if rec is None:
             return self._err(
                 "confirm_token is invalid, expired, or was issued by a different "
@@ -259,6 +314,30 @@ class ConfirmTokenStore:
                     "Either re-issue the token with current params or roll back "
                     "the params change."
                 ),
+            )
+        expected_pr = _normalized_timeline_ref(rec.get("target_project"))
+        current_pr = _normalized_timeline_ref(target_project)
+        if (
+            expected_pr is not None
+            and current_pr is not None
+            and current_pr["id"] != expected_pr["id"]
+        ):
+            exp_name, cur_name = expected_pr["name"], current_pr["name"]
+            return self._err(
+                f"confirm_token was issued in project {exp_name!r}, but {cur_name!r} is "
+                f"open now; refusing rather than mutating {cur_name!r}",
+                code="PROJECT_CHANGED",
+                category="busy",
+                retryable=False,
+                remediation=(
+                    f"Open project {exp_name!r} again, or re-call {action} without "
+                    f"confirm_token in {cur_name!r} to obtain a token for it."
+                ),
+                state={
+                    "expected_project": dict(expected_pr),
+                    "current_project": dict(current_pr),
+                    "stage": "confirm_token validation",
+                },
             )
         expected_tl = _normalized_timeline_ref(rec.get("target_timeline"))
         current_tl = _normalized_timeline_ref(target_timeline)

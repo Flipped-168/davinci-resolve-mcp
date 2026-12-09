@@ -74,6 +74,51 @@ SAFE_MODE_BLOCKED_RISK_LEVELS: FrozenSet[str] = frozenset({
 # replace_clip/link_*). The test_destructive_registry_drift guard asserts every
 # string here is a real handler so this can't regress.
 DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
+    # media_analysis writes: local analysis data, settings, human field edits,
+    # clip markers and clip metadata published into Resolve. None touches a
+    # timeline's cut, so NON_TIMELINE_WRITE_TOOLS keeps them out of archiving.
+    "media_analysis": frozenset({
+        "add_sync_event_markers",
+        "analyze_bin",
+        "analyze_clip",
+        "analyze_file",
+        "analyze_project",
+        "analyze_sequence",
+        "analyze_timeline",
+        "backfill_words",
+        "build_embeddings",
+        "build_index",
+        "cancel_batch_job",
+        "cleanup_artifacts",
+        "commit_bin_summary",
+        "commit_entities",
+        "commit_shot_relationships",
+        "commit_shot_vision",
+        "commit_story_beats",
+        "commit_vision",
+        "db_ingest",
+        "deepen",
+        "detect_entities",
+        "detect_shot_relationships",
+        "grade_loop",
+        "measure_loudness",
+        "mix_plan",
+        "plan",
+        "publish_clip_metadata",
+        "rebuild_index",
+        "resolve_output_root",
+        "resume_batch_job",
+        "revert_field",
+        "run_batch_job_slice",
+        "set_ai_governance",
+        "set_caps_preset",
+        "set_panel_state",
+        "start_batch_job",
+        "strata_run",
+        "update_clip_field",
+        "update_shot_field",
+        "vision_pending_sweep",
+    }),
     # Plugin-folder writes. These create, replace and delete files that Resolve
     # and Fusion later load and run: a Fuse registers on the next restart, a
     # Resolve-page script runs when clicked. Until they were listed here every
@@ -96,28 +141,92 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
     # delete) on tools that carried no @_destructive_op, so safe mode never saw
     # them. Plus the 21.0 AI deblur, rated MEDIUM: it creates media, and is
     # registered so it is audited and its dry run is honest.
-    "folder": frozenset({"remove_motion_blur"}),
-    "fusion_comp": frozenset({"add_modifier", "delete_keyframe", "delete_tool"}),
-    "gallery_stills": frozenset({"delete_stills"}),
-    "media_pool_item": frozenset({"remove_motion_blur"}),
+    "folder": frozenset({"remove_motion_blur", "clear_transcription", "clear_audio_classification",
+                         "transcribe_audio", "perform_audio_classification",
+                         "analyze_for_intellisearch", "analyze_for_slate"}),
+    # Project-level and app-level writes on tools that carried no
+    # @_destructive_op until the write backlog was closed: every gate now sees
+    # them. None mutates the working timeline (NON_TIMELINE_WRITE_TOOLS).
+    "color_group": frozenset({"set_name"}),
+    "gallery": frozenset({"create_power_grade_album", "create_still_album",
+                          "set_album_name", "set_current_album"}),
+    "layout_presets": frozenset({"delete", "import_preset", "load", "save", "update"}),
+    "media_storage": frozenset({"add_clip_mattes", "add_timeline_mattes", "import_to_pool"}),
+    "project_manager_cloud": frozenset({"create", "import_project", "load", "restore"}),
+    "project_manager_database": frozenset({"set_current"}),
+    "project_manager_folders": frozenset({"create", "delete"}),
+    "setup": frozenset({"clear", "clear_defaults", "configure", "reset", "set", "set_defaults"}),
+    # The version chain itself. Registered under a timeline tool but listed in
+    # NON_MUTATING_TIMELINE_ACTIONS: none of the three edits the working
+    # timeline, and rollback archives the current state on its own.
+    "timeline_versioning": frozenset({"archive_current", "prune", "rollback"}),
+    "fusion_comp": frozenset({
+        "add_modifier", "delete_keyframe", "delete_tool",
+        # Every Fusion graph write, so each archives the timeline (once per run)
+        # and leaves a brain_edits row.
+        "add_tool", "safe_add_tool", "add_fusion_mask", "add_keyframe", "connect",
+        "safe_connect_tools", "disconnect", "copy_tool", "set_position", "auto_arrange",
+        "set_input", "safe_set_inputs", "bulk_set_inputs", "bulk_set_expressions",
+        "set_text_plus", "set_attrs", "set_frame_range", "group_settings_load",
+        "group_settings_splice_inputs", "render",
+    }),
+    "gallery_stills": frozenset({"delete_stills", "import_stills", "set_label", "grab_and_export"}),
+    "media_pool_item": frozenset({"remove_motion_blur",
+                                  # Media identity; logged to media_pool_changes.
+                                  "replace_clip", "replace_clip_preserve_sub_clip",
+                                  "link_full_resolution_media", "link_proxy", "unlink_proxy",
+                                  # Labels, colours, marks, metadata, analysis clears.
+                                  "set_name", "set_clip_color", "clear_clip_color",
+                                  "set_mark_in_out", "clear_mark_in_out", "set_metadata",
+                                  "set_third_party_metadata", "set_clip_property",
+                                  "clear_transcription", "clear_audio_classification",
+                                  "transcribe_audio", "perform_audio_classification",
+                                  "analyze_for_intellisearch", "analyze_for_slate",
+                                  "extract_frames", "monitor_growing_file"}),
     "media_pool_item_markers": frozenset({
         "delete_at_frame",
         "delete_by_color",
         "delete_by_custom_data",
+        # Shared with media_pool_item (one handler, same rating).
+        "replace_clip_preserve_sub_clip",
+        "link_full_resolution_media",
+        "set_name",
+        "add",
+        "add_flag",
+        "clear_flags",
+        "update_custom_data",
+        "monitor_growing_file",
     }),
     # apply_spec creates projects, bins and timelines and changes settings.
     # It was missing here, so safe mode and the audit log never saw it, while
     # it could also run shell hooks from the spec (GHSA-x2fm-g3cm-6x5w). The
     # hooks no longer run from an MCP call; this entry makes the rest gated.
     "project_manager": frozenset({"apply_spec", "archive", "delete",
-                                  "safe_project_archive", "safe_project_delete"}),
-    "project_settings": frozenset({"delete_color_group"}),
-    "render": frozenset({"delete_all_jobs", "delete_job", "delete_preset"}),
-    "render_presets": frozenset({"delete_burnin"}),
+                                  "safe_project_archive", "safe_project_delete",
+                                  "create", "safe_project_create", "load",
+                                  "safe_set_current_database", "safe_set_project_settings",
+                                  "import_project", "safe_project_import", "restore",
+                                  "safe_project_restore", "safe_project_export", "save",
+                                  "close"}),
+    "project_settings": frozenset({"delete_color_group", "set_setting", "set_preset",
+                                   "apply_fairlight_preset", "load_burnin_preset",
+                                   "insert_audio", "reset_intellisearch_analysis",
+                                   "set_name", "add_color_group", "generate_speech"}),
+    "render": frozenset({"delete_all_jobs", "delete_job", "delete_preset",
+                         "set_settings", "safe_set_render_settings", "set_format_and_codec",
+                         "set_mode", "load_preset", "safe_quick_export", "add_job",
+                         "save_preset", "start", "stop", "quick_export",
+                         "prepare_render_job", "prepare_delivery_job",
+                         "render_job_lifecycle_probe"}),
+    "render_presets": frozenset({"delete_burnin", "import_render", "import_burnin"}),
     # set_high_priority: an app-wide setting with no getter on any build, and
     # irreversible for the session before 21.1 (issue #207). A write every gate
     # must see, even though it touches no project content.
-    "resolve_control": frozenset({"delete_user_preferences_preset", "set_high_priority"}),
+    "resolve_control": frozenset({"delete_user_preferences_preset", "set_high_priority",
+                                  "load_user_preferences_preset", "import_user_preferences_preset",
+                                  "save_user_preferences_preset", "set_mcp_update_policy",
+                                  "clear_mcp_update_preferences", "clear_executions",
+                                  "quit", "ignore_mcp_update", "snooze_mcp_update"}),
     "media_pool": frozenset({
         "delete_clips",
         "delete_folders",
@@ -135,8 +244,31 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "auto_sync_audio",
         "set_clip_marks",
         "clear_clip_marks",
+        # Metadata copied/normalised, clips organised into bins, annotations
+        # copied onto clips, a scratch-project media capture.
+        "copy_metadata",
+        "normalize_metadata",
+        "organize_clips",
+        "copy_clip_annotations",
+        "capture_media_template",
+        # Imports and bins: added to the pool.
+        "add_subfolder",
+        "import_media",
+        "import_folder",
+        "import_timeline",
+        "safe_import_media",
+        "safe_import_folder",
+        "safe_import_sequence",
+        # Media identity (which file a clip points at).
+        "relink",
+        "unlink",
+        "safe_relink",
+        "safe_unlink",
+        "link_proxy_checked",
+        "link_full_resolution_checked",
     }),
     "edit_engine": frozenset({
+        "generate_captions",
         "execute_selects",
         "execute_tighten",
         "execute_silence_ripple",
@@ -188,8 +320,25 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         # apply call (preview=false) mutates; is_preview_only keeps the default
         # preview call from archiving a version.
         "film_stems_return",
+        # An interchange file written from the timeline.
+        "author_offline",
+        # New timelines, renames, audio properties, pool audio sync.
+        "set_name",
+        "create_variant_from_ranges",
+        "import_from_drp",
+        "import_timeline_checked",
+        "safe_set_audio_properties",
+        "safe_auto_sync_audio",
+        # Bulk item and grade writers.
+        "bulk_set_item_properties",
+        "bulk_set_title_text",
+        "apply_look_to_items",
     }),
     "timeline_markers": frozenset({
+        "copy_annotations",
+        "sync_marker_custom_data",
+        "clear_annotations_by_scope",
+        "move_annotations",
         "add",
         "delete_at_frame",
         "delete_by_custom_data",
@@ -197,6 +346,8 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "update_custom_data",
     }),
     "timeline_ai": frozenset({
+        "grab_still",
+        "grab_all_stills",
         "detect_scene_cuts",
         "analyze_dolby_vision",
         "create_subtitles",
@@ -228,6 +379,10 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "add_transition",
         "set_speed",
         "set_fades",
+        "add_keyframe",
+        "set_keyframe_interpolation",
+        "modify_keyframe",
+        "load_burnin_preset",
     }),
     "timeline_item_markers": frozenset({
         "add",
@@ -246,6 +401,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "import_comp",
         "load_comp",
         "rename_comp",
+        "set_cache",
     }),
     "timeline_item_color": frozenset({
         "set_cdl",
@@ -265,6 +421,13 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "rename_version",
         "set_color_cache",
         "set_fusion_cache",
+        "bulk_match_to_hero",
+        "safe_apply_drx",
+        "safe_copy_grade",
+        "safe_set_cdl",
+        "safe_export_lut",
+        "grade_version_restore",
+        "propose_grade",
     }),
     "timeline_item_takes": frozenset({
         "add",
@@ -278,6 +441,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "apply_arri_cdl_lut",
         "apply_grade_from_drx",
         "reset_all_grades",
+        "set_node_cache",
     }),
 }
 
@@ -314,10 +478,13 @@ NO_ARCHIVE_ON_KEYS: Dict[Tuple[str, str], frozenset] = {
 # that there is no project state to log.
 
 NON_TIMELINE_WRITE_TOOLS: frozenset = frozenset({
-    "dctl", "fuse_plugin", "lut", "script_plugin",
+    "dctl", "fuse_plugin", "lut", "script_plugin", "media_analysis",
     "folder", "gallery_stills", "media_pool_item", "media_pool_item_markers",
     "project_manager", "project_settings", "render", "render_presets",
     "resolve_control",
+    "color_group", "gallery", "layout_presets", "media_storage",
+    "project_manager_cloud", "project_manager_database", "project_manager_folders",
+    "setup",
 })
 
 
@@ -336,6 +503,58 @@ NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("edit_engine", "execute_selects"),
     ("edit_engine", "execute_tighten"),
     ("edit_engine", "execute_silence_ripple"),
+    # New timelines and renames, and a sync of pool clips: the current
+    # timeline's cut is unchanged. A rename archived nothing before it was
+    # registered either (issue #83); it is registered now only to be gated.
+    ("timeline", "set_name"),
+    ("timeline", "create_variant_from_ranges"),
+    ("timeline", "import_from_drp"),
+    ("timeline", "import_timeline_checked"),
+    ("timeline", "safe_auto_sync_audio"),
+    # Files written from the timeline and stills grabbed into the gallery:
+    # the cut is unchanged.
+    ("timeline", "author_offline"),
+    ("timeline_ai", "grab_still"),
+    ("timeline_ai", "grab_all_stills"),
+    ("edit_engine", "generate_captions"),
+    ("fusion_comp", "group_settings_splice_inputs"),
+    ("fusion_comp", "render"),
+    # LUT exports write a file from the item's grade and change nothing in the
+    # timeline; archiving it first only added a version recording no edit.
+    ("timeline_item_color", "export_lut"),
+    ("timeline_item_color", "safe_export_lut"),
+    # The version chain: archive_current and rollback add a timeline, prune
+    # removes archive copies. The working timeline is untouched by all three.
+    ("timeline_versioning", "archive_current"),
+    ("timeline_versioning", "rollback"),
+    ("timeline_versioning", "prune"),
+})
+
+
+#: Writes on the per-clip tools that change which file a clip points at. They
+#: live on NON_TIMELINE_WRITE_TOOLS but are logged like the media_pool tool's
+#: writes: a `media_pool_changes` row carrying the clip's path before and after
+#: (the handler attaches both as `media_identity`). Resolve keeps no record of
+#: the old path, so this row is the only way back.
+MEDIA_POOL_CHANGE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
+    ("media_pool_item", "replace_clip"),
+    ("media_pool_item", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item", "link_full_resolution_media"),
+    ("media_pool_item", "link_proxy"),
+    ("media_pool_item", "unlink_proxy"),
+    ("media_pool_item_markers", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item_markers", "link_full_resolution_media"),
+})
+
+
+#: Actions of non-timeline tools that change a timeline's cut. They archive
+#: the timeline they edit (and leave a brain_edits row) like a timeline tool's
+#: write, instead of the pool-change path (`media_pool`) or no archive at all
+#: (NON_TIMELINE_WRITE_TOOLS). Both write onto the current timeline, which is
+#: the one the archive copies.
+TIMELINE_EDITS_FROM_OTHER_TOOLS: FrozenSet[Tuple[str, str]] = frozenset({
+    ("media_pool", "append_to_timeline"),
+    ("project_settings", "insert_audio"),
 })
 
 
@@ -400,6 +619,20 @@ DRY_RUN_DEFAULT_TRUE_ACTIONS: frozenset = frozenset({
 # action here without one and the test refuses.
 
 NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
+    # media_analysis: these preview or plan under dry_run themselves.
+    ("media_analysis", "analyze_bin"),
+    ("media_analysis", "analyze_clip"),
+    ("media_analysis", "analyze_file"),
+    ("media_analysis", "analyze_project"),
+    ("media_analysis", "analyze_sequence"),
+    ("media_analysis", "analyze_timeline"),
+    ("media_analysis", "commit_vision"),
+    ("media_analysis", "grade_loop"),
+    ("media_analysis", "measure_loudness"),
+    ("media_analysis", "mix_plan"),
+    ("media_analysis", "plan"),
+    ("media_analysis", "publish_clip_metadata"),
+    ("media_analysis", "start_batch_job"),
     ("media_pool", "clear_clip_marks"),
     ("timeline_markers", "add"),
     ("timeline_item_color", "apply_trace_plan"),
@@ -419,6 +652,51 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("lut", "attenuate"),
     ("lut", "install"),
     ("lut", "remove"),
+    ("media_pool", "safe_relink"),
+    ("media_pool", "safe_unlink"),
+    ("media_pool", "link_proxy_checked"),
+    ("media_pool", "link_full_resolution_checked"),
+    ("fusion_comp", "safe_add_tool"),
+    ("fusion_comp", "safe_connect_tools"),
+    ("fusion_comp", "safe_set_inputs"),
+    ("timeline", "apply_look_to_items"),
+    ("timeline", "bulk_set_item_properties"),
+    ("timeline_item_color", "bulk_match_to_hero"),
+    ("timeline_item_color", "grade_version_restore"),
+    ("timeline_item_color", "safe_apply_drx"),
+    ("timeline_item_color", "safe_copy_grade"),
+    ("timeline_item_color", "safe_export_lut"),
+    ("timeline_item_color", "safe_set_cdl"),
+    ("media_pool", "safe_import_folder"),
+    ("media_pool", "safe_import_media"),
+    ("media_pool", "safe_import_sequence"),
+    ("project_manager", "safe_project_create"),
+    ("project_manager", "safe_project_export"),
+    ("project_manager", "safe_project_import"),
+    ("project_manager", "safe_project_restore"),
+    ("project_manager", "safe_set_current_database"),
+    ("project_manager", "safe_set_project_settings"),
+    ("render", "safe_quick_export"),
+    ("render", "safe_set_render_settings"),
+    ("resolve_control", "clear_executions"),
+    ("timeline", "create_variant_from_ranges"),
+    ("timeline", "import_from_drp"),
+    ("timeline", "import_timeline_checked"),
+    ("timeline", "safe_auto_sync_audio"),
+    ("timeline", "safe_set_audio_properties"),
+    ("media_pool", "copy_clip_annotations"),
+    ("media_pool", "copy_metadata"),
+    ("media_pool", "normalize_metadata"),
+    ("media_pool", "organize_clips"),
+    ("render", "prepare_render_job"),
+    ("render", "render_job_lifecycle_probe"),
+    # setup's writers all honour dry_run and report what would change.
+    ("setup", "set"),
+    ("setup", "set_defaults"),
+    ("setup", "configure"),
+    ("setup", "clear"),
+    ("setup", "clear_defaults"),
+    ("setup", "reset"),
 })
 
 
@@ -586,6 +864,83 @@ the wrapper skips the pre-mutation archive — there's nothing yet to archive.
 
 _PENDING_CONFIRM_CHECK: Optional[_PendingConfirmCheck] = None
 
+_TimelineLockCheck = Callable[..., Optional[Dict[str, Any]]]
+"""Called as fn(tool_name, action, params, timeline_ids=None) for a write that
+lands on a timeline. Returns an error body when another MCP client holds the
+lock on the timeline it would change, else None. `timeline_ids` names targets
+read from params (a timeline delete); None means the pinned or current one."""
+
+_TIMELINE_LOCK_CHECK: Optional[_TimelineLockCheck] = None
+
+#: Writes the archive path skips (NON_MUTATING_TIMELINE_ACTIONS) that still
+#: change the timeline itself, so a lock on it must stop them.
+LOCKED_TIMELINE_EXTRA_WRITES: FrozenSet[Tuple[str, str]] = frozenset({
+    ("timeline", "set_name"),
+})
+
+#: Writes that name the timelines they change in params instead of acting on
+#: the current one: (tool, action) -> param holding a list of timeline ids.
+TIMELINE_TARGETS_FROM_PARAMS: Dict[Tuple[str, str], str] = {
+    ("media_pool", "delete_timelines"): "timeline_ids",
+}
+
+#: Granular modules whose writes land on the current timeline.
+GRANULAR_TIMELINE_MODULES: FrozenSet[str] = frozenset({
+    "src.granular.timeline", "src.granular.timeline_item", "src.granular.graph",
+})
+
+#: Granular writes in those modules that only navigate. A lock must never stop
+#: another client switching away from a locked timeline or moving the playhead.
+GRANULAR_LOCK_EXEMPT: FrozenSet[str] = frozenset({
+    "set_current_timeline", "timeline_set_current_timecode",
+})
+
+
+def register_timeline_lock_check(fn: Optional[_TimelineLockCheck]) -> None:
+    """Install the per-client timeline-lock check (see src/utils/timeline_locks)."""
+    global _TIMELINE_LOCK_CHECK
+    _TIMELINE_LOCK_CHECK = fn
+
+
+def writes_current_timeline(tool_name: str, action: str) -> bool:
+    """True when this registered write changes the pinned or current timeline.
+
+    The same split the wrapper makes before archiving: media-pool changes and
+    the non-timeline tools are out, and so are the actions that leave the source
+    timeline's cut unchanged, except the renames in LOCKED_TIMELINE_EXTRA_WRITES.
+    """
+    key = (tool_name, action)
+    if key in LOCKED_TIMELINE_EXTRA_WRITES:
+        return True
+    if (tool_name == "media_pool" and key not in TIMELINE_EDITS_FROM_OTHER_TOOLS) \
+            or key in MEDIA_POOL_CHANGE_ACTIONS:
+        return False
+    if tool_name in NON_TIMELINE_WRITE_TOOLS and key not in TIMELINE_EDITS_FROM_OTHER_TOOLS:
+        return False
+    return key not in NON_MUTATING_TIMELINE_ACTIONS
+
+
+def _timeline_lock_block(tool_name: str, action: str,
+                         params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The lock check's refusal for this registered write, or None."""
+    if _TIMELINE_LOCK_CHECK is None:
+        return None
+    if _explicit_dry_run_requested(params) and not lacks_native_dry_run(tool_name, action, params):
+        return None  # a native dry run changes nothing
+    ids_key = TIMELINE_TARGETS_FROM_PARAMS.get((tool_name, action))
+    try:
+        if ids_key is not None:
+            raw = (params or {}).get(ids_key)
+            ids = [str(t) for t in raw] if isinstance(raw, (list, tuple)) else (
+                [str(raw)] if raw else [])
+            return _TIMELINE_LOCK_CHECK(tool_name, action, params, timeline_ids=ids)
+        if not writes_current_timeline(tool_name, action):
+            return None
+        return _TIMELINE_LOCK_CHECK(tool_name, action, params)
+    except Exception as exc:  # the check must never break the write it guards
+        logger.warning("timeline lock check raised: %s", exc)
+        return None
+
 
 def _timeline_id(timeline: Any) -> Optional[str]:
     """A timeline's unique id, or None when the handle cannot say."""
@@ -718,6 +1073,8 @@ def _security_block_response(
     recognised: bool = True,
     override_hint: str = "params.allow_risky_operation=true",
 ) -> Dict[str, Any]:
+    what = (f"{risk_level}-risk action" if recognised
+            else "action with no established risk rating")
     return {
         "success": False,
         "status": "blocked_by_security_policy",
@@ -731,7 +1088,7 @@ def _security_block_response(
         },
         "error": {
             "message": (
-                f"Safe mode blocked {risk_level}-risk action "
+                f"Safe mode blocked {what} "
                 f"'{tool_name}.{action}'. "
                 f"Re-call with {override_hint}, or disable "
                 "destructive.safe_mode in setup defaults."
@@ -774,21 +1131,33 @@ def _safe_mode_allows(
 ) -> bool:
     """Whether safe mode lets this call through.
 
-    Only an established HIGH or CRITICAL is blocked. Failing closed on
-    `recognised=False` was measured and rejected: 80 of the 108 registered
-    destructive actions match no risk rule today, `timeline.add_track` and
-    `timeline.duplicate` among them, so it would block three quarters of all
-    edits and teach users to leave safe mode off — weaker in practice than a
-    narrow gate they keep on. The unclassified actions are reported via
-    `risk_established` instead, and want classifying rather than blanket-gating.
+    Safe mode blocks an established HIGH or CRITICAL, and fails closed on an
+    action with no rating at all (`recognised=False`). Every action the
+    compound tools dispatch is rated (tests/test_write_enforcement_ratchet.py
+    fails on a new unrated one), so the unrated case is a new action that
+    skipped classification, and refusing it is the safe default.
+    `allow_risky_operation=true` overrides either refusal for one call.
     """
     if not _safe_mode_enabled():
         return True
-    if risk_level not in SAFE_MODE_BLOCKED_RISK_LEVELS:
+    if recognised and risk_level not in SAFE_MODE_BLOCKED_RISK_LEVELS:
         return True
     if isinstance(params, dict) and params.get("allow_risky_operation") is True:
         return True
     return False
+
+
+def _is_known_action(tool_name: str, action: str) -> bool:
+    """Whether `action` is one the tool advertises. An unknown name goes to the
+    tool's own "unknown action" error (which lists the valid ones) instead of a
+    safe-mode refusal. A tool missing from the index cannot be checked, so every
+    action counts as known."""
+    try:
+        from src.utils.tool_action_index import TOOL_ACTIONS
+    except Exception:
+        return True
+    actions = TOOL_ACTIONS.get(tool_name)
+    return True if actions is None else action in actions
 
 
 def _resolve_versioning_context() -> Optional[Tuple[Any, Any, str, Optional[str]]]:
@@ -831,18 +1200,18 @@ def _extract_analysis_run_id(params: Optional[Dict[str, Any]], project_root: Opt
             )
         except Exception as exc:
             logger.debug("auto-run open failed; falling back to ephemeral id: %s", exc)
-    active = analysis_runs.current_run_id()
+    active = analysis_runs.current_run_id(project_root)
     if active:
-        analysis_runs.bump_idle_timer()
+        analysis_runs.bump_idle_timer(project_root)
         return active
     return timeline_versioning.new_analysis_run_id()
 
 
-def _extract_initiator(params: Optional[Dict[str, Any]]) -> Optional[str]:
-    """Provenance label for the row. Explicit param > current run initiator > None."""
+def _extract_initiator(params: Optional[Dict[str, Any]], project_root: Optional[str] = None) -> Optional[str]:
+    """Provenance label for the row. Explicit param > the project's current run initiator > None."""
     if isinstance(params, dict) and params.get("initiator"):
         return str(params["initiator"])
-    return analysis_runs.current_run_initiator()
+    return analysis_runs.current_run_initiator(project_root)
 
 
 def _extract_metric(params: Optional[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -1204,6 +1573,26 @@ def granular_destructive_op(
                     override_hint=f"{GRANULAR_OVERRIDE_PARAM}=true",
                 ))
 
+            if (_TIMELINE_LOCK_CHECK is not None
+                    and getattr(fn, "__module__", "") in GRANULAR_TIMELINE_MODULES
+                    and action not in GRANULAR_LOCK_EXEMPT):
+                try:
+                    locked = _TIMELINE_LOCK_CHECK("granular", action, params)
+                except Exception as exc:
+                    logger.warning("timeline lock check raised: %s", exc)
+                    locked = None
+                if locked is not None:
+                    _audit_security_event(
+                        operation_id=operation_id,
+                        tool_name="granular",
+                        action=action,
+                        risk_level=level,
+                        status="blocked",
+                        params=params,
+                        reason="timeline_locked",
+                    )
+                    return _block_for(fn, locked)
+
             try:
                 result = fn(*args, **kwargs)
             except BaseException as exc:
@@ -1293,6 +1682,34 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     assessment=assessment,
                 )
 
+            if (
+                _safe_mode_enabled()
+                and action not in DESTRUCTIVE_ACTIONS_BY_TOOL.get(tool_name, frozenset())
+                and _is_known_action(tool_name, action)
+            ):
+                # Fail closed: an action safe mode cannot rate is refused, not
+                # waved through as a read. Rated reads and navigation pass.
+                unregistered = assess_action_risk(tool_name, action, params)
+                if not _safe_mode_allows(unregistered.level.value, params, unregistered.recognised):
+                    operation_id = f"op_{uuid.uuid4().hex[:12]}"
+                    _audit_security_event(
+                        operation_id=operation_id,
+                        tool_name=tool_name,
+                        action=action,
+                        risk_level=unregistered.level.value,
+                        status="blocked",
+                        params=params,
+                        reason="safe_mode_unrated",
+                        recognised=False,
+                    )
+                    return _security_block_response(
+                        operation_id=operation_id,
+                        tool_name=tool_name,
+                        action=action,
+                        risk_level=unregistered.level.value,
+                        recognised=False,
+                    )
+
             if not is_destructive(tool_name, action, params):
                 return fn(action, params, *args, **kwargs)
 
@@ -1345,8 +1762,35 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     recognised=risk_recognised,
                 )
 
-            if (tool_name in NON_TIMELINE_WRITE_TOOLS
-                    or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS):
+            locked = _timeline_lock_block(tool_name, action, params)
+            if locked is not None:
+                _audit_security_event(
+                    operation_id=operation_id,
+                    tool_name=tool_name,
+                    action=action,
+                    risk_level=risk_level,
+                    status="blocked",
+                    params=params,
+                    reason="timeline_locked",
+                    recognised=risk_recognised,
+                )
+                return _annotate_security(
+                    locked,
+                    operation_id=operation_id,
+                    risk_level=risk_level,
+                    blocked=True,
+                    recognised=risk_recognised,
+                )
+
+            pool_change = (
+                (tool_name == "media_pool" and (tool_name, action) not in TIMELINE_EDITS_FROM_OTHER_TOOLS)
+                or (tool_name, action) in MEDIA_POOL_CHANGE_ACTIONS
+            )
+            if not pool_change and (
+                (tool_name in NON_TIMELINE_WRITE_TOOLS
+                 and (tool_name, action) not in TIMELINE_EDITS_FROM_OTHER_TOOLS)
+                or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS
+            ):
                 skipped_reason = ("not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
                                   else "source_timeline_unchanged")
                 result = _call_audited()
@@ -1459,12 +1903,12 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             resolve_h, project_h, project_root, project_name = ctx
             run_id = _extract_analysis_run_id(params, project_root=project_root)
             metric, direction, rationale = _extract_metric(params)
-            initiator = _extract_initiator(params)
+            initiator = _extract_initiator(params, project_root)
 
             # Media-pool destructive ops don't archive a timeline; they log to
             # a separate provenance table. Branch here so the rest of the
             # wrapper only handles the timeline path.
-            if tool_name == "media_pool":
+            if pool_change:
                 result = _call_audited(project_root=project_root, analysis_run_id=run_id)
                 _audit_security_event(
                     operation_id=operation_id,
@@ -1477,13 +1921,19 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     analysis_run_id=run_id,
                     recognised=risk_recognised,
                 )
+                identity = result.get("media_identity") if isinstance(result, dict) else None
+                after_state = _summarise_result(result)
+                if isinstance(identity, dict):
+                    after_state = {**(after_state or {}), "clips": identity.get("after")}
                 try:
                     media_pool_changes.log_media_pool_change(
                         project_root=project_root,
                         analysis_run_id=run_id,
-                        action=action,
+                        action=action if tool_name == "media_pool" else f"{tool_name}.{action}",
                         params=params if isinstance(params, dict) else None,
-                        after_state=_summarise_result(result),
+                        before_state=({"clips": identity.get("before")}
+                                      if isinstance(identity, dict) else None),
+                        after_state=after_state,
                         initiator=initiator,
                     )
                 except Exception as exc:
