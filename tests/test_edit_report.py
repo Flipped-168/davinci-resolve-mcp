@@ -193,5 +193,24 @@ class AuditReportTests(unittest.TestCase):
         self.assertIn("Heuristic", text)
 
 
+class DurationLabelTests(unittest.TestCase):
+    def test_durations_read_as_seconds_or_minutes_and_seconds(self) -> None:
+        self.assertEqual(er._fmt_seconds(0), "0.0s")
+        self.assertEqual(er._fmt_seconds(2.0), "2.0s")
+        self.assertEqual(er._fmt_seconds(59.94), "59.9s")
+        self.assertEqual(er._fmt_seconds(60), "1m 00.0s")
+        self.assertEqual(er._fmt_seconds(75.25), "1m 15.2s")
+        self.assertEqual(er._fmt_seconds("n/a"), "?")
+
+    def test_a_duration_that_rounds_up_to_a_minute_never_shows_sixty_seconds(self) -> None:
+        self.assertEqual(er._fmt_seconds(59.96), "1m 00.0s")
+        self.assertEqual(er._fmt_seconds(119.97), "2m 00.0s")
+
+    def test_tenths_round_the_way_one_decimal_formatting_does(self) -> None:
+        for hundredths in range(0, 5995):
+            value = hundredths / 100
+            self.assertEqual(er._fmt_seconds(value), f"{value:.1f}s")
+
+
 if __name__ == "__main__":
     unittest.main()
