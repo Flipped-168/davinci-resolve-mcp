@@ -254,3 +254,65 @@ test('rippleTimeline validates args', async () => {
   await assert.rejects(() => rippleTimeline(buf, { at: 1.5, delta: 10 }), /at must/);
   await assert.rejects(() => rippleTimeline(buf, { at: 10 }), /delta must/);
 });
+
+// Resolve 21 stores an audio clip's Duration as `frames|<LE-double fraction>` (#441):
+// a captured 5989.44-frame WAV carries <Duration>5989|00808fc2f528dc3f</Duration> and no
+// <In>. setClipDuration must replace that form too (zeroing the fraction so the trimmed
+// clip ends on a whole frame); video's plain-integer form must stay plain.
+async function synthResolve21AV() {
+  const JSZip = require('jszip');
+  const vclip = '<Element><Sm2TiVideoClip DbId="v0"><FieldsBlob/><Name>v0</Name><Start>0</Start><Duration>169</Duration><In/><MediaStartTime>0</MediaStartTime></Sm2TiVideoClip></Element>';
+  const aclip = '<Element><Sm2TiAudioClip DbId="a0"><FieldsBlob/><Name>a0</Name><Start>0</Start><Duration>5989|00808fc2f528dc3f</Duration><MediaStartTime>0</MediaStartTime></Sm2TiAudioClip></Element>';
+  const vtrack = `<Element><Sm2TiTrack DbId="vt"><FieldsBlob/><Type>0</Type><SubType>0</SubType><Flags>0</Flags><Sequence>s</Sequence><Items>${vclip}</Items><FusionCompHolderItems/><UserDefinedName/><LayersVec/></Sm2TiTrack></Element>`;
+  const atrack = `<Element><Sm2TiTrack DbId="at"><FieldsBlob/><Type>1</Type><SubType>0</SubType><Flags>0</Flags><Sequence>s</Sequence><Items>${aclip}</Items><FusionCompHolderItems/><UserDefinedName/><LayersVec/></Sm2TiTrack></Element>`;
+  const seq = `<?xml version="1.0"?>\n<Sm2SequenceContainer DbId="s1"><FieldsBlob/><VideoTrackVec>${vtrack}</VideoTrackVec><AudioTrackVec>${atrack}</AudioTrackVec></Sm2SequenceContainer>`;
+  const z = new JSZip(); z.file('SeqContainer/s1.xml', seq); return z.generateAsync({ type: 'nodebuffer' });
+}
+
+async function rawSeqXml(buf) {
+  const JSZip = require('jszip');
+  const zip = await JSZip.loadAsync(buf);
+  return zip.file('SeqContainer/s1.xml').async('string');
+}
+
+test('trimClip rewrites a Resolve-21 fractional audio Duration (#441)', async () => {
+  const buf = await synthResolve21AV();
+  const res = await trimClip(buf, { trackType: 'audio', track: 1, clipIndex: 0, newDuration: 432 });
+  const xml = await rawSeqXml(res.buffer);
+  assert.ok(xml.includes('<Duration>432|0000000000000000</Duration>'), 'audio Duration trimmed to 432 whole frames');
+  assert.ok(!xml.includes('5989'), 'captured full length must not survive the trim');
+});
+
+test('trimClip keeps the plain integer Duration form on video (#441)', async () => {
+  const buf = await synthResolve21AV();
+  const res = await trimClip(buf, { track: 1, clipIndex: 0, newDuration: 144 });
+  const xml = await rawSeqXml(res.buffer);
+  assert.ok(xml.includes('<Duration>144</Duration>'), 'video Duration stays a plain integer');
+  assert.ok(!/<Duration>144\|/.test(xml), 'no fraction appended to the integer form');
+});
+
+test('trimClip, trimClipHead and splitClip read a fractional audio length (#441)', async () => {
+  const buf = await synthResolve21AV();
+  const trimmed = await trimClip(buf, { trackType: 'audio', track: 1, newDuration: 432 });
+  assert.equal(trimmed.oldDuration, 5989);
+  const head = await trimClipHead(buf, { trackType: 'audio', track: 1, frames: 89 });
+  assert.equal(head.newDuration, 5900);
+  assert.ok((await rawSeqXml(head.buffer)).includes('<Duration>5900|0000000000000000</Duration>'));
+  const split = await splitClip(buf, { trackType: 'audio', track: 1, at: 1000 });
+  assert.deepEqual([split.leftDuration, split.rightDuration], [1000, 4989]);
+});
+
+test('placeTransition finds a cut between fractional-length audio clips (#441)', async () => {
+  const { placeTransition } = require('../place-transition');
+  const split = await splitClip(await synthResolve21AV(), { trackType: 'audio', track: 1, at: 1000 });
+  const res = await placeTransition(split.buffer, { trackType: 'audio', track: 1, atFrame: 1000, durationFrames: 24 });
+  assert.equal(res.start, 988);
+  assert.match(await rawSeqXml(res.buffer), /<Sm2TiTransition /);
+});
+
+test('setClipDuration refuses a length it cannot read instead of keeping it (#441)', () => {
+  const { setClipDuration } = require('../splice-clips');
+  const clip = (d) => `<Sm2TiAudioClip DbId="a0">${d}</Sm2TiAudioClip>`;
+  assert.throws(() => setClipDuration(clip('<Duration>12.5</Duration>'), 10), /clip a0: <Duration>12\.5/);
+  assert.throws(() => setClipDuration(clip(''), 10), /no <Duration>/);
+});

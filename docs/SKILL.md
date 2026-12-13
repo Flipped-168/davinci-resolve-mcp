@@ -265,14 +265,21 @@ process holds the gate for longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds
 (default 30), the call returns `RESOLVE_BUSY` with `state.busy_with` naming the
 holder. Retry once that operation finishes.
 
+Omit `confirm_token` to get the preview. Passing the key at all means "confirm":
+an empty string, null, false, 0 or any value that is not the issued token is
+refused with `CONFIRM_TOKEN_INVALID` and nothing is changed.
+
 A confirm token is bound to the project that was open when it was issued. Spent
-after a project switch, it is refused with `PROJECT_CHANGED`. The current
+after a project switch, or while the open project cannot be read, it is refused
+with `PROJECT_CHANGED`; a timeline-bound token is likewise refused with
+`TIMELINE_CHANGED` when the current timeline cannot be read. The current
 analysis run is tracked per project, so edits made after a switch are recorded
 against that project's run. A networked server process can serve several MCP clients
 at once. They share one Resolve, one open project and one current timeline, but
 each client is told apart. A confirm token is bound to the client that was shown
-the preview: another client presenting it gets `CONFIRM_TOKEN_OTHER_CLIENT`, and
-the token stays good for its owner. Records written on a networked server carry
+the preview: another client presenting it — or a caller with no client, such as
+the control panel — gets `CONFIRM_TOKEN_OTHER_CLIENT`, and the token stays good
+for its owner. Records written on a networked server carry
 the client in their actor (`network-http:<pid>:<client-id>`), and a
 `RESOLVE_BUSY` reply names the client holding Resolve. Call
 `resolve_control(action="connected_clients")` to see which clients are
@@ -378,13 +385,17 @@ Example trace shape returned by `resolve_control(action="get_execution_trace")`:
   availability was not determined, never that there is none; and
   `pre_state_available` separates "no project open" from "state never read".
   For an actual preview, use the action's own `dry_run` where it has one.
-  Where it has none, an explicit `dry_run=true` on a registered destructive
-  action is refused with `DRY_RUN_UNAVAILABLE` (`status: dry_run_unavailable`,
+  `dry_run` and `dryRun` mean the same thing; send one of them, as true or
+  false (`"true"`/`"false"`/`1`/`0` are read the same way). Both spellings
+  with different values, or a value that is not clearly true or false, are
+  refused with `DRY_RUN_INVALID` before anything runs. Where the action has
+  no dry-run path, an explicit `dry_run=true` on any of its actions is
+  refused with `DRY_RUN_UNAVAILABLE` (`status: dry_run_unavailable`,
   `simulated: false`, `executed: false`, plus the same static risk block)
-  before any archive, state lookup, or handler execution. Until v2.211.0 the
-  flag was silently ignored on those actions and the mutation ran; the
-  actions that do honour it are listed in `NATIVE_DRY_RUN_ACTIONS`
-  (`src/utils/destructive_hook.py`) and pinned to the handlers by a test.
+  before any archive, state lookup, or handler execution; reads included, so
+  drop the flag on a read. The actions that do honour it are listed in
+  `NATIVE_DRY_RUN_ACTIONS` (`src/utils/destructive_hook.py`) and pinned to
+  the handlers by a test.
 - **`list_lifecycle_hooks()`**: Returns active execution lifecycle pipeline hooks
   (`risk_classification`, `resolve_state_inspection`, `readback_verification`,
   `drift_detection`, `provenance_trace`). All of them observe; none replaces a
@@ -1185,6 +1196,13 @@ identity write records the clip's paths before and after in
 `timeline_versioning(action="media_pool_changes")`; Resolve itself keeps no
 record of the old path.
 
+Start TC: `set_clip_property` with `key="Start TC"` on a clip that is in use
+returns a `confirm_token` and the timelines that use it, because items already
+cut keep their old source timecode and were reported to go offline (issue #447).
+The listing stops after 10 seconds and says so in `used_in.complete`; uses inside
+compound or multicam clips are not listed. Unused clips are written straight
+away. The reply gives Start TC before and after.
+
 **`media_pool_item_markers`** — Markers and flags on clips in the Media Pool.
 All actions require a `clip_id`.
 
@@ -1355,9 +1373,10 @@ Executed Resolve-target analysis defaults to running, persisting inspectable
 artifacts, and publishing metadata plus Media Pool clip markers. Use
 `dry_run=true`, `publish_metadata=false`, `timed_markers=no`, or
 `session_only=true` with `keep_artifacts=false` to disable those defaults for a
-run. Persisted analysis refreshes the local SQLite search index automatically unless
+run. A session-only run deletes its folder when it ends, so it is refused if
+`analysis_root` already holds files. Persisted analysis refreshes the local SQLite search index automatically unless
 `auto_build_index=false` is set; `build_index` remains the manual rebuild action
-for existing reports. `quick` uses ffprobe metadata; `standard` adds ffmpeg
+for existing reports and always writes `index.sqlite` (a custom `index_path` is refused). `quick` uses ffprobe metadata; `standard` adds ffmpeg
 read-through checks,
 cut-boundary analysis from full-stream scene detection, flash-frame candidates,
 motion/variance scoring, analysis keyframes, and sidecar reports.
@@ -1976,7 +1995,7 @@ structure, interchange, comparison, missing-media, and relink-planning helpers:
 - `probe_timeline_structure(track_types?, include_markers?, include_clip_properties?)`
 - `detect_gaps_overlaps(track_types?, min_gap?)`
 - `source_range_report(handles?, merge?)`
-- `export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, dry_run?)`
+- `export_timeline_checked(path, format?|type?, subtype?, require_temp_path?)`
 - `import_timeline_checked(path, options?, timeline_name?, import_source_clips?, require_temp_path?, dry_run?)`
 - `compare_timelines(right_timeline_id?|right_timeline_index?|left_snapshot?, right_snapshot?)`
 - `probe_interchange_roundtrip(format?, output_dir?, cleanup_imported?)`
@@ -2005,8 +2024,9 @@ helpers:
 - `probe_audio_track(track_index?)`
 - `probe_audio_item(track_type?, track_index?, item_index?)`
 - `safe_set_audio_properties(properties, restore?, dry_run?, track_type?, track_index?, item_index?)`
-  — Volume / Pan / EQ writes are not honoured by Resolve's API; a request for
-  any of them returns a `known_limitation` block with the workaround (bake gain
+  — `Pan` is refused before any write: on a timeline item it is the video
+  transform, so it would move the picture. Volume writes are not honoured by
+  Resolve's API; a request for one returns a `known_limitation` block with the workaround (bake gain
   into a rendered copy, or apply a Fairlight preset). `AudioSyncOffset` writes
   do work.
 - `audio_mix_capability_report(...)`
@@ -2175,8 +2195,9 @@ Key actions:
 - `get_transform` / `set_transform(Pan?, Tilt?, ZoomX?, ZoomY?, RotationAngle?, ...)`
 - `get_crop` / `set_crop(CropLeft?, CropRight?, CropTop?, CropBottom?, ...)`
 - `get_composite` / `set_composite(Opacity?, CompositeMode?)`
-- `get_audio` / `set_audio(Volume?, Pan?, AudioSyncOffset?)` — Resolve ignores
-  Volume / Pan / EQ writes on audio (returns a `known_limitation` block); only
+- `get_audio` / `set_audio(Volume?, AudioSyncOffset?)` — Resolve ignores
+  Volume writes on audio (returns a `known_limitation` block), and `Pan` is
+  refused because it would move the picture; only
   `AudioSyncOffset` / `AudioSyncOffsetIsManual` take effect
 - `get_voice_isolation_state` / `set_voice_isolation_state(state)` — Resolve
   20.1+; audio timeline items only

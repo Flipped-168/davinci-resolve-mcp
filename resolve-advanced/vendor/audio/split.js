@@ -15,7 +15,18 @@ const fs = require('fs').promises;
 const path = require('path');
 const os = require('os');
 
+const ff = require('../ffmpeg-filter.js');
+
 const execFileAsync = promisify(execFile);
+
+// Ranges for the silence settings; server/tools/audio.mjs checks the same ones.
+const LIMITS = Object.freeze({
+  minThresholdDb: -120,
+  maxThresholdDb: 0,
+  minSilenceSeconds: 0.01,
+  maxSilenceSeconds: 3600,
+  maxSeconds: 7 * 24 * 3600,
+});
 
 let ffmpegPath = 'ffmpeg';
 let ffprobePath = 'ffprobe';
@@ -36,19 +47,32 @@ async function getDuration(inputPath) {
 }
 
 /**
+ * Silence start times from silencedetect's stderr. A file that is silent from the
+ * first sample can report a slightly negative start; skipping that line would pair
+ * every later start with the wrong end, so read it and clamp it to 0.
+ */
+function parseSilenceStarts(stderr) {
+  return [...stderr.matchAll(/silence_start:\s*(-?[\d.]+)/g)].map(m => Math.max(0, parseFloat(m[1])));
+}
+
+/**
  * Detect silence gaps for splitting.
  */
 async function detectSilencePoints(inputPath, options = {}) {
-  const threshold = options.threshold || -40;
-  const minDuration = options.minDuration || 1.0;
+  const threshold = ff.number(options.threshold === undefined ? -40 : options.threshold, {
+    field: 'threshold', min: LIMITS.minThresholdDb, max: LIMITS.maxThresholdDb,
+  });
+  const minDuration = ff.number(options.minDuration === undefined ? 1.0 : options.minDuration, {
+    field: 'minDuration', min: LIMITS.minSilenceSeconds, max: LIMITS.maxSilenceSeconds,
+  });
 
   const { stderr } = await execFileAsync(ffmpegPath, [
     '-i', inputPath,
-    '-af', `silencedetect=noise=${threshold}dB:d=${minDuration}`,
+    '-af', ff.filter('silencedetect', { noise: ff.text(`${threshold}dB`), d: minDuration }),
     '-f', 'null', '-',
   ], { maxBuffer: 50 * 1024 * 1024, timeout: 120000 });
 
-  const starts = [...stderr.matchAll(/silence_start:\s*([\d.]+)/g)].map(m => parseFloat(m[1]));
+  const starts = parseSilenceStarts(stderr);
   const ends = [...stderr.matchAll(/silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)/g)];
 
   const splitPoints = [];
@@ -170,4 +194,6 @@ async function split(inputPath, outputDir, options = {}) {
 module.exports = {
   split,
   detectSilencePoints,
+  parseSilenceStarts,
+  LIMITS,
 };

@@ -46,6 +46,7 @@ for p in [current_dir, project_dir]:
         sys.path.insert(0, p)
 
 from src.utils.resolve211_encryption import encrypt_dctl
+from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
 from src.utils.resolve211_blanking import validate_blanking
 from src.utils.resolve211_alignment import auto_align
@@ -96,6 +97,7 @@ from src.utils.proc import OPTION_LIKE_PATH_REFUSED, launch_detached, option_lik
 from src.utils.readback import verify_by_readback, verification_stats as _verification_stats
 from src.utils import operation_result as _operation_result
 from src.utils import operation_log as _operation_log
+from src.utils.property_values import coerce_property_value
 from src.utils.bool_params import (
     coerce_bool as _coerce_bool,
     explicit_bool_param as _explicit_bool_param,
@@ -104,6 +106,7 @@ from src.utils.bool_params import (
 from src.utils.confirm_tokens import (
     ConfirmTokenStore as _ConfirmTokenStore,
     gate_required_from as _gate_required_from,
+    token_supplied as _token_supplied,
 )
 from src.utils.operation_result import (
     build_operation_envelope as _build_operation_envelope,
@@ -846,7 +849,7 @@ edits audio files with no Resolve open. Plan/measure offline, apply live.
   PATH — GPL, not bundled). Align/loudness-measure not yet vendored.
 
 Timeline audio SetProperty for level/pan/EQ does not work — 'Volume'/'Gain'
-return false and 'Pan' writes the video transform, not the audio pan; the
+return false, and 'Pan' is the video transform, so the audio actions refuse it; the
 public API exposes no Fairlight faders or automation curves. safe_set_audio_properties
 and timeline_item set_audio return a `known_limitation` block pointing at the
 fix: bake the gain into a rendered copy of the source, or apply a saved
@@ -1432,29 +1435,30 @@ _TOKEN_GATED_DESTRUCTIVE_ACTIONS = frozenset({
     ("timeline_item_color", "safe_copy_grade"),
     ("timeline_item_color", "safe_apply_drx"),
     ("timeline_item_color", "propose_grade"),
+    ("timeline_item_color", "copy_grades"),
 })
 
 
 def _action_will_gate_pending_confirm(
     tool_name: str, action: str, params: Optional[Dict[str, Any]]
 ) -> bool:
-    """True iff the next call to (tool_name, action, params) will short-circuit
-    to issue a confirm_token (no mutation, nothing to archive yet)."""
+    """True iff the next call to (tool_name, action, params) will stop at the
+    confirm gate without mutating: it issues a token, or it refuses the one it
+    was given. Either way there is nothing to archive yet."""
     if not _confirm_token_required():
         return False
-    if isinstance(params, dict) and ("confirm_token" in params or "confirmToken" in params):
-        return False
-    if (tool_name, action) in _TOKEN_GATED_DESTRUCTIVE_ACTIONS:
-        return True
-    # delete_clips is gated only when ripple=True.
-    if (
+    gated = (tool_name, action) in _TOKEN_GATED_DESTRUCTIVE_ACTIONS or (
+        # delete_clips is gated only when ripple=True.
         tool_name == "timeline"
         and action == "delete_clips"
         and isinstance(params, dict)
         and _coerce_bool(params.get("ripple"))
-    ):
-        return True
-    return False
+    )
+    if not gated:
+        return False
+    if _token_supplied(params):
+        return not _confirm_token_redeemable(params)
+    return True
 
 
 _destructive_hook.register_pending_confirm_check(_action_will_gate_pending_confirm)
@@ -2503,6 +2507,11 @@ def _consume_confirm_token(
     )
 
 
+def _confirm_token_redeemable(params: Optional[Dict[str, Any]]) -> bool:
+    """Could the token in `params` be redeemed right now? Does not spend it."""
+    return _CONFIRM_TOKEN_STORE.redeemable(params, target_project=_confirm_target_project())
+
+
 def _activate_resolve_window() -> Dict[str, Any]:
     """Bring DaVinci Resolve to the foreground.
 
@@ -3035,6 +3044,10 @@ def _timeline_fps(tl):
     return float(match.group(0)), None
 
 
+#: Frame numbers skipped per minute, by nominal rate (29.97, 59.94, 119.88).
+_DROP_FRAMES_PER_MINUTE = {30: 2, 60: 4, 120: 8}
+
+
 def _timecode_to_frame_id(timecode, fps):
     if not isinstance(timecode, str):
         return None, _err("timecode must be a string like '01:00:00:00'")
@@ -3057,8 +3070,9 @@ def _timecode_to_frame_id(timecode, fps):
         return None, _err(f"timecode frame component must be between 0 and {nominal_fps - 1}")
 
     total_frames = ((hours * 3600 + minutes * 60 + seconds) * nominal_fps) + frames
-    if drop_frame:
-        drop_frames = int(round(nominal_fps * 0.0666666667))
+    # Only the 30-based rates can drop; elsewhere a semicolon drops nothing.
+    drop_frames = _DROP_FRAMES_PER_MINUTE.get(nominal_fps, 0)
+    if drop_frame and drop_frames:
         total_minutes = hours * 60 + minutes
         total_frames -= drop_frames * (total_minutes - total_minutes // 10)
     return total_frames, None
@@ -3209,11 +3223,11 @@ def _frame_id_to_timecode(
 ) -> str:
     nominal_fps = max(1, int(round(float(fps))))
     frame = max(0, int(frame))
-    if drop_frame:
+    drop = _DROP_FRAMES_PER_MINUTE.get(nominal_fps, 0)
+    if drop_frame and drop:
         # Inverse of the drop-frame arithmetic in _timecode_to_frame_id: 2 (30
         # fps) or 4 (60 fps) frame numbers are skipped each minute except every
         # tenth minute.
-        drop = int(round(nominal_fps * 0.0666666667))
         if drop > 0:
             per_minute = nominal_fps * 60 - drop
             per_ten = per_minute * 10 + drop
@@ -6721,7 +6735,7 @@ def _timeline_replace_source_range_impl(proj, tl, p: Dict[str, Any], *, resolve=
     refused = _playback_refusal(p, "replace_source_range", tl=tl)
     if refused:
         return refused
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         return _issue_confirm_token(
             action="timeline.replace_source_range", params=p, timeline=tl,
             preview={"operation": "timeline.replace_source_range",
@@ -7110,7 +7124,7 @@ def _timeline_ripple_insert_impl(proj, tl, p: Dict[str, Any], *, resolve=None) -
             },
         }
 
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         return _issue_confirm_token(
             action="timeline.ripple_insert",
             params=p,
@@ -9057,7 +9071,7 @@ def _audio_mix_capability_report(proj, mp, tl, p: Dict[str, Any]) -> Dict[str, A
     audio_props = item.get("audio_properties") or {}
     unavailable = [key for key, value in audio_props.items() if value is None or isinstance(value, dict)]
     report["mix_recommendations"] = {
-        "item_property_writes": "probe_with_safe_set_audio_properties_before relying on item-level Volume/Pan changes",
+        "item_property_writes": "probe_with_safe_set_audio_properties_before relying on item-level Volume changes; audio Pan is refused",
         "unavailable_or_readonly_probe_values": unavailable,
         "fallbacks": [
             "Use track enable/lock/name and voice-isolation helpers where available.",
@@ -10712,7 +10726,7 @@ def _audio_capabilities():
         "partially_supported": {
             "voice_isolation": "Track/item voice isolation depends on Resolve version, license, page state, and audio content.",
             "transcription_subtitles": "Transcription and subtitle generation can be asynchronous and may require installed AI components.",
-            "audio_property_writes": "Level/pan/EQ writes are not honoured: SetProperty('Volume'/'Gain') returns False and 'Pan' writes the video transform. AudioSyncOffset writes do work. safe_set_audio_properties returns a known_limitation block with the bake / Fairlight-preset workaround.",
+            "audio_property_writes": "Level/pan/EQ writes are not honoured: SetProperty('Volume'/'Gain') returns False, and 'Pan' is the video transform, so audio writes refuse it. AudioSyncOffset writes do work. safe_set_audio_properties returns a known_limitation block with the bake / Fairlight-preset workaround.",
             "auto_sync": "AutoSyncAudio depends on media content, channel layout, and selected sync settings.",
         },
         "unsupported": {
@@ -10819,7 +10833,8 @@ def _audio_write_limitation(written: Dict[str, Any]) -> Optional[Dict[str, Any]]
     value, and the way around it is a different task: bake the gain into the
     media, or drive Fairlight. Level/EQ keys are flagged only when the write
     failed, so a build that honours them is not contradicted; Pan is always
-    flagged, because its success is the misleading case.
+    flagged, because its success is the misleading case. Callers refuse Pan
+    before writing (see _audio_pan_refusal).
     """
     hit = sorted({
         k for k, ok in written.items()
@@ -10835,7 +10850,8 @@ def _audio_write_limitation(written: Dict[str, Any]) -> Optional[Dict[str, Any]]
             "Resolve's scripting API cannot set audio clip or track level, pan, "
             "EQ, or automation. SetProperty writes the video transform only: "
             "'Volume'/'Level'/'Gain' return False, and 'Pan' is the video "
-            "transform key so it returns True while the audio pan is unchanged."
+            "transform key: writing it moves the picture and leaves the audio "
+            "pan unchanged, so it is refused before any write."
         ),
         "workarounds": [
             "Bake the level into a rendered copy of the source (ffmpeg "
@@ -10859,6 +10875,31 @@ def _audio_write_limitation(written: Dict[str, Any]) -> Optional[Dict[str, Any]]
     return out
 
 
+def _audio_pan_refusal(requested) -> Optional[Dict[str, Any]]:
+    """Refuse an audio write that asks for 'Pan', before anything is written.
+
+    On a TimelineItem 'Pan' is the video transform key. SetProperty accepts it,
+    so an audio pan request would shift the picture and report success. The
+    whole call is refused, so a combined Volume + Pan request is never half done.
+    """
+    if "Pan" not in requested:
+        return None
+    out = _err(
+        "Audio pan cannot be set through Resolve's scripting API. 'Pan' on a "
+        "timeline item is the video transform, so writing it would move the "
+        "picture. Nothing was written.",
+        code="AUDIO_PAN_UNSUPPORTED", category="unsupported", retryable=False,
+        remediation=(
+            "Set audio pan on the Fairlight page, or (Resolve 20.2.2+) save a "
+            "Fairlight preset in the UI and apply it with project_settings "
+            "apply_fairlight_preset. Leave Pan out to write the other keys. To "
+            "move the picture on purpose, use timeline_item set_transform."
+        ),
+    )
+    out["known_limitation"] = _audio_write_limitation({"Pan": False})
+    return out
+
+
 def _safe_set_audio_properties(tl, p: Dict[str, Any]):
     item, err = _audio_item_from_params(tl, p)
     if err:
@@ -10871,6 +10912,9 @@ def _safe_set_audio_properties(tl, p: Dict[str, Any]):
     invalid = [key for key in properties if key not in _AUDIO_PROPERTY_KEYS]
     if invalid:
         return _err(f"Unsupported audio propertie(s): {', '.join(invalid)}")
+    refusal = _audio_pan_refusal(properties)
+    if refusal:
+        return refusal
     original = {}
     for key in properties:
         try:
@@ -10900,10 +10944,9 @@ def _safe_set_audio_properties(tl, p: Dict[str, Any]):
         results[key] = row
     success = all(row.get("write") for row in results.values())
     out = {"success": success, "results": results}
-    # 'Volume' never writes and 'Pan' moves the video transform, not the audio
-    # pan — so a bare {"write": false} (or a Pan that "succeeds" inertly) leaves
-    # the caller guessing. Attach the ledger entry and the bake / preset route
-    # whenever one of those keys was in play.
+    # 'Volume' never writes, and a bare {"write": false} leaves the caller
+    # guessing. Attach the ledger entry and the bake / preset route. ('Pan' was
+    # already refused above.)
     limitation = _audio_write_limitation(
         {k: row.get("write") for k, row in results.items()}
     )
@@ -14971,7 +15014,11 @@ async def _publish_clip_metadata_from_analysis(
             capabilities=caps,
         )
         if not manifest.get("success"):
-            return {"success": False, "manifest": manifest, "plan": plan}
+            failed = {"success": False, "manifest": manifest, "plan": plan}
+            for key in ("status", "error"):
+                if manifest.get(key):
+                    failed[key] = manifest[key]
+            return failed
         if manifest.get("vision_pending"):
             return {
                 "success": True,
@@ -15473,6 +15520,26 @@ def _restore_current_folder(mp, previous):
                      "SetCurrentFolder returned %r", restored)
 
 
+def _missing_folder_paths(mp, path: str) -> List[str]:
+    """The folders `_ensure_folder_path` would create for `path`, outermost first."""
+    if not path or path in ("Master", "/", ""):
+        return []
+    parts = path.strip("/").split("/")
+    if parts and parts[0] == "Master":
+        parts = parts[1:]
+    current = mp.GetRootFolder()
+    built = ["Master"]
+    missing: List[str] = []
+    for part in parts:
+        built.append(part)
+        if current is not None:
+            current = next((sub for sub in (current.GetSubFolderList() or [])
+                            if sub.GetName() == part), None)
+        if current is None:
+            missing.append("/".join(built))
+    return missing
+
+
 def _ensure_folder_path(mp, path: str):
     if not path or path in ("Master", "/", ""):
         return mp.GetRootFolder(), None
@@ -15665,6 +15732,17 @@ def _organize_clips(mp, root, p: Dict[str, Any]):
     target_path = p.get("target_path")
     if not target_path:
         return _err("target_path is required")
+    if _coerce_bool(p.get("dry_run")):
+        # A preview names the bins it would create and creates none of them.
+        would_create = _missing_folder_paths(mp, target_path) if _coerce_bool(p.get("create_missing")) else []
+        if not would_create and not _navigate_folder(mp, target_path):
+            return _err(f"Target folder not found: {target_path}")
+        resolved, err = _clips_from_params(root, mp, p)
+        if err:
+            return err
+        clips, missing = resolved
+        return _ok(target_path=target_path, clips=_clip_summaries(clips), missing=missing,
+                   would_create_folders=would_create)
     if _coerce_bool(p.get("create_missing")):
         target, target_err = _ensure_folder_path(mp, target_path)
     else:
@@ -15676,8 +15754,6 @@ def _organize_clips(mp, root, p: Dict[str, Any]):
     if err:
         return err
     clips, missing = resolved
-    if _coerce_bool(p.get("dry_run")):
-        return _ok(target_path=target_path, clips=_clip_summaries(clips), missing=missing)
     return {"success": bool(mp.MoveClips(clips, target)), "moved": len(clips), "missing": missing}
 
 
@@ -23163,7 +23239,7 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
         gate = _ai_governance_gate("generate_speech", p)
         if gate:
             return gate
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="project_settings.generate_speech",
                 params=p,
@@ -24783,7 +24859,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         folders, folders_err = _folders_from_ids(root, p["folder_ids"], verb="deleted")
         if folders_err:
             return folders_err
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="media_pool.delete_folders", params=p,
                 preview={"operation": "media_pool.delete_folders",
@@ -24947,7 +25023,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
                 timelines.append(tl)
         if not timelines:
             return _err("No timelines found")
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="media_pool.delete_timelines", params=p,
                 preview={"operation": "media_pool.delete_timelines",
@@ -25081,7 +25157,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="deleted")
         if clips_err:
             return clips_err
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="media_pool.delete_clips", params=p,
                 preview={"operation": "media_pool.delete_clips",
@@ -25339,7 +25415,7 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         gate = _ai_governance_gate("remove_motion_blur", p)
         if gate:
             return gate
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="folder.remove_motion_blur",
                 params=p,
@@ -25430,7 +25506,7 @@ def _media_identity_gate(
     approves a specific change. Returns a response to send back (the token, or a
     refusal), or None to proceed.
     """
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         preview: Dict[str, Any] = {
             "operation": action_key,
             "warning": warning,
@@ -25532,7 +25608,9 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           absent from empty); the string form passes Resolve's own answer
           through unchanged, which is "" or null depending on the getter
           and build (get_clip_property returns null on Studio 19.1.3.7).
-      set_clip_property(clip_id, key, value) -> {success}
+      set_clip_property(clip_id, key, value, confirm_token?) -> {success}
+        — Start TC on a clip that is in use returns confirmation_required with the
+          timelines that use it; re-call with the confirm_token to apply it.
       get_clip_color(clip_id) -> {color}
       set_clip_color(clip_id, color) -> {success}
       clear_clip_color(clip_id) -> {success}
@@ -25580,7 +25658,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           behavior the clip will still be selected — editor double-clicks to load.
     """
     p = _params(params)
-    _, _, mp, err = _get_mp()
+    _, proj, mp, err = _get_mp()
     if err:
         return err
 
@@ -25743,11 +25821,25 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             return key_err
         return {"properties": _ser(value)}
     elif action == "set_clip_property":
+        before_tc = None
+        if _start_tc_guard.is_start_tc(p["key"]):
+            before_tc = _start_tc_guard.current_start_tc(clip)
+            if _start_tc_guard.needs_confirmation(clip, p["value"]):
+                action_key = "media_pool_item.set_clip_property"
+                if not _token_supplied(p) and _confirm_token_required():
+                    return _issue_confirm_token(
+                        action=action_key, params=p, timeline=None,
+                        preview=_start_tc_guard.build_preview(action_key, proj, clip, p["value"]))
+                blocked = _consume_confirm_token(action=action_key, params=p, timeline=None)
+                if blocked:
+                    return blocked
         ok = bool(clip.SetClipProperty(p["key"], p["value"]))
         if ok:
             silent = _verify_clip_property_writeback(clip, p["key"], p["value"])
             if silent:
                 return silent
+        if before_tc is not None:
+            return {"success": ok, "start_tc": {"before": before_tc, "after": _start_tc_guard.current_start_tc(clip)}}
         return {"success": ok}
     elif action == "get_clip_color":
         return {"color": clip.GetClipColor()}
@@ -25878,7 +25970,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         gate = _ai_governance_gate("remove_motion_blur", p)
         if gate:
             return gate
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="media_pool_item.remove_motion_blur",
                 params=p,
@@ -27206,7 +27298,10 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
         async_mode = _media_analysis_async_mode(p, dry_run_explicit=dry_run_explicit)
         if async_mode:
             p["_async_mode"] = async_mode
-            return _media_analysis_sync("start_batch_job", p, ctx)
+            # A dry_run left here came from the dry_run_first_default preference
+            # (an explicit one returns async_mode None). The job is real work, so
+            # it re-enters as a real call rather than as a preview it would ignore.
+            return _media_analysis_sync("start_batch_job", {**p, "dry_run": False}, ctx)
         action = "plan"
 
     if action == "coverage_report":
@@ -27585,7 +27680,7 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
             return _err("timeline_name required")
         timeline_name = str(p["timeline_name"])
         keep_n = _safe_int(p.get("keep_n"), 10, minimum=1, maximum=1000)
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             plan = _timeline_versioning.plan_prune(
                 project_root=project_root, timeline_name=timeline_name, keep_n=keep_n,
             )
@@ -28634,7 +28729,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err("plan not found (or failed its fingerprint check) — re-plan")
         if plan.get("kind") != "selects":
             return _err(f"plan {plan.get('plan_id')} is a {plan.get('kind')} plan")
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_selects", params=p,
                 preview={
@@ -28741,7 +28836,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err("plan has no keep_ranges — re-plan with this version")
         audio_keep_ranges = sum(1 for r in keep_ranges if str(r.get("track_type", "video")).lower() == "audio")
         video_keep_ranges = len(keep_ranges) - audio_keep_ranges
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_tighten", params=p,
                 preview={
@@ -28872,7 +28967,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         audio_keep_ranges = sum(1 for r in keep_ranges if str(r.get("track_type", "video")).lower() == "audio")
         video_keep_ranges = len(keep_ranges) - audio_keep_ranges
         settings = plan.get("settings") or {}
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_silence_ripple", params=p,
                 preview={
@@ -28995,7 +29090,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err(f"alternate_index out of range (0-{len(alternates) - 1})")
         alternate = alternates[alt_index]
         item_block = plan.get("item") or {}
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_swap", params=p,
                 preview={
@@ -29414,7 +29509,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         (unit-mixed) only when those readers or the rate are unavailable.
       detect_gaps_overlaps(track_types?, min_gap?) -> {gaps, overlaps}
       source_range_report(handles?, merge?) -> {ranges, occurrences}
-      export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, dry_run?, background?) -> {success, path, size | job_id}
+      export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, background?) -> {success, path, size | job_id}
       import_timeline_checked(path, options?, timeline_name?, import_source_clips?, sanitize_media?, require_temp_path?, dry_run?, background?) -> {success, name, id, media, sanitize?, warning? | job_id}
         Imports an FCP7 xmeml / FCPXML / AAF timeline. AAF (.aaf) is read natively by
         Resolve — the XML sanitize pass is SKIPPED for it (media relinks via the media
@@ -29710,7 +29805,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         return {"success": bool(tl.AddTrack(p["track_type"]))}
     elif action == "delete_track":
         # B2 — catastrophic: deletes track + every item on it.
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             try:
                 items_on_track = tl.GetItemListInTrack(p["track_type"], p["index"]) or []
                 item_count = len(items_on_track)
@@ -29765,7 +29860,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         # B2 — ripple=True is catastrophic; require confirmation.
         ripple = _coerce_bool(p.get("ripple"))
         if ripple:
-            if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+            if not _token_supplied(p) and _confirm_token_required():
                 return _issue_confirm_token(
                     action="timeline.delete_clips_ripple",
                     params=p,
@@ -29999,7 +30094,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
                 "note": "No edits made. Re-run with dry_run=false (and a confirm_token) to apply.",
             }
 
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="timeline.apply_cuts", params=p, timeline=tl,
                 preview={
@@ -30816,10 +30911,10 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       get_composite(...) -> {Opacity, CompositeMode}
       set_composite(Opacity?, CompositeMode?, ...) -> {success}
       get_audio(...) -> {Volume, Pan, AudioSyncOffset, ...}
-      set_audio(Volume?, Pan?, ...) -> {success, known_limitation?}
-        — Resolve ignores Volume/Pan/EQ writes on audio; those return a
+      set_audio(Volume?, AudioSyncOffset?, ...) -> {success, known_limitation?}
+        — Resolve ignores Volume writes on audio; those return a
           `known_limitation` block (bake gain into the media, or apply a
-          Fairlight preset). AudioSyncOffset / AudioSyncOffsetIsManual do work.
+          Fairlight preset). Pan is refused: it is the video transform. AudioSyncOffset / AudioSyncOffsetIsManual do work.
       get_keyframes(property, ...) -> {property, count, keyframes}
       add_keyframe(property, frame, value, ...) -> {success}
       modify_keyframe(property, frame, new_value?, new_frame?, ...) -> {success}
@@ -30931,7 +31026,7 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
             return _err(err)
         if "value" not in p:
             return _err("'value' is required")
-        return {"success": bool(item.SetProperty(p["key"], p["value"]))}
+        return {"success": bool(item.SetProperty(p["key"], coerce_property_value(p["value"])))}
     elif action == "get_duration":
         return {"duration": item.GetDuration()}
     elif action == "get_start":
@@ -31081,7 +31176,10 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         keys = ["Volume", "Pan", "AudioSyncOffsetIsManual", "AudioSyncOffset"]
         return {k: item.GetProperty(k) for k in keys}
     elif action == "set_audio":
-        valid = {"Volume", "Pan", "AudioSyncOffsetIsManual", "AudioSyncOffset"}
+        refusal = _audio_pan_refusal(p)
+        if refusal:
+            return refusal
+        valid = {"Volume", "AudioSyncOffsetIsManual", "AudioSyncOffset"}
         results = {}
         for k, v in p.items():
             if k in valid:
@@ -31089,8 +31187,8 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         if not results:
             return _err(f"Specify one or more of: {', '.join(sorted(valid))}")
         out = _ok(**results)
-        # Volume/Pan writes go nowhere on audio (see _audio_write_limitation);
-        # AudioSyncOffset does work, so only flag when a level/pan key was asked.
+        # Volume writes go nowhere on audio (see _audio_write_limitation);
+        # AudioSyncOffset does work, so only flag when a level key was asked.
         limitation = _audio_write_limitation(results)
         if limitation:
             out["known_limitation"] = limitation
@@ -31853,7 +31951,7 @@ def _safe_copy_grade(item, p: Dict[str, Any]):
         return {"success": False, "targets": target_summaries, "missing": missing}
     # F6 / B2 — Whole-grade copy is a destructive replacement on every target.
     # Gameplan §3 B2 lists safe_copy_grade among ops that must require confirmation.
-    if "confirm_token" not in p and "confirmToken" not in p:
+    if not _token_supplied(p):
         if _confirm_token_required():
             preview = {
                 "operation": "safe_copy_grade",
@@ -31916,7 +32014,7 @@ def _safe_apply_drx(proj, item, p: Dict[str, Any]):
     if _coerce_bool(p.get("dry_run")):
         return _ok(path=path, source=source, grade_mode=p.get("grade_mode", p.get("mode", 0)), would_apply=True)
     # B2 — Whole-grade replacement is catastrophic; require confirmation.
-    if "confirm_token" not in p and "confirmToken" not in p:
+    if not _token_supplied(p):
         if _confirm_token_required():
             preview = {
                 "operation": "safe_apply_drx",
@@ -32199,7 +32297,7 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
         return _ok(timeline=live_name, applied=[], failed=[], summary=summary, report_path=report_path,
                    attention=_trace_compact(attention, max_rows), resolution=_trace_compact(public, max_rows),
                    note="nothing to apply — every plan entry was skipped (see skipped_by_reason)")
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         preview = {
             "operation": "apply_trace_plan",
             "warning": "REPLACES the node graph of every listed target clip (ApplyGradeFromDRX has "
@@ -32772,7 +32870,7 @@ def _bulk_match_to_hero(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         return payload
 
     # Execute path: confirm-token gated.
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         issued = _issue_confirm_token(
             action="timeline_item_color.bulk_match_to_hero",
             params=p,
@@ -32899,7 +32997,7 @@ def _propose_grade(proj, p: Dict[str, Any]) -> Dict[str, Any]:
         return payload
 
     # Execute path for mutating classes — gate behind confirm_token like other destructive ops.
-    if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+    if not _token_supplied(p) and _confirm_token_required():
         issued = _issue_confirm_token(
             action="timeline_item_color.propose_grade",
             params=p,
@@ -33408,7 +33506,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
                 remediation="Pass at least one target_ids value that exists on the current timeline.",
                 state={"target_ids": list(target_ids or []), "missing": missing},
             )
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             preview = {
                 "operation": "timeline_item_color.copy_grades",
                 "warning": "Replaces the entire node graph on every successfully resolved target item.",
@@ -33986,7 +34084,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
         refused = _refuse_empty_track_grade(p["path"], source)
         if refused:
             return refused
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="graph.apply_grade_from_drx",
                 params=p,
@@ -34003,7 +34101,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     elif action == "apply_arri_cdl_lut":
         return {"success": bool(g.ApplyArriCdlLut())}
     elif action == "reset_all_grades":
-        if "confirm_token" not in p and "confirmToken" not in p and _confirm_token_required():
+        if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="graph.reset_all_grades",
                 params=p,
