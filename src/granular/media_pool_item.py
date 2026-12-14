@@ -1,6 +1,7 @@
 """MediaPoolItem operations and metadata helpers."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.utils import slate_analysis as _slate_analysis
 from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.media_analysis import mark_registry_stale_for_clip as _mark_analysis_registry_stale
 
@@ -39,6 +40,7 @@ def _invalidate_analysis_registry_for_clip(project, clip, *, reason: str) -> Opt
         return {"success": False, "error": f"registry invalidation skipped: {type(exc).__name__}: {exc}"}
 
 @mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def link_proxy_media(clip_name: str, proxy_file_path: str) -> str:
     """Link a proxy media file to a clip.
     
@@ -1036,7 +1038,8 @@ def analyze_clip_for_slate(clip_id: str, marker_color: str = "Blue") -> Dict[str
         return missing
     if marker_color not in _MARKER_COLORS:
         return {"error": f"Invalid marker_color '{marker_color}'. Valid: {', '.join(_MARKER_COLORS)}"}
-    return _ai_result_payload(clip.AnalyzeForSlate(marker_color))
+    returned, details = _slate_analysis.analyze(clip, get_resolve(), marker_color)
+    return {**details, **_ai_result_payload(returned)}
 
 
 @mcp.tool()

@@ -45,6 +45,48 @@ EXECUTE_DEFAULT_FALSE_ACTIONS: frozenset = frozenset({
 })
 
 
+#: Actions that never call Resolve. They take no turn at the Resolve gate, and the
+#: hooks that read Resolve's state before and after a call leave them alone, so
+#: they answer at once whatever Resolve is doing. This is the only list: the
+#: dispatch and the hooks both read it. Every entry is run against a counting
+#: stand-in by tests/test_connection_free_actions.py.
+CONNECTION_FREE_ACTIONS: frozenset = frozenset({
+    *(("knowledge", action) for action in ("topics", "get", "search", "capabilities", "schema")),
+    *(("setup", action) for action in ("schema", "capabilities", "options", "get_defaults", "get", "status")),
+    *(("resolve_control", action) for action in (
+        # The control panel is a separate process that takes the gate itself; a
+        # launch that held it while waiting for the panel to answer could stall
+        # the panel's own Resolve reads.
+        "open_control_panel", "close_control_panel", "control_panel_status",
+        "connected_clients",
+        "job_status", "list_jobs",
+        "search_api", "describe_api", "api_surface", "api_truth", "check_version_support",
+        "verification_stats", "report_issue",
+        "get_execution_trace", "get_execution", "list_recent_executions", "begin_execution",
+        "end_execution", "export_execution_report", "clear_executions", "list_lifecycle_hooks",
+        "mcp_update_status", "set_mcp_update_policy", "ignore_mcp_update", "snooze_mcp_update",
+        "clear_mcp_update_preferences",
+    )),
+    *(("media_analysis", action) for action in (
+        "capabilities", "install_guidance", "grade_loop_capabilities", "mix_plan_capabilities",
+    )),
+    *(("fuse_plugin", action) for action in ("path", "list", "list_templates", "read", "validate", "template")),
+    *(("dctl", action) for action in ("path", "list", "list_templates", "read", "validate", "template")),
+    *(("script_plugin", action) for action in (
+        "path", "categories", "list", "list_templates", "read", "validate", "template",
+    )),
+    *(("lut", action) for action in ("path", "list", "read", "capabilities")),
+    *(("timeline", action) for action in ("action_help", "list_locks", "offline_fallback_capabilities")),
+    ("timeline_item_color", "action_help"),
+    ("graph", "action_help"),
+})
+
+
+def is_connection_free(tool_name: str, action: Any) -> bool:
+    """True when this call needs no Resolve: no gate, no state reads around it."""
+    return isinstance(action, str) and (tool_name, action) in CONNECTION_FREE_ACTIONS
+
+
 def is_preview_only(tool_name: str, action: str, params: Optional[Dict[str, Any]]) -> bool:
     """True iff this is a `preview`-gated (or `execute`-gated) action called
     in plan mode: nothing is written."""
@@ -162,6 +204,13 @@ class RiskClassificationHook(LifecycleHook):
     }
 
     _HIGH_RISK_ACTIONS: Set[Tuple[str, str]] = {
+        # Plugin-folder installs: code that Resolve or Fusion later loads and
+        # runs (a Fuse at the next start, a page script when clicked). Safe mode
+        # blocks them and each one needs a confirm token.
+        ("dctl", "install"),
+        ("fuse_plugin", "install"),
+        ("script_plugin", "install"),
+        ("script_plugin", "safe_install_extension"),
         # Plugin-folder deletes. A bare `remove` misses the `remove_` prefix
         # rule below, so these were unrecognised and every gate read them as
         # reads. `safe_remove_extension` unlinks directly rather than through
@@ -495,14 +544,6 @@ class RiskClassificationHook(LifecycleHook):
         ("media_analysis", "analyze_sequence"),
         ("media_analysis", "analyze_timeline"),
         ("media_analysis", "cleanup_artifacts"),
-        # Plugin-folder installs: a new file, or a replaced one with
-        # overwrite=true, that Resolve or Fusion will later load and run.
-        # MEDIUM, not HIGH: audited and dry-run-honest, but not blocked by
-        # safe mode, in line with the other create-style writes.
-        ("dctl", "install"),
-        ("fuse_plugin", "install"),
-        ("script_plugin", "install"),
-        ("script_plugin", "safe_install_extension"),
         # LUT installs write into the folder Resolve loads LUTs from, like the
         # plugin installs above. `install` can replace with overwrite=true;
         # `attenuate` refuses an existing destination but writes the same tree.
@@ -690,6 +731,7 @@ class RiskClassificationHook(LifecycleHook):
         # reorganised into bins; marker custom data synced.
         ("media_pool", "copy_metadata"),
         ("media_pool", "normalize_metadata"),
+        ("media_pool", "apply_clip_data"),
         ("media_pool", "organize_clips"),
         ("timeline_markers", "sync_marker_custom_data"),
         # Saves the open project and switches to a scratch project and back.
@@ -705,6 +747,12 @@ class RiskClassificationHook(LifecycleHook):
         ("render", "render_job_lifecycle_probe"),
         ("edit_engine", "generate_captions"),
         ("fusion_comp", "render"),
+    }
+
+    _INSTALLING_PROBES: Set[Tuple[str, str]] = {
+        ("script_plugin", "probe_fuse_lifecycle"),
+        ("script_plugin", "probe_dctl_lifecycle"),
+        ("script_plugin", "probe_script_lifecycle"),
     }
 
     #: Raw graph LUT writes. Their level follows the graph they target (see
@@ -1025,6 +1073,16 @@ class RiskClassificationHook(LifecycleHook):
             and pair not in cls._GRAPH_LUT_ACTIONS
             and (action.startswith("delete_") or action.startswith("remove_"))
         ) or (
+            # A lifecycle probe with install=true installs a plugin, like the
+            # install actions above; without it the probe only reads.
+            pair in cls._INSTALLING_PROBES
+            and coerce_bool(params.get("install"))
+        ) or (
+            # EnableUpload sends the render to an internet service.
+            pair == ("render", "quick_export")
+            and isinstance(params.get("params"), dict)
+            and coerce_bool(params["params"].get("EnableUpload"))
+        ) or (
             # frames_only=false deletes the whole analysis root, brain DB included,
             # and with it every human correction. Frames alone are regenerable.
             pair == ("media_analysis", "cleanup_artifacts")
@@ -1121,7 +1179,7 @@ class ResolveStateInspectionHook(LifecycleHook):
         self._state_provider = state_provider
 
     def before_tool_call(self, ctx: ToolCallContext) -> Optional[HookDecision]:
-        if self._state_provider is None:
+        if self._state_provider is None or is_connection_free(ctx.tool_name, ctx.action):
             return None
         try:
             state = self._state_provider()

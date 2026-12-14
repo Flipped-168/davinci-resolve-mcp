@@ -16,11 +16,13 @@ import math
 import os
 import platform as _platform
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -31,7 +33,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from src.utils import analysis_caps as _analysis_caps
-from src.utils.proc import OPTION_LIKE_PATH_REFUSED, option_like_path_error
+from src.utils import transcription_names as _transcription_names
+from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input, local_media_input
+from src.utils.output_paths import is_inside, same_file, write_json_atomically, write_text_atomically
+from src.utils.saved_paths import CONTENT_NOTICE, REPORT_PATH_OUTSIDE, ignored_paths_note, saved_report_path
+
+# A caller's transcription.model or .language was not on the allowed lists.
+TRANSCRIPTION_OPTION_REFUSED = "TRANSCRIPTION_OPTION_REFUSED"
 
 # Caps preference reader — server.py registers a provider that reads the
 # media-analysis prefs file. Until then, the default preset is used.
@@ -1122,11 +1130,12 @@ def validate_output_root(output_root: Any, source_paths: Optional[Iterable[Any]]
     root = normalize_path(output_root)
 
     for source in _non_empty_source_paths(source_paths):
-        if root == source:
+        if root == source or same_file(root, source):
             errors.append(f"analysis root cannot equal a source file path: {source}")
             continue
         parent = os.path.dirname(source)
-        if parent and _is_relative_to(root, parent):
+        # By folder, not by text: most Macs ignore case and Unicode spelling.
+        if parent and is_inside(parent, root):
             errors.append(
                 "analysis root cannot be inside a source media directory: "
                 f"{root} is under {parent}"
@@ -1282,12 +1291,13 @@ def update_analysis_registry(project_root: str, report_paths: Optional[Iterable[
         report_path = entry.get("analysis_json")
         if not report_path:
             continue
-        normalized_path = normalize_path(report_path)
+        normalized_path, _issue = saved_report_path([base_root], report_path)
+        if not normalized_path:
+            continue
         preserved = {key: entry[key] for key in REGISTRY_PRESERVED_FIELDS if entry.get(key) not in (None, "", False)}
         if preserved:
             preserved_flags_by_path[normalized_path] = preserved
-        if os.path.isfile(normalized_path):
-            entries_by_path[normalized_path] = dict(entry, analysis_json=normalized_path)
+        entries_by_path[normalized_path] = dict(entry, analysis_json=normalized_path)
 
     if report_paths is None:
         candidate_paths = list(_iter_analysis_report_files(root))
@@ -1469,10 +1479,15 @@ def registry_entry_superseded_info(project_root: Any, report_path: Any) -> Optio
         return None
     normalized_path = normalize_path(report_path)
     payload = _read_analysis_registry(project_root)
+    base_roots = [_analysis_base_root_for_project_root(project_root)]
+    tail = os.path.normcase(os.path.join(os.path.basename(os.path.dirname(normalized_path)), "analysis.json"))
     for entry in payload.get("entries") or []:
         if not isinstance(entry, dict):
             continue
-        if normalize_path(entry.get("analysis_json") or "") != normalized_path:
+        # Text first: a large registry is read once per clip.
+        if not os.path.normcase(str(entry.get("analysis_json") or "")).endswith(tail):
+            continue
+        if saved_report_path(base_roots, entry.get("analysis_json"))[0] != normalized_path:
             continue
         if entry.get("superseded_by_relink"):
             return {
@@ -2331,7 +2346,7 @@ def build_plan(
         reuse_root_payload = resolve_output_root(
             project_name=project_name,
             project_id=project_id,
-            analysis_root=None,
+            analysis_root=params.get("_reuse_analysis_root"),
             source_paths=source_paths,
             create=False,
         )
@@ -2368,6 +2383,9 @@ def build_plan(
         if candidate_root not in reuse_project_roots:
             reuse_project_roots.append(candidate_root)
 
+    report_base_roots = saved_report_base_roots(
+        root["project_root"], [*reuse_project_roots, reuse_project_root])
+    ignored_report_paths: set = set()
     clip_plans = []
     for record in records:
         artifacts = _artifact_paths(root["project_root"], record, depth, options)
@@ -2387,6 +2405,7 @@ def build_plan(
             clip_plan["cache_status"] = "refresh_forced"
         else:
             candidates: List[Dict[str, Any]] = []
+            ignored_candidates: List[Dict[str, Any]] = []
             for report_path in _record_analysis_report_paths(record):
                 candidate = find_reusable_report_from_path(
                     report_path,
@@ -2396,9 +2415,13 @@ def build_plan(
                     request_signature=request_signature,
                     max_report_age_days=max_report_age_days,
                     reuse_policy=reuse_policy,
+                    base_roots=report_base_roots,
                 )
-                if candidate:
-                    candidates.append(candidate)
+                if REPORT_PATH_OUTSIDE in candidate["cache_issues"]:
+                    ignored_report_paths.add(report_path)
+                    ignored_candidates.append(candidate)
+                    continue
+                candidates.append(candidate)
             registry_candidate = find_reusable_report_from_registry(
                 reuse_project_root,
                 record,
@@ -2421,6 +2444,7 @@ def build_plan(
             )
             if existing:
                 candidates.append(existing)
+            candidates = candidates or ignored_candidates
             if candidates:
                 reusable_candidates = [row for row in candidates if row.get("reusable")]
                 pool = reusable_candidates or candidates
@@ -2490,6 +2514,7 @@ def build_plan(
         "sources": reused_sources,
         "registry_path": analysis_registry_path(reuse_project_root),
     }
+    ignored = ignored_paths_note(len(ignored_report_paths))
     return {
         "success": True,
         "analysis_version": ANALYSIS_VERSION,
@@ -2520,6 +2545,7 @@ def build_plan(
         "reuse_summary": reuse_summary,
         "clips": clip_plans,
         "notes": notes,
+        **({"warnings": [ignored]} if ignored else {}),
     }
 
 
@@ -2632,17 +2658,7 @@ def _run_command(
 
 def _write_json(path: str, payload: Dict[str, Any]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    write_text_atomically(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
 def _read_json(path: str) -> Dict[str, Any]:
@@ -2675,51 +2691,130 @@ def _drop_brain_db_and_rmtree(project_root: str, cleanup_root: str) -> bool:
     return not os.path.isdir(cleanup_root)
 
 
-def _session_cleanup_root(params: Dict[str, Any], output_root: str) -> str:
-    """The folder a session-only run deletes when it ends."""
-    session_temp_base = params.get("_session_temp_base_root")
-    if session_temp_base:
-        candidate = normalize_path(session_temp_base)
-        if (
-            os.path.basename(candidate).startswith("davinci-resolve-mcp-analysis-session-")
-            and _is_relative_to(output_root, candidate)
-        ):
-            return candidate
-    return output_root
+SESSION_ROOT_PREFIX = "davinci-resolve-mcp-analysis-session-"
+SESSION_ROOT_MARKER = ".davinci-resolve-mcp-session-root.json"
+_SESSION_ROOT_KIND = "davinci-resolve-mcp-analysis-session"
 
 
-def _refuse_session_run_over_saved_files(cleanup_root: str) -> Optional[Dict[str, Any]]:
-    """A session-only run deletes its folder at the end. Refuse one that already holds files."""
-    for _, _, files in os.walk(cleanup_root):
-        if files:
-            return {
-                "success": False,
-                "status": "session_root_in_use",
-                "error": (
-                    f"Session-only analysis deletes its output folder when it finishes, and {cleanup_root} "
-                    "already holds files. Nothing was run or changed. Pass persist=true (session_only=false) "
-                    "to add to the saved analysis, or use a new, empty analysis_root."
-                ),
-                "project_root": cleanup_root,
-            }
-    return None
+def create_session_root() -> str:
+    """Make a fresh folder for one session-only run: random name, marker file inside.
+
+    Session-only runs delete their folder when they finish, and only a folder
+    made here can be deleted that way (see `_session_root_token`).
+    """
+    root = normalize_path(tempfile.mkdtemp(prefix=SESSION_ROOT_PREFIX))
+    marker = {"kind": _SESSION_ROOT_KIND, "token": secrets.token_hex(16),
+              "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    with open(os.path.join(root, SESSION_ROOT_MARKER), "x", encoding="utf-8") as handle:
+        json.dump(marker, handle)
+    return root
+
+
+def use_session_root(params: Dict[str, Any]) -> None:
+    """Point a session-only run that will delete its output at a fresh session root.
+
+    A caller's analysis_root is still searched for reusable reports, but the run
+    never writes into it: the folder it writes into is the one it deletes.
+    """
+    caller_root = params.get("analysis_root")
+    if caller_root and _coerce_bool(params.get("keep_artifacts"), default=False):
+        return
+    root = create_session_root()
+    params["_reuse_default_analysis_root"] = True
+    params["_reuse_analysis_root"] = caller_root or None
+    params["analysis_root"] = root
+    params["_session_temp_base_root"] = root
+
+
+def _session_root_token(cleanup_root: Any, output_root: str) -> Tuple[Optional[str], str]:
+    """The marker token of a session root made by `create_session_root`, or why it is not one."""
+    if not cleanup_root:
+        return None, "the run has no session root of its own"
+    raw = os.path.abspath(str(cleanup_root))
+    if os.path.islink(raw) or normalize_path(raw) != raw:
+        return None, f"{raw} is, or is reached through, a symbolic link"
+    if not os.path.basename(raw).startswith(SESSION_ROOT_PREFIX):
+        return None, f"{raw} is not named as a session root"
+    if os.path.dirname(raw) != normalize_path(tempfile.gettempdir()):
+        return None, f"{raw} is not in the temporary folder"
+    if not _is_relative_to(normalize_path(output_root), raw):
+        return None, f"the output folder {output_root} is outside {raw}"
+    marker_path = os.path.join(raw, SESSION_ROOT_MARKER)
+    if os.path.islink(marker_path) or not os.path.isfile(marker_path):
+        return None, f"{raw} has no session marker"
+    try:
+        marker = _read_json(marker_path)
+    except (OSError, ValueError):
+        return None, f"{raw} has an unreadable session marker"
+    if not isinstance(marker, dict):
+        marker = {}
+    token = marker.get("token")
+    if marker.get("kind") != _SESSION_ROOT_KIND or not isinstance(token, str) or not token:
+        return None, f"{raw} has an invalid session marker"
+    return token, ""
+
+
+def _session_root_refusal(params: Dict[str, Any], output_root: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Before a session-only run: its root must be a fresh session root, holding only its marker."""
+    cleanup_root = params.get("_session_temp_base_root")
+    token, reason = _session_root_token(cleanup_root, output_root)
+    if token:
+        for base, _, files in os.walk(str(cleanup_root)):
+            if any(os.path.join(base, name) != os.path.join(str(cleanup_root), SESSION_ROOT_MARKER) for name in files):
+                token, reason = None, f"{cleanup_root} already holds files"
+                break
+    if token:
+        return token, None
+    return None, {
+        "success": False,
+        "status": "session_root_refused",
+        "error": (
+            "Session-only analysis deletes its output folder when it finishes, so it runs only in a fresh "
+            f"session folder the server made for it. Refused: {reason}. Nothing was run or changed. "
+            "Pass persist=true (session_only=false) to keep the analysis, or keep_artifacts=true."
+        ),
+        "project_root": output_root,
+    }
 
 
 def _release_session_root(manifest: Dict[str, Any], project_root: str,
-                          cleanup_root: str) -> bool:
-    """Session-only artifact cleanup: same rule as `cleanup_artifacts`.
+                          cleanup_root: str, token: str) -> bool:
+    """Delete a session root, only if it is still the one this run started in.
 
-    A session-only run ingests every report into the brain DB under
-    `project_root` and then throws the root away, and each run gets a fresh
-    temp root -- so without the release the cache accumulates one dead
-    connection per run.
+    The marker must still carry the run's token, and no database may remain
+    inside once the run's own brain DB (`project_root`'s, created during this
+    run because the root started empty) is released and removed. rmtree does
+    not follow symbolic links inside the root.
     """
-    removed = _drop_brain_db_and_rmtree(project_root, cleanup_root)
-    if not removed:
+    def refuse(reason: str) -> bool:
         manifest.setdefault("memory_layer_warnings", []).append(
-            f"Could not fully remove the session analysis root: {cleanup_root}"
+            f"Kept the session analysis root {cleanup_root}: {reason}"
         )
-    return removed
+        return False
+
+    current, reason = _session_root_token(cleanup_root, project_root)
+    if current != token:
+        return refuse(reason or "its session marker changed during the run")
+    from src.utils import timeline_brain_db as _brain_db
+
+    _brain_db.close(project_root)
+    own_db = _brain_db.db_path_for_project(project_root)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.remove(own_db + suffix)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return refuse(f"could not remove the run's database: {exc}")
+    for base, _, files in os.walk(cleanup_root):
+        for name in files:
+            path = os.path.join(base, name)
+            if not os.path.islink(path) and _is_sqlite_file(path):
+                return refuse(f"it holds a database this run did not make: {path}")
+    shutil.rmtree(cleanup_root, ignore_errors=True)
+    if os.path.isdir(cleanup_root):
+        return refuse("it could not be fully removed")
+    return True
 
 
 def _ingest_report_into_db(project_root: str, report: Dict[str, Any], clip_dir: Optional[str]) -> Dict[str, Any]:
@@ -2779,9 +2874,10 @@ def _parse_float(value: Any) -> Optional[float]:
 
 
 def _ffprobe(path: str) -> Dict[str, Any]:
-    refused = option_like_path_error(path)
-    if refused:
-        return {"success": False, "code": OPTION_LIKE_PATH_REFUSED, "error": refused}
+    try:
+        source = ffprobe_input(path)
+    except MediaInputRefused as exc:
+        return {"success": False, "code": exc.code, "error": str(exc)}
     code, stdout, stderr = _run_command([
         "ffprobe",
         "-v",
@@ -2791,7 +2887,7 @@ def _ffprobe(path: str) -> Dict[str, Any]:
         "-show_format",
         "-show_streams",
         "-show_chapters",
-        path,
+        *source,
     ])
     if code != 0:
         return {"success": False, "error": stderr.strip() or "ffprobe failed"}
@@ -2886,7 +2982,10 @@ def _ffmpeg_stderr_filter(
     frames: Optional[int] = None,
     timeout: int = COMMAND_TIMEOUT_SECONDS,
 ) -> Tuple[int, str]:
-    args = ["ffmpeg", "-hide_banner", "-nostats", "-i", path]
+    try:
+        args = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", *ffmpeg_input(path)]
+    except MediaInputRefused as exc:
+        return 1, str(exc)
     if video_filter:
         args.extend(["-vf", video_filter])
     if audio_filter:
@@ -3598,15 +3697,19 @@ def _sample_times(
 
 
 def _raw_frame(path: str, time_seconds: float, width: int = 96, height: int = 54) -> Optional[bytes]:
+    try:
+        source = ffmpeg_input(path)
+    except MediaInputRefused:
+        return None
     args = [
         "ffmpeg",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
         "-ss",
         f"{time_seconds:.3f}",
-        "-i",
-        path,
+        *source,
         "-frames:v",
         "1",
         "-vf",
@@ -3656,16 +3759,20 @@ def _frame_delta(raw_a: Optional[bytes], raw_b: Optional[bytes]) -> Optional[flo
 
 
 def _export_analysis_frame(path: str, time_seconds: float, output_path: str) -> bool:
+    try:
+        source = ffmpeg_input(path)
+    except MediaInputRefused:
+        return False
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     code, _, _ = _run_command([
         "ffmpeg",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
         "-ss",
         f"{time_seconds:.3f}",
-        "-i",
-        path,
+        *source,
         "-frames:v",
         "1",
         "-q:v",
@@ -3802,16 +3909,7 @@ def segments_to_vtt(segments: List[Dict[str, Any]]) -> str:
 
 def _write_text(path: str, content: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    write_text_atomically(path, content)
 
 
 def _iter_analysis_reports(project_root: str) -> List[Tuple[str, Dict[str, Any]]]:
@@ -4059,16 +4157,14 @@ def _record_analysis_report_paths(record: Dict[str, Any]) -> List[str]:
         if value:
             paths.append(str(value))
 
-    deduped: List[str] = []
-    for path in paths:
-        normalized = normalize_path(path)
-        if normalized not in deduped:
-            deduped.append(normalized)
-    return deduped
+    # Kept as written: resolving a path somebody else wrote already touches it.
+    return list(dict.fromkeys(paths))
 
 
-def _analysis_project_root_from_report_path(path: str) -> Optional[str]:
-    return _analysis_report_project_root(path)
+def saved_report_base_roots(project_root: Any, reuse_project_roots: Iterable[Any] = ()) -> List[str]:
+    """Analysis folders a saved report path may point into: those this run uses, and the default."""
+    roots = [os.path.dirname(normalize_path(path)) for path in (project_root, *reuse_project_roots) if path]
+    return list(dict.fromkeys([*roots, normalize_path(default_analysis_root())]))
 
 
 def _record_analysis_provenance(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -4144,7 +4240,8 @@ def _mark_reuse_blocked(clip_plan: Dict[str, Any], record: Dict[str, Any], exist
 
 def _report_path_candidate_issue(path: str, issue: str) -> Dict[str, Any]:
     return {
-        "path": normalize_path(path),
+        # No path for one that was ignored: callers read whatever is named here.
+        "path": None if issue == REPORT_PATH_OUTSIDE else path,
         "missing_layers": [],
         "cache_issues": [issue],
         "cache_warnings": [],
@@ -4163,14 +4260,17 @@ def find_reusable_report_from_path(
     request_signature: Optional[Dict[str, Any]] = None,
     max_report_age_days: Optional[float] = None,
     reuse_policy: str = "compatible",
-) -> Optional[Dict[str, Any]]:
-    """Validate a report path published on the Resolve clip and score it for reuse."""
-    candidate_path = normalize_path(report_path)
-    project_root = _analysis_project_root_from_report_path(candidate_path)
-    if not project_root:
-        return _report_path_candidate_issue(candidate_path, "analysis_report_path_not_analysis_json_layout")
-    if not os.path.isfile(candidate_path):
-        return _report_path_candidate_issue(candidate_path, "analysis_report_path_missing")
+    base_roots: Iterable[Any],
+) -> Dict[str, Any]:
+    """Validate a report path published on the Resolve clip and score it for reuse.
+
+    The path was read from clip metadata or a saved file, so only a report
+    inside one of `base_roots` is opened.
+    """
+    candidate_path, path_issue = saved_report_path(base_roots, report_path)
+    if not candidate_path:
+        return _report_path_candidate_issue(report_path, str(path_issue))
+    project_root = _analysis_report_project_root(candidate_path)
 
     try:
         report = _read_json(candidate_path)
@@ -4223,6 +4323,7 @@ def find_reusable_report_from_registry(
     reuse_policy: str = "compatible",
 ) -> Optional[Dict[str, Any]]:
     registry = _read_analysis_registry(project_root)
+    base_roots = [_analysis_base_root_for_project_root(project_root)]
     candidates: List[Dict[str, Any]] = []
     for entry in registry.get("entries") or []:
         if not isinstance(entry, dict) or not _registry_entry_matches_record(entry, record):
@@ -4238,8 +4339,9 @@ def find_reusable_report_from_registry(
             request_signature=request_signature,
             max_report_age_days=max_report_age_days,
             reuse_policy=reuse_policy,
+            base_roots=base_roots,
         )
-        if not candidate:
+        if REPORT_PATH_OUTSIDE in candidate["cache_issues"]:
             continue
         candidate = dict(candidate)
         candidate["source"] = "analysis_registry"
@@ -4376,11 +4478,11 @@ def _transcribe_with_whisper_cli(path: str, artifacts: Dict[str, Any], transcrip
     whisper = shutil.which("whisper")
     if not whisper:
         return {"success": False, "status": "skipped", "backend": "whisper_cli", "reason": "whisper CLI not found"}
-    refused = option_like_path_error(path)
-    if refused:
-        # The path is whisper's bare first operand, so argparse would read it
-        # as an option (#350).
-        return {"success": False, "backend": "whisper_cli", "code": OPTION_LIKE_PATH_REFUSED, "error": refused}
+    try:
+        # Whisper's bare first operand, which it hands on to its own ffmpeg.
+        source = local_media_input(path)
+    except MediaInputRefused as exc:
+        return {"success": False, "backend": "whisper_cli", "code": exc.code, "error": str(exc)}
     work_dir = os.path.join(os.path.dirname(artifacts.get("transcript_json") or artifacts["analysis_json"]), "transcript-work")
     os.makedirs(work_dir, exist_ok=True)
     # Default to capturing per-word timestamps so editor / word-snap features
@@ -4388,7 +4490,7 @@ def _transcribe_with_whisper_cli(path: str, artifacts: Dict[str, Any], transcrip
     want_words = _coerce_bool(transcription.get("word_timestamps", True), default=True)
     cmd = [
         whisper,
-        path,
+        source,
         "--model",
         str(transcription.get("model") or "base"),
         "--output_format",
@@ -4438,12 +4540,16 @@ def _transcribe_with_mlx_whisper(path: str, artifacts: Dict[str, Any], transcrip
         import mlx_whisper  # type: ignore[import-not-found]
     except ImportError:
         return {"success": False, "status": "skipped", "backend": "mlx_whisper", "reason": "mlx_whisper module not found"}
-    model = transcription.get("model") or "mlx-community/whisper-large-v3-turbo"
+    try:
+        source = local_media_input(path)
+    except MediaInputRefused as exc:
+        return {"success": False, "backend": "mlx_whisper", "code": exc.code, "error": str(exc)}
+    model = transcription.get("model") or _transcription_names.MLX_WHISPER_DEFAULT_MODEL
     kwargs = {}
     if transcription.get("language"):
         kwargs["language"] = transcription["language"]
     raw = mlx_whisper.transcribe(
-        path,
+        source,
         path_or_hf_repo=model,
         word_timestamps=_coerce_bool(transcription.get("word_timestamps", True), default=True),
         verbose=False,
@@ -4548,6 +4654,19 @@ def _transcribe(path: str, artifacts: Dict[str, Any], options: Dict[str, Any], c
     if not backend:
         backends = capabilities.get("transcription", {}).get("backends") or []
         backend = backends[0] if backends else None
+    if backend not in {"mock", "local_mock"}:
+        configured = None
+        if isinstance(backend, str) and backend.startswith(HTTP_TRANSCRIPTION_BACKEND_PREFIX):
+            providers, _ = _load_http_transcription_providers(os.environ)
+            provider_id = backend[len(HTTP_TRANSCRIPTION_BACKEND_PREFIX):]
+            configured = next((item.get("model") for item in providers if item["id"] == provider_id), None)
+        refused = _transcription_names.model_refusal(backend, transcription.get("model"), configured)
+        code, language_refused = _transcription_names.language_code(transcription.get("language"))
+        if refused or language_refused:
+            return {"success": False, "status": "refused", "backend": backend,
+                    "code": TRANSCRIPTION_OPTION_REFUSED, "error": refused or language_refused}
+        if code and backend in {"whisper_cli", "mlx_whisper"}:
+            transcription = {**transcription, "language": code}
 
     # Pre-call refusal: transcription token cost roughly scales with audio
     # duration. We don't always know duration upfront, but if the caller
@@ -4801,7 +4920,8 @@ def _build_vision_prompt_with_source_trust(
     if file_path or clip_name:
         import os as _os
         basename = _os.path.basename(file_path) if file_path else None
-        filename_line = f"\nClip filename: {basename or clip_name}"
+        # Quoted, so a line break in a file name cannot start a line of this prompt.
+        filename_line = f"\nClip filename: {json.dumps(str(basename or clip_name), ensure_ascii=False)}"
 
     preamble = (
         f"\n=== SOURCE TRUST CONTEXT ===\n"
@@ -4825,8 +4945,14 @@ def build_host_chat_paths_payload(
     motion: Dict[str, Any],
     options: Dict[str, Any],
     artifacts: Dict[str, Any],
+    *,
+    reissue_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the deferred-vision payload the host chat must complete via commit_vision.
+
+    `reissue_token` offers a saved pending run again: the payload carries that
+    run's token ("" when it had none) and the commit names the clip by its
+    analysis folder, not by the ids written in the saved report.
 
     Returns a dict with absolute frame_paths, per-frame metadata, the analysis prompt,
     the response schema, and a commit_action describing the follow-up tool call.
@@ -4867,6 +4993,8 @@ def build_host_chat_paths_payload(
         "frame_paths": frame_paths,
         "analysis_version": ANALYSIS_VERSION,
     }, sort_keys=True), length=16)
+    if reissue_token is not None:
+        vision_token = reissue_token or None
 
     motion_summary = {
         key: motion.get(key)
@@ -4922,10 +5050,13 @@ def build_host_chat_paths_payload(
         "vision_token": vision_token,
         "visual": "<host chat: fill this with JSON matching `schema`>",
     }
-    if clip_id:
-        commit_params["clip_id"] = str(clip_id)
-    if file_path:
-        commit_params["file_path"] = file_path
+    if reissue_token is not None:
+        commit_params["clip_dir"] = os.path.basename(clip_dir)
+    else:
+        if clip_id:
+            commit_params["clip_id"] = str(clip_id)
+        if file_path:
+            commit_params["file_path"] = file_path
     if project_root:
         commit_params["analysis_root"] = project_root
 
@@ -4999,7 +5130,8 @@ def build_host_chat_paths_payload(
                 "Pending visual analysis on clip {clip}. Reading frame_paths and calling "
                 "commit_vision is the only correct next action; skipping it leaves the run "
                 "in pending_host_vision_analysis."
-            ).format(clip=record.get("clip_id") or record.get("clip_name") or "<clip>"),
+            ).format(clip=commit_params.get("clip_dir") or record.get("clip_id")
+                     or json.dumps(str(record.get("clip_name") or "<clip>"), ensure_ascii=False)),
         },
         "instructions": (
             "Read every file under frame_paths as a local image using your client's "
@@ -5015,6 +5147,7 @@ def build_host_chat_paths_payload(
             "(technical/loudness/scenes/motion/transcription) are already persisted under "
             "the clip's analysis directory; commit_vision finishes the run."
         ),
+        "content_notice": CONTENT_NOTICE,
     }
     # Phase B — deep depth: each shot_descriptions entry must additionally
     # carry the per-shot field groups. The extra keys flow through
@@ -5800,6 +5933,7 @@ async def execute_plan_async(
             ),
             "blocked_clip_count": len(blocked),
             "reuse_summary": plan.get("reuse_summary"),
+            **({"warnings": list(plan["warnings"])} if plan.get("warnings") else {}),
             "clips": [
                 {
                     "record": clip.get("record"),
@@ -5821,9 +5955,10 @@ async def execute_plan_async(
             "install_guidance": plan.get("install_guidance"),
         }
     output_root = plan["output_root"]["project_root"]
-    cleanup_root = _session_cleanup_root(params, output_root)
+    cleanup_root = normalize_path(params.get("_session_temp_base_root") or output_root)
+    session_token: Optional[str] = None
     if session_only and not keep_artifacts:
-        refusal = _refuse_session_run_over_saved_files(cleanup_root)
+        session_token, refusal = _session_root_refusal(params, output_root)
         if refusal:
             return refusal
     os.makedirs(output_root, exist_ok=True)
@@ -5855,6 +5990,7 @@ async def execute_plan_async(
         "project_root": output_root,
         "reuse_summary": plan.get("reuse_summary"),
         "clips": [],
+        **({"warnings": list(plan["warnings"])} if plan.get("warnings") else {}),
     }
     # Phase B — deep depth is opt-in with an explicit cost estimate first.
     # The per-shot field-group pass multiplies vision spend, so the first call
@@ -6182,9 +6318,9 @@ async def execute_plan_async(
         manifest["reports"] = reports
         manifest["project_summary"] = summarize_reports(output_root)
         manifest["artifacts_cleaned_up"] = False
-        if not keep_artifacts:
+        if not keep_artifacts and session_token:
             manifest["artifacts_cleaned_up"] = _release_session_root(
-                manifest, output_root, cleanup_root
+                manifest, output_root, cleanup_root, session_token
             )
             manifest["artifact_cleanup_root"] = cleanup_root
 
@@ -6390,10 +6526,7 @@ def preserve_human_corrections(
         metrics["changelog_added"] = len(new_changelog_entries)
         try:
             os.makedirs(os.path.dirname(corrections_path), exist_ok=True)
-            tmp_path = corrections_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, sort_keys=True, default=str)
-            os.replace(tmp_path, corrections_path)
+            write_json_atomically(corrections_path, data, indent=2, sort_keys=True, default=str)
         except OSError as exc:
             metrics["error"] = f"Failed to write corrections.json: {exc}"
 
@@ -6745,7 +6878,7 @@ def load_report(project_root: str, report_path: Optional[str] = None, clip_dir: 
         if err:
             return {"success": False, "error": err}
     payload = _read_json(path)
-    return {"success": True, "path": path, "report": payload}
+    return {"success": True, "path": path, "content_notice": CONTENT_NOTICE, "report": payload}
 
 
 def _collect_reports_for_summary(root: str) -> Tuple[List[Dict[str, Any]], List[str], str]:
@@ -7155,11 +7288,12 @@ def build_coverage_report(
         })
 
     divergent: List[Dict[str, Any]] = []
-    if plan.get("output_root"):
+    project_root = (plan.get("output_root") or {}).get("project_root")
+    if project_root:
         try:
             from src.utils import analysis_store as _store
 
-            divergent = _store.store_divergence(plan["output_root"])
+            divergent = _store.store_divergence(project_root)
         except Exception:  # noqa: BLE001 — a pure read must not fail on the DB
             divergent = []
     total = len(coverage_clips)
@@ -7189,6 +7323,7 @@ def build_coverage_report(
         "reuse_project_roots": plan.get("reuse_project_roots"),
         "related_project_roots": plan.get("related_project_roots"),
         "analysis_version": ANALYSIS_VERSION,
+        **({"warnings": plan["warnings"]} if plan.get("warnings") else {}),
         "notes": [
             "coverage_report is a pure read — it never triggers analysis.",
             "Editorial and color tools should call this first and lead any recommendation with `evidence_base`.",
@@ -7226,7 +7361,7 @@ def analysis_root_coverage(project_root: str) -> Dict[str, Any]:
     for entry in registry.get("entries") or []:
         if not isinstance(entry, dict) or not entry.get("superseded_by_relink"):
             continue
-        path = normalize_path(entry.get("analysis_json") or "")
+        path, _issue = saved_report_path([os.path.dirname(root)], entry.get("analysis_json"))
         if path:
             superseded_by_path[path] = {
                 "superseded_at": entry.get("superseded_at"),
@@ -7384,21 +7519,10 @@ def _iter_analysis_report_files(project_root: str) -> Iterable[str]:
     except sqlite3.Error:
         return
     for row in rows:
-        report_path = str(row[0] or "")
-        if not report_path:
+        path, _issue = saved_report_path([base_root], row[0])
+        if not path or path in seen:
             continue
-        path = normalize_path(report_path)
-        real_path = os.path.realpath(path)
-        if real_path in seen:
-            continue
-        if os.path.basename(real_path) != "analysis.json" or not os.path.isfile(real_path):
-            continue
-        try:
-            if os.path.commonpath([real_path, base_root]) != base_root:
-                continue
-        except ValueError:
-            continue
-        seen.add(real_path)
+        seen.add(path)
         yield path
 
 
@@ -7982,6 +8106,34 @@ def _insert_analysis_report_into_index(conn: sqlite3.Connection, report_path: st
     }
 
 
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def _is_sqlite_file(path: str) -> bool:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    except OSError:
+        return False
+
+
+def _is_analysis_index_file(path: str) -> bool:
+    """Whether `path` is an index build_analysis_index wrote, judged by its contents."""
+    if os.path.islink(path) or not os.path.isfile(path) or not _is_sqlite_file(path):
+        return False
+    # immutable=1: read the main file only, so a stray -wal/-shm beside it is neither replayed nor rewritten.
+    uri = Path(path).as_uri() + "?mode=ro&immutable=1"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            keys = {row[0] for row in conn.execute("SELECT key FROM index_metadata")}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return {"schema_version", "image_blob_policy", "built_at"} <= keys
+
+
 def build_analysis_index(project_root: str, *, index_path: Optional[Any] = None) -> Dict[str, Any]:
     """Build a single-user SQLite index derived from media analysis JSON reports."""
     root = normalize_path(project_root)
@@ -7999,14 +8151,22 @@ def build_analysis_index(project_root: str, *, index_path: Optional[Any] = None)
                 f"could be the analysis database. Omit index_path to write {ANALYSIS_INDEX_FILENAME}."
             ),
         }
+    if os.path.lexists(db_path) and not _is_analysis_index_file(db_path):
+        return {
+            "success": False,
+            "status": "index_file_not_ours",
+            "error": (
+                f"{db_path} exists and is not an analysis index this server built, so build_index will not "
+                "replace it. Nothing was changed. Move or rename that file, then build the index again."
+            ),
+            "index_path": db_path,
+        }
 
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    tmp_path = f"{db_path}.tmp"
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.remove(f"{tmp_path}{suffix}")
-        except OSError:
-            pass
+    # A new private file: two builds never share one, and nothing planted under a
+    # guessable name is opened. journal_mode=OFF, so it has no -wal or -shm.
+    fd, tmp_path = tempfile.mkstemp(prefix=".index-", suffix=".tmp", dir=os.path.dirname(db_path))
+    os.close(fd)
 
     counts = {
         "clips": 0,
@@ -8076,8 +8236,11 @@ def build_analysis_index(project_root: str, *, index_path: Optional[Any] = None)
         for key, value in counts.items():
             conn.execute("INSERT INTO index_metadata (key, value) VALUES (?, ?)", (f"count.{key}", str(value)))
         conn.commit()
-    finally:
+    except BaseException:
         conn.close()
+        os.remove(tmp_path)
+        raise
+    conn.close()
 
     for suffix in ("-wal", "-shm"):
         try:

@@ -88,7 +88,7 @@ venv/bin/python -m src.control_panel
 | 模式 | 入口 | 工具数 | 适合谁 |
 |------|------|--------|--------|
 | Compound（复合） | `src/server.py` | 37 | 大多数助手的默认模式。相关的 Resolve 操作按 action 参数分组，压低上下文占用。 |
-| Full / granular（细粒度） | `src/server.py --full` 或 `src/resolve_mcp_server.py` | 390 | 想要"一个 Resolve API 方法 = 一个 MCP 工具"的重度用户。 |
+| Full / granular（细粒度） | `src/server.py --full` | 390 | 想要"一个 Resolve API 方法 = 一个 MCP 工具"的重度用户。 |
 
 除非你明确需要一方法一工具的细粒度界面，否则推荐复合模式。
 
@@ -232,7 +232,7 @@ DRX 调色写入**针对 Resolve Studio 做过实机校准**：调色参数默�
 |------|------|
 | MCP 工具 | **37** 复合 / **390** 细粒度（实时服务器） |
 | Advanced（离线）工具 | **18**——.drp/.drt/.drx + 数据库创作，无需 Resolve 运行 |
-| 内核 action | 9 个复合工具下 **136** 个带护栏的工作流 action |
+| 内核 action | 9 个复合工具下 **137** 个带护栏的工作流 action |
 | API 方法覆盖 | **361/361**（100%） |
 | 实机测试方法数 | **349/361**（96.7%） |
 | 实机测试通过率 | **349/349**（100%） |

@@ -16,11 +16,14 @@ aggregate stays below as an appendix).
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from src.utils import analysis_memory, embeddings, timeline_brain_db
+from src.utils.output_paths import write_json_atomically, write_text_atomically
+from src.utils.saved_paths import CONTENT_NOTICE, SavedFrames
 
 ENTITY_VISION_SOURCE = "vision_entity_v1"
 ENTITY_SCHEMA_REFERENCE = "davinci_resolve_mcp.entity_confirmation.v1"
@@ -91,12 +94,12 @@ def _cluster_vectors(
         norms = np.linalg.norm(matrix, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
         normalized = matrix / norms
-        sims = normalized @ normalized.T
-        for i in range(n):
-            row = sims[i]
-            for j in range(i + 1, n):
-                if row[j] >= threshold:
-                    uf.union(i, j)
+        # In blocks: the whole table of pairs takes 10 GB at 50,000 frames.
+        for at in range(0, n, 512):
+            sims = normalized[at:at + 512] @ normalized[at:].T
+            for i, row in enumerate(sims, at):
+                for j in np.flatnonzero(row[i - at + 1:] >= threshold):
+                    uf.union(i, i + 1 + int(j))
     except ImportError:
         for i in range(n):
             for j in range(i + 1, n):
@@ -111,13 +114,17 @@ def _cluster_vectors(
 def _representative(vectors: List[List[float]], members: List[int]) -> Tuple[int, Dict[int, float]]:
     """Member with the highest mean similarity to its cluster, plus each
     member's similarity to that representative."""
-    best_index = members[0]
-    best_mean = -1.0
+    # A member's summed similarity to the others is its dot product with the sum of them all, less
+    # its similarity to itself, so the pairs need not be walked.
+    units = []
     for i in members:
-        mean = sum(embeddings.cosine_similarity(vectors[i], vectors[j]) for j in members if j != i)
-        mean = mean / max(1, len(members) - 1)
-        if mean > best_mean:
-            best_mean, best_index = mean, i
+        norm = math.sqrt(sum(v * v for v in vectors[i]))
+        units.append([v / norm for v in vectors[i]] if norm else [0.0] * len(vectors[i]))
+    total = [sum(column) for column in zip(*units)]
+    scores = [sum(a * b for a, b in zip(unit, total)) - sum(a * a for a in unit) for unit in units]
+    best = max(scores)
+    # The first of equals, as rounding may order exact ties either way.
+    best_index = next(i for i, score in zip(members, scores) if score >= best - 1e-9)
     sims = {
         j: (1.0 if j == best_index else embeddings.cosine_similarity(vectors[best_index], vectors[j]))
         for j in members
@@ -129,6 +136,10 @@ def _entity_uuid_for(frame_refs: Sequence[str]) -> str:
     return _ma().short_hash("entity:" + ",".join(sorted(frame_refs)), 12)
 
 
+def _vision_token_for(entity_uuids: Sequence[str]) -> str:
+    return _ma().short_hash("entities:" + ",".join(sorted(entity_uuids)), 16)
+
+
 def _detection_state_path(project_root: str) -> str:
     return os.path.join(analysis_memory.memory_dir(project_root), "entity_detection_state.json")
 
@@ -136,18 +147,16 @@ def _detection_state_path(project_root: str) -> str:
 def _write_detection_state(project_root: str, token: str, ordering: List[str]) -> None:
     analysis_memory.ensure_memory_structure(project_root)
     path = _detection_state_path(project_root)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump({"vision_token": token, "ordering": ordering, "written_at": _now()}, handle, indent=2)
-    os.replace(tmp, path)
+    write_json_atomically(path, {"vision_token": token, "ordering": ordering, "written_at": _now()}, indent=2)
 
 
 def _read_detection_state(project_root: str) -> Optional[Dict[str, Any]]:
     try:
         with open(_detection_state_path(project_root), "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            state = json.load(handle)
     except (OSError, json.JSONDecodeError):
         return None
+    return state if isinstance(state, dict) and isinstance(state.get("ordering"), list) else None
 
 
 def detect_entities(
@@ -193,16 +202,18 @@ def detect_entities(
 
     # Hydrate frame rows once: frame_ref -> (clip_uuid, frame_index, path, shot_uuid).
     frame_info: Dict[str, Dict[str, Any]] = {}
+    saved_frames = SavedFrames(project_root)
     for ref in frame_refs:
         clip_uuid, _, frame_index = ref.rpartition(":")
         row = conn.execute(
-            "SELECT frame_path, shot_uuid FROM frames WHERE clip_uuid = ? AND frame_index = ?",
+            "SELECT f.frame_path, f.shot_uuid, c.clip_dir FROM frames f "
+            "LEFT JOIN clips c ON c.clip_uuid = f.clip_uuid WHERE f.clip_uuid = ? AND f.frame_index = ?",
             (clip_uuid, int(frame_index) if frame_index.lstrip("-").isdigit() else -1),
         ).fetchone()
         frame_info[ref] = {
             "clip_uuid": clip_uuid,
             "frame_index": frame_index,
-            "frame_path": str(row["frame_path"]) if row and row["frame_path"] else None,
+            "frame_path": saved_frames.path(row["clip_dir"], row["frame_path"]) if row else None,
             "shot_uuid": str(row["shot_uuid"]) if row and row["shot_uuid"] else None,
         }
 
@@ -302,8 +313,9 @@ def detect_entities(
             entity_uuids,
         )
 
-    vision_token = _ma().short_hash("entities:" + ",".join(sorted(entity_uuids)), 16)
+    vision_token = _vision_token_for(entity_uuids)
     _write_detection_state(project_root, vision_token, entity_uuids)
+    ignored = saved_frames.note()
     return {
         "success": True,
         "status": "pending_host_analysis",
@@ -337,6 +349,8 @@ def detect_entities(
             "Then call the tool in commit_action. Clusters marked "
             "already_labeled keep their label unless you provide a better one."
         ),
+        "content_notice": CONTENT_NOTICE,
+        **({"ignored_paths": ignored} if ignored else {}),
     }
 
 
@@ -347,7 +361,11 @@ def commit_entities(
     vision_token: Optional[str] = None,
     author: str = "host_chat",
 ) -> Dict[str, Any]:
-    """Apply host-vision labels to provisional entity clusters."""
+    """Apply host-vision labels to provisional entity clusters.
+
+    Only entities offered by the last detect_entities payload can be changed;
+    any other entry is returned under ``skipped``.
+    """
     if isinstance(entities_payload, str):
         try:
             entities_payload = json.loads(entities_payload)
@@ -370,17 +388,29 @@ def commit_entities(
         }
 
     # entity_index resolution uses the exact ordering detect_entities issued.
-    by_index = {i + 1: uuid for i, uuid in enumerate(state.get("ordering") or [])}
+    ordering = [str(uuid) for uuid in state["ordering"]]
+    if _vision_token_for(ordering) != expected:
+        return {
+            "success": False,
+            "error": "The saved entity-detection state does not match the token it was issued with — run detect_entities again.",
+        }
+    by_index = {i + 1: uuid for i, uuid in enumerate(ordering)}
+    issued = set(ordering)
     now = _now()
     updated = 0
     merged = 0
+    skipped: List[Dict[str, Any]] = []
     with timeline_brain_db.transaction(project_root) as txn:
         merges: List[Tuple[str, str]] = []
         for entry in entities_payload:
             if not isinstance(entry, dict):
                 continue
             uuid = entry.get("entity_uuid") or by_index.get(_safe_int(entry.get("entity_index")))
-            if not uuid:
+            if not uuid or str(uuid) not in issued:
+                skipped.append({
+                    "entry": entry,
+                    "reason": "not an entity offered by the last detect_entities payload",
+                })
                 continue
             merge_target = entry.get("merge_with")
             if merge_target is not None:
@@ -422,6 +452,12 @@ def commit_entities(
             )
             merged += 1
 
+    if skipped and not updated and not merged:
+        return {
+            "success": False,
+            "error": "No entry names an entity offered by the last detect_entities payload; nothing was changed.",
+            "skipped": skipped,
+        }
     ma = _ma()
     ma._record_caps_usage(
         project_root=project_root,
@@ -429,7 +465,12 @@ def commit_entities(
         vision_tokens=updated * ma.AVG_VISION_TOKENS_PER_FRAME,
         frames_uploaded=updated,
     )
-    return {"success": True, "entities_updated": updated, "entities_merged": merged}
+    return {
+        "success": True,
+        "entities_updated": updated,
+        "entities_merged": merged,
+        **({"skipped": skipped} if skipped else {}),
+    }
 
 
 def _safe_int(value: Any) -> Optional[int]:
@@ -447,8 +488,13 @@ def list_entities(project_root: str, *, kind: Optional[str] = None) -> Dict[str,
         f"SELECT * FROM entities{where} ORDER BY cluster_size DESC, label", args
     ).fetchall()
     entities: List[Dict[str, Any]] = []
+    clip_dirs = {str(r["clip_uuid"]): r["clip_dir"] for r in conn.execute("SELECT clip_uuid, clip_dir FROM clips")}
+    saved_frames = SavedFrames(project_root)
     for row in rows:
         entity = dict(row)
+        clip_uuid = str(entity.get("representative_frame_ref") or "").rpartition(":")[0]
+        entity["representative_frame_path"] = saved_frames.path(
+            clip_dirs.get(clip_uuid), entity.get("representative_frame_path"))
         appearances = conn.execute(
             """
             SELECT a.clip_uuid, c.clip_name, a.shot_uuid, s.shot_index, a.frame_ref, a.similarity
@@ -464,7 +510,13 @@ def list_entities(project_root: str, *, kind: Optional[str] = None) -> Dict[str,
         entity["clip_count"] = len({a["clip_uuid"] for a in appearances})
         entity["shot_count"] = len({a["shot_uuid"] for a in appearances if a["shot_uuid"]})
         entities.append(entity)
-    return {"success": True, "count": len(entities), "entities": entities}
+    ignored = saved_frames.note()
+    return {
+        "success": True,
+        "count": len(entities),
+        "entities": entities,
+        **({"ignored_paths": ignored} if ignored else {}),
+    }
 
 
 # ── bin briefing v2 ──────────────────────────────────────────────────────────
@@ -512,6 +564,7 @@ def prepare_bin_briefing(project_root: str) -> Dict[str, Any]:
         "success": True,
         "status": "pending_host_synthesis",
         "briefing_token": token,
+        "content_notice": CONTENT_NOTICE,
         "clips": clips,
         "entities": entity_lines,
         "prompt": (
@@ -572,8 +625,5 @@ def commit_bin_summary(
     )
     if appendix:
         content += f"\n\n---\n\n{appendix}"
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(content)
-    os.replace(tmp, path)
+    write_text_atomically(path, content)
     return {"success": True, "path": path, "bytes": len(content)}

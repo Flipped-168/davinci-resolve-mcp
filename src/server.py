@@ -46,6 +46,13 @@ for p in [current_dir, project_dir]:
         sys.path.insert(0, p)
 
 from src.utils.resolve211_encryption import encrypt_dctl
+from src.utils.slate_analysis import analyze as _run_slate_analysis
+from src.utils import resolve_ai_jobs as _resolve_ai_jobs
+from src.utils import app_control
+from src.utils import project_cleanup
+from src.utils.project_cleanup import UNSAVED_DEFAULT_PROJECT, save_project_if_safe
+from src.utils import project_switch
+from src.utils import clip_data as _clip_data
 from src.utils import start_tc_guard as _start_tc_guard
 from src.utils.resolve211_multicam import create_multicam, resolve_constant, GRADES
 from src.utils.resolve211_blanking import validate_blanking
@@ -59,22 +66,33 @@ from src.utils.subtitle_live import write_captions_live as _write_live_captions
 from src.utils.title_library import list_title_presets as _list_installed_title_presets
 from src.utils.title_controls import title_text_targets as _title_text_targets
 from src.utils.title_controls import title_text_keys as _title_text_keys
+from src.utils import fusion_input_policy as _fusion_policy
 from src.utils.resolve211_edits import validate_edit_options, validate_transition_options, transition_result
 from src.utils.film_cues import export_cue_sheet as _export_film_cue_sheet
 
 # Platform-specific Resolve paths
-from src.utils.cdl import canonicalize_cdl_keys, normalize_cdl_payload
+from src.utils.cdl import check_cdl_payload, normalize_cdl_payload
 from src.utils.media_paths import media_exists as _media_exists
+from src.utils.output_paths import OutputPathRefused as _OutputPathRefused
+from src.utils.output_paths import same_file as _same_file
+from src.utils.output_paths import write_atomically as _write_atomically
+from src.utils.output_paths import write_text_atomically as _write_text_atomically
+from src.utils.render_target import confine_render_output as _confine_render_output
 from src.utils.preset_files import preset_export_file as _preset_export_file
 from src.utils import magic_mask_scan as _magic_mask_scan
 from src.utils import render_progress as _render_progress
 from src.utils.render_target import missing_target_dir_error as _missing_target_dir_error
+from src.utils.render_target import quick_export_upload_preview as _quick_export_upload_preview
+from src.utils import quick_export as _quick_export, render_check as _render_check, render_settings as _render_settings
+from src.utils.render_start import StartRefused as _RenderStartRefused, start_render as _start_render
 from src.utils import clip_info_tracks as _clip_info_tracks
+from src.utils.input_limits import BoundedZipFile, LimitError, read_zip_xml, read_text as read_text_bounded
 from src.utils import archive_guard
 from src.utils import subtitle_append_guard
 from src.utils import typed_api_search
 from src.utils import lut_files
 from src.utils import log_paths
+from src.utils import operator_settings as _operator_settings
 from src.utils import resolve_writes as _resolve_writes
 from src.utils import playback_guard as _playback_guard
 from src.utils import transport_provider as _transport_provider
@@ -86,6 +104,7 @@ from src.utils.resolve_probe import api_constant as _api_constant, has_method as
 from src.utils.contracts import validate as _validate_params
 from src.utils.cut_ir import build_cut_list as _build_cut_list
 from src.utils.page_lock import (
+    PageLockBusy,
     color_page_for_thumbnails as _color_page_for_thumbnails,
     edit_page_for_timeline_edits as _edit_page_for_timeline_edits,
     open_page_serialized as _open_page_serialized,
@@ -93,7 +112,11 @@ from src.utils.page_lock import (
     restoring_page as _restoring_page,
     page_lock as _page_lock,
 )
-from src.utils.proc import OPTION_LIKE_PATH_REFUSED, launch_detached, option_like_path_error, safe_run, windows_pid_alive
+from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
+from src.utils.proc import (
+    OPTION_LIKE_PATH_REFUSED, launch_detached, option_like_path_error, process_identity, safe_run,
+    terminate_recorded_process, windows_pid_alive,
+)
 from src.utils.readback import verify_by_readback, verification_stats as _verification_stats
 from src.utils import operation_result as _operation_result
 from src.utils import operation_log as _operation_log
@@ -101,11 +124,11 @@ from src.utils.property_values import coerce_property_value
 from src.utils.bool_params import (
     coerce_bool as _coerce_bool,
     explicit_bool_param as _explicit_bool_param,
-    recognised_bool as _recognised_bool,
 )
 from src.utils.confirm_tokens import (
     ConfirmTokenStore as _ConfirmTokenStore,
     gate_required_from as _gate_required_from,
+    sidecar_target as _sidecar_target_summary,
     token_supplied as _token_supplied,
 )
 from src.utils.operation_result import (
@@ -143,6 +166,7 @@ from src.utils.update_check import (
     set_update_mode,
     snooze_update_prompt,
     start_background_update_check,
+    stored_update_mode,
     update_prompt_decision,
     update_state_path,
 )
@@ -167,10 +191,11 @@ from src.utils.media_analysis import (
     short_hash,
     slugify,
     summarize_reports as summarize_media_analysis_reports,
+    use_session_root as use_media_analysis_session_root,
 )
 from src.utils.sync_detection import detect_sync_events_for_records as detect_media_sync_events
-from src.utils import actor_identity, background_jobs, client_session, resolve_busy, timeline_locks
-from src.utils.resolve_busy import long_resolve_op
+from src.utils import actor_identity, background_jobs, client_session, timeline_locks
+from src.utils.resolve_gate import long_resolve_op
 from src.utils.media_analysis_jobs import (
     MEDIA_EXTENSIONS,
     batch_job_status as media_analysis_batch_job_status,
@@ -183,7 +208,7 @@ from src.utils.media_analysis_jobs import (
     start_batch_job_runner as start_media_analysis_batch_job_runner,
 )
 from src.utils.platform import get_resolve_paths, get_resolve_plugin_paths
-from src.utils.resolve_connection import connect_resolve
+from src.utils.resolve_connection import configured_remote_host, connect_resolve, remote_not_answering
 from src.utils import resolve_runtime as _resolve_runtime
 from src.utils import issue_report as _issue_report
 from src.utils.lut_paths import master_lut_dir, ensure_lut_in_master
@@ -193,7 +218,7 @@ from src.utils.timeline_title_text import (
     plain_to_minimal_styled_xml as _plain_to_minimal_styled_xml,
     timeline_item_get_property_map as _timeline_item_get_property_map,
 )
-from src.utils.multicam import build_multicam_setup_plan
+from src.utils.multicam import build_multicam_setup_plan, project_frame_rate
 from src.utils.timeline_xml import analyze_timeline_xml, sanitize_timeline_xml
 from src.utils.fusion_group_settings import (
     FUSION_COMMIT_CHECKLIST,
@@ -959,6 +984,17 @@ def _is_resolve_handle_live(candidate) -> bool:
         return False
 
 
+# (handle, product name, version string), read once when the handle connects, so
+# that naming the connected build later costs no Resolve call.
+_connected_build_seen: Tuple[Any, Optional[str], Optional[str]] = (None, None, None)
+
+
+def _connected_build() -> Optional[Tuple[str, str]]:
+    """(product, version string) of the Resolve connected now, without asking it."""
+    handle, product, version = _connected_build_seen
+    return (product, version) if resolve is not None and handle is resolve else None
+
+
 def _bridge_requested() -> bool:
     """Has the operator asked for the in-app bridge?
 
@@ -975,7 +1011,7 @@ def _bridge_requested() -> bool:
 
 def _try_connect():
     """Attempt to connect to Resolve once. Returns resolve object or None."""
-    global resolve
+    global resolve, _connected_build_seen
     with _resolve_lock:
         # `dvr_script` is Blackmagic's module, and it ships with the *installer*,
         # not the App Store build — a free-edition-only machine has no
@@ -997,7 +1033,9 @@ def _try_connect():
                 candidate = connect_resolve(None)
             if candidate and _is_resolve_handle_live(candidate):
                 resolve = candidate
-                logger.info(f"Connected: {resolve.GetProductName()} {resolve.GetVersionString()}")
+                product, version = resolve.GetProductName(), resolve.GetVersionString()
+                _connected_build_seen = (candidate, product, version)
+                logger.info(f"Connected: {product} {version}")
             else:
                 resolve = None
             return resolve
@@ -1007,8 +1045,20 @@ def _try_connect():
             return None
 
 def _get_resolve_lifecycle_state() -> Optional[Dict[str, Any]]:
-    """Capture non-blocking pre-flight Resolve project and timeline metadata."""
-    global resolve
+    """Project and timeline metadata for the lifecycle hooks; None when it cannot be read now.
+
+    Under the Resolve gate like every other read. A tool call holds it already;
+    code that calls a tool body directly does not, and then a Resolve that is
+    busy is left alone rather than waited for.
+    """
+    try:
+        with resolve_gate.hold("state inspection", timeout=0):
+            return _read_resolve_lifecycle_state()
+    except resolve_gate.ResolveGateBusy:
+        return None
+
+
+def _read_resolve_lifecycle_state() -> Optional[Dict[str, Any]]:
     r = resolve
     if r is None:
         try:
@@ -1057,6 +1107,10 @@ def _launch_resolve(headless: Optional[bool] = None):
             "Workspace > Scripts > resolve_bridge inside the running Resolve; "
             "launching the application cannot start it."
         )
+        return False
+    remote = configured_remote_host()
+    if remote:
+        logger.error(" ".join(remote_not_answering(remote)))
         return False
     if headless is None:
         headless = _resolve_runtime.prefers_headless()
@@ -1144,6 +1198,12 @@ def _not_connected_error():
                         "print(sys.prefix)')\"` (launchctl, not export) and restart Resolve.",
             state={"resolve_running": running, "bridge_enabled": True},
         ))
+    remote = configured_remote_host()
+    if remote:
+        what, fix = remote_not_answering(remote)
+        return _with_offline_alternative(_err(
+            what, code="REMOTE_NOT_ANSWERING", category="not_connected", remediation=fix,
+            state={"remote_host": remote}))
     if running:
         # With the preference already Local, "go set it to Local" is advice the
         # user has already followed. A running Studio can stop answering until
@@ -1371,16 +1431,17 @@ def _ai_governance_gate(op: str, p: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def _destructive_preference_provider(key: str) -> Any:
-    """Reader for C6 preferences out of the existing media-analysis prefs file."""
-    try:
-        prefs = _read_media_analysis_preferences()
-        if key.startswith("destructive."):
-            destructive = prefs.get("destructive")
-            if isinstance(destructive, dict):
-                return destructive.get(key.split(".", 1)[1])
-        return prefs.get(key)
-    except Exception:
-        return None
+    """Reader for C6 preferences out of the existing media-analysis prefs file.
+
+    Raises ConfigParseError when the file exists but cannot be read, so the hook
+    can tell "unreadable" (safe mode forced on) from "absent" (defaults).
+    """
+    prefs = _read_media_analysis_preferences_strict()
+    if key.startswith("destructive."):
+        destructive = prefs.get("destructive")
+        if isinstance(destructive, dict):
+            return destructive.get(key.split(".", 1)[1])
+    return prefs.get(key)
 
 
 _destructive_hook.register_preference_provider(_destructive_preference_provider)
@@ -1436,6 +1497,8 @@ _TOKEN_GATED_DESTRUCTIVE_ACTIONS = frozenset({
     ("timeline_item_color", "safe_apply_drx"),
     ("timeline_item_color", "propose_grade"),
     ("timeline_item_color", "copy_grades"),
+    # Rewrites a camera RAW sidecar next to the source file.
+    ("timeline_item", "update_sidecar"),
 })
 
 
@@ -1531,11 +1594,53 @@ def _output_path_refused(exc: Exception) -> Dict[str, Any]:
 
     return _err(str(exc), code="OUTPUT_PATH_REFUSED", category="invalid_input", retryable=False,
                 remediation=(
-                    "Name a path inside an output root (the system temp directory or the "
-                    f"analysis root by default; set {_output_paths.OUTPUT_ROOT_ENV} to allow "
-                    "others), or omit it to use the default location. Pass overwrite=true "
-                    "to replace an existing file."
+                    "Name a path inside one of the folders listed in the message, or leave it out "
+                    "where the action has a default. Pass overwrite=true to replace an existing "
+                    "file. Only the person who runs this server can approve another folder: "
+                    f"{_output_paths.OUTPUT_ROOT_ENV} in its environment replaces the whole list, and "
+                    f"the word '{_output_paths.DEFAULT_ROOTS_WORD}' in it keeps the standard folders. "
+                    "Ask them; do not change it yourself."
                 ))
+
+
+def _native_export(p: Dict[str, Any], key: str, export) -> bool:
+    """Let Resolve write the file the caller named in p[key]. Raises OutputPathRefused.
+
+    `export(path)` makes the Resolve call; `path` is not the caller's path but a
+    fresh name that is moved into place (see output_paths.native_export).
+    """
+    from src.utils import output_paths as _output_paths
+
+    return _output_paths.native_export(
+        p[key], export, field=key, overwrite=_coerce_bool(p.get("overwrite"), False))
+
+
+def _confine_planned_file(p: Dict[str, Any], key: str) -> str:
+    """The checked form of p[key], without writing: what a dry run or a background start needs."""
+    from src.utils import output_paths as _output_paths
+
+    return _output_paths.confine_output_path(
+        p[key], field=key, overwrite=_coerce_bool(p.get("overwrite"), False))
+
+
+def _native_preset_export(p: Dict[str, Any], export) -> Dict[str, Any]:
+    """ExportRenderPreset / ExportBurnInPreset: p['path'] is a folder, the file is named after the preset."""
+    from src.utils import output_paths as _output_paths
+
+    folder = _output_paths.confine_output_path(p["path"], field="path", kind="dir")
+    target = os.path.join(folder, f"{_output_paths.confine_file_prefix(p['name'], field='name')}.xml")
+    if not _native_export({**p, "path": target}, "path",
+                          lambda staged: export(p["name"], os.path.dirname(staged))):
+        return {"success": False}
+    return {"success": True, "file": _preset_export_file(folder, p["name"])}
+
+
+def _confine_stills_target(p: Dict[str, Any]) -> Tuple[str, str]:
+    """The checked (folder, file-name prefix) a still export may write. Raises OutputPathRefused."""
+    from src.utils import output_paths as _output_paths
+
+    return (_output_paths.confine_output_path(p["folder_path"], field="folder_path", kind="dir"),
+            _output_paths.confine_file_prefix(p.get("prefix", "still")))
 
 
 #: Prefix of the private per-call directory `gallery_stills(grab_and_export)`
@@ -1762,6 +1867,28 @@ def _guarded_action_name(args, kwargs) -> str:
     return str(args[0]) if args else "?"
 
 
+#: Every spelling a tool takes for the folder that analysis is read from and written to.
+_ANALYSIS_ROOT_KEYS = ("analysis_root", "analysisRoot", "project_root", "projectRoot")
+
+
+def _check_analysis_root(tool_name: str, params: Optional[Dict[str, Any]]) -> None:
+    """Raise OutputPathRefused when a caller points analysis at a folder it may not use.
+
+    Checked once for every tool: whatever an action does with the folder, it
+    ends up creating databases, reports and plans there.
+    """
+    if tool_name == "setup":  # sets the preference, under the operator-only rule
+        return
+    for key in _ANALYSIS_ROOT_KEYS:
+        value = (params or {}).get(key)
+        if not value:
+            continue
+        approved = _read_media_analysis_preferences().get("preferred_analysis_root")
+        problem = _operator_settings.analysis_root_problem(value, approved=approved)
+        if problem:
+            raise _OutputPathRefused(problem)
+
+
 def _guarded_params(args, kwargs) -> Optional[Dict[str, Any]]:
     """This call's `params` dict, wherever in the signature it was passed."""
     if isinstance(kwargs.get("params"), dict):
@@ -1857,6 +1984,8 @@ _TIMELINE_PIN_EXTRA = frozenset({
 
 def _pin_aware(tool_name: str, action: str) -> bool:
     """Whether timeline_id / timeline_name pin this call to a timeline."""
+    if _execution_lifecycle.is_connection_free(tool_name, action):
+        return False  # pinning asks Resolve
     if (tool_name, action) in _TIMELINE_PIN_EXTRA:
         return True
     return tool_name in _TIMELINE_SCOPED_TOOLS and (tool_name, action) not in _TIMELINE_PIN_EXEMPT
@@ -2184,7 +2313,7 @@ class _CallScope:
         _call_depth.reset(self._depth_token)
 
 
-def _guard_missing_params(fn):
+def _guard_missing_params(fn, tool_name=None):
     """Tool decorator: report a missing parameter instead of leaking a KeyError.
 
     Sits *under* `@mcp.tool()` so FastMCP registers the guarded callable.
@@ -2198,6 +2327,10 @@ def _guard_missing_params(fn):
       FastMCP could not use — the tool stopped answering entirely, taking its 71
       actions with it. `inspect.iscoroutinefunction` decides which wrapper to
       build, and a test now pins that async tools are still async afterwards.
+      The async wrapper only passes the call on. Such a tool runs on the event
+      loop, where nothing here may happen: the hooks and the timeline pin call
+      Resolve. It sends its work to a worker thread, and the function that runs
+      there is guarded with this same decorator, naming the tool.
     - **The signature is not (action, params).** `media_analysis` also takes
       `ctx: Optional[Context]`, so the wrapper forwards `*args, **kwargs` rather
       than naming parameters it does not know about.
@@ -2208,51 +2341,12 @@ def _guard_missing_params(fn):
     and the envelope rides under `_operation` — see `src/utils/operation_result`
     for why it is namespaced rather than flattened.
     """
-    tool_name = getattr(fn, "__name__", "tool")
+    tool_name = tool_name or getattr(fn, "__name__", "tool")
 
     if inspect.iscoroutinefunction(fn):
         @functools.wraps(fn)
         async def wrapper(*args, **kwargs):
-            action = _guarded_action_name(args, kwargs)
-            scope = _CallScope(tool_name, action, args, kwargs)
-            try:
-                args, kwargs = scope.args, scope.kwargs
-                params = _guarded_params(args, kwargs)
-                if scope.error is not None:
-                    return _build_operation_envelope(tool_name, action, params, scope.error, duration_ms=0)
-                lifecycle = _execution_lifecycle.get_lifecycle_pipeline()
-                ctx = _execution_lifecycle.ToolCallContext(
-                    tool_name=tool_name,
-                    action=action,
-                    params=params or {},
-                )
-                decision = lifecycle.run_before(ctx)
-                if decision and not decision.proceed and decision.short_circuit_result is not None:
-                    return _build_operation_envelope(tool_name, action, params, decision.short_circuit_result, duration_ms=0)
-
-                t0 = time.perf_counter()
-                try:
-                    result = await fn(*args, **kwargs)
-                except _MissingParam as exc:
-                    result = _missing_param_error(exc, action)
-                except _TimelineChanged as exc:
-                    result = exc.error
-                except Exception as exc:
-                    duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
-                    lifecycle.run_on_error(ctx, exc, duration_ms)
-                    raise
-                finally:
-                    scope.restore()
-                duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
-                result = scope.report(result)
-                enveloped = _build_operation_envelope(
-                    tool_name, action, params, result, duration_ms=duration_ms)
-                enveloped = scope.annotate(enveloped)
-                enveloped = lifecycle.run_after(ctx, enveloped, duration_ms)
-                _record_execution_step(tool_name, action, params, result, enveloped, duration_ms)
-                return enveloped
-            finally:
-                scope.close()
+            return await fn(*args, **kwargs)
     else:
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -2275,11 +2369,14 @@ def _guard_missing_params(fn):
 
                 t0 = time.perf_counter()
                 try:
+                    _check_analysis_root(tool_name, params)
                     result = fn(*args, **kwargs)
                 except _MissingParam as exc:
                     result = _missing_param_error(exc, action)
                 except _TimelineChanged as exc:
                     result = exc.error
+                except _OutputPathRefused as exc:
+                    result = _output_path_refused(exc)
                 except Exception as exc:
                     duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
                     lifecycle.run_on_error(ctx, exc, duration_ms)
@@ -2348,15 +2445,66 @@ def _ok(**kw):
     return {"success": True, **kw}
 
 
-def _run_maybe_background(label: str, params: Dict[str, Any], fn):
+def _switch_refused(result, **state) -> Dict[str, Any]:
+    """The error for a project switch that was refused or not confirmed (project_switch)."""
+    known = {**state, "open_project": result.name, **result.note()}
+    return _err(result.message, code=result.code, remediation=result.remediation,
+                category="precondition", retryable=False,
+                state={k: v for k, v in known.items() if v is not None})
+
+
+def _wants_background(params: Dict[str, Any]) -> bool:
+    return _coerce_bool(params.get("background")) or _coerce_bool(params.get("async_job"))
+
+
+def _save_current_project(pm) -> Dict[str, Any]:
+    """SaveProject, with a reason when it does not save (issue #446)."""
+    outcome = save_project_if_safe(pm)
+    if outcome["saved"]:
+        return _ok()
+    state = {"project": outcome["project"]}
+    if outcome["skipped"]:
+        message = f"Nothing was saved: {outcome['reason']}"
+    else:
+        message = "Resolve did not save the project and gave no reason"
+        if outcome["reason"]:
+            message = f"Resolve did not save the project: {outcome['reason']}"
+        running = _resolve_ai_jobs.running_jobs(pm.GetCurrentProject())
+        if running:
+            state["running_jobs"] = running
+            message += f". It is still running: {', '.join(sorted(running))}"
+        else:
+            message += ". A running job or an open dialog in Resolve can cause this"
+    return {"success": False, **_err(message, code="SAVE_FAILED", state=state)}
+
+
+def _run_ai_job(label: str, params: Dict[str, Any], proj, key: str, fn, finish=None):
+    """`_run_maybe_background` for a call Resolve 21.1.1+ only starts.
+
+    With `background`, the job reports done when Resolve's own status says so, where this
+    build has that status (21.2+). Without it, a job still running is reported as such.
+    `finish(result)` may add what can only be read once the work is done.
+    """
+    job = _resolve_ai_jobs.AIJob(proj, key, finish)
+
+    def _start():
+        return job.start(fn)
+
+    if _wants_background(params):
+        return _run_maybe_background(label, params, _start, follow=job.poll if job.supported else None)
+    result = _run_maybe_background(label, params, _start)
+    return job.describe_unfinished(result) if result.get("success") else result
+
+
+def _run_maybe_background(label: str, params: Dict[str, Any], fn, follow=None):
     """Run a long Resolve operation synchronously, or off-thread when requested.
 
     When params carries a truthy `background` (alias `async_job`), start a polled
     job and return its id at once; otherwise run fn inside long_resolve_op and
     return its result, preserving the synchronous contract.
     """
-    if _coerce_bool(params.get("background")) or _coerce_bool(params.get("async_job")):
-        job_id = background_jobs.start_job(label, fn)
+    if _wants_background(params):
+        job_id = background_jobs.start_job(label, fn, follow=follow, busy_label=_with_client(label))
         return {
             "success": True,
             "job_id": job_id,
@@ -2481,19 +2629,25 @@ def _confirm_target_project() -> Optional[Dict[str, Any]]:
 
 def _issue_confirm_token(
     *, action: str, params: Optional[Dict[str, Any]], preview: Dict[str, Any], timeline=None,
+    bound_state: Any = None,
 ) -> Dict[str, Any]:
-    """Mint a token. Returns the pending_user_decision response shape."""
+    """Mint a token. Returns the pending_user_decision response shape.
+
+    `bound_state` (e.g. the list of items a delete would remove) must be handed
+    to `_consume_confirm_token` recomputed, or the token is refused.
+    """
     return _CONFIRM_TOKEN_STORE.issue(
         action=action,
         params=params,
         preview=preview,
         target_timeline=_confirm_target_timeline(action, timeline),
         target_project=_confirm_target_project(),
+        bound_state=bound_state,
     )
 
 
 def _consume_confirm_token(
-    *, action: str, params: Optional[Dict[str, Any]], timeline=None,
+    *, action: str, params: Optional[Dict[str, Any]], timeline=None, bound_state: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """If a valid token is present, consume it and return None (proceed).
     If missing/expired/mismatched, return a destructive_blocked or TIMELINE_CHANGED error.
@@ -2504,6 +2658,7 @@ def _consume_confirm_token(
         params=params,
         target_timeline=_confirm_target_timeline(action, timeline),
         target_project=_confirm_target_project(),
+        bound_state=bound_state,
     )
 
 
@@ -2708,7 +2863,7 @@ def _still_luma_signature(data: bytes) -> Tuple[Optional[bytes], Optional[str]]:
         return None, "ffmpeg not found on PATH"
     try:
         proc = subprocess.run(
-            [ffmpeg, "-loglevel", "error", "-i", "pipe:0", "-vf", "scale=64:-2,format=gray",
+            [ffmpeg, "-loglevel", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0", "-vf", "scale=64:-2,format=gray",
              "-frames:v", "1", "-f", "rawvideo", "pipe:1"],
             input=data, capture_output=True, timeout=60,
         )
@@ -3731,18 +3886,52 @@ def _timeline_lock_check(tool_name: str, action: str, params, timeline_ids=None)
 _destructive_hook.register_timeline_lock_check(_timeline_lock_check)
 
 
-def _client_gate_label(label: str) -> str:
-    """Count the request against its MCP client; on a networked server, name the
-    client in the gate label so another client's RESOLVE_BUSY says who holds Resolve."""
-    client_session.note_request(label)
+def _with_client(label: str) -> str:
+    """The label, naming the current client on a networked server, so another
+    client's RESOLVE_BUSY says who holds Resolve."""
     if not actor_identity.is_networked():
         return label
     who = client_session.client_label()
     return f"{label} [client {who}]" if who else label
 
 
-async def _run_gated_off_loop(label: str, fn, *args):
-    """Run ``fn(*args)`` in a worker thread under the Resolve gate.
+def _client_gate_label(label: str) -> str:
+    """Count the request against its MCP client; returns the label for the gate."""
+    client_session.note_request(label)
+    return _with_client(label)
+
+
+def _request_cancelled() -> bool:
+    """Has the client cancelled the request this worker thread serves?"""
+    import asyncio
+    from anyio import from_thread
+
+    try:
+        from_thread.check_cancelled()
+    except asyncio.CancelledError:
+        return True
+    except RuntimeError:  # not a worker thread of the event loop
+        return False
+    return False
+
+
+def _call_under_gate(label: str, call, on_busy=None):
+    """Run a tool body under the Resolve gate, or answer RESOLVE_BUSY
+    (passed through ``on_busy`` when given).
+
+    A request cancelled while it waits gives up its place and its body never
+    runs. Once the body runs it is left to finish (#272).
+    """
+    try:
+        with resolve_gate.hold(label, cancelled=_request_cancelled):
+            return call()
+    except resolve_gate.ResolveGateBusy as exc:
+        answer = _gate_busy_error(exc)
+        return on_busy(answer) if on_busy else answer
+
+
+async def _run_gated_off_loop(label: str, fn, *args, connection_free: bool = False):
+    """Run ``fn(*args)`` in a worker thread, under the Resolve gate unless it never calls Resolve.
 
     The async tool's counterpart of _install_threaded_tool_dispatch's wrapper:
     the event loop keeps servicing the transport, and a client cancellation is
@@ -3751,14 +3940,10 @@ async def _run_gated_off_loop(label: str, fn, *args):
     import anyio
     from anyio.lowlevel import checkpoint_if_cancelled
 
-    def call():
-        try:
-            with resolve_gate.hold(label):
-                return fn(*args)
-        except resolve_gate.ResolveGateBusy as exc:
-            return _gate_busy_error(exc)
     try:
-        return await anyio.to_thread.run_sync(call)
+        if connection_free:
+            return await anyio.to_thread.run_sync(lambda: fn(*args))
+        return await anyio.to_thread.run_sync(_call_under_gate, label, lambda: fn(*args))
     finally:
         await checkpoint_if_cancelled()
 
@@ -3786,31 +3971,42 @@ def _run_coroutine_here(fn, *args, **kwargs):
 def _gate_busy_error(exc: "resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
     """The RESOLVE_BUSY error for a call that timed out waiting on the Resolve gate.
 
-    Names the long operation when one is registered (resolve_busy), else the
-    gate holder from its sidecar.
+    Names the call in front (with its client on a networked server) and, when it
+    differs, the long operation that call is in.
     """
-    op = resolve_busy.current_long_op() or {}
+    if isinstance(exc, PageLockBusy):
+        return _err(
+            str(exc), code="RESOLVE_BUSY", category="busy",
+            remediation="Check what this call already did, then retry it once the page is free.",
+            state={"waited_seconds": round(exc.waited, 1), "stage": "page switch"},
+        )
     holder = exc.holder or {}
-    label = op.get("label") or holder.get("label") or "another process"
-    age = op.get("age_seconds") if op else holder.get("age_seconds")
+    label = holder.get("label") or "another process"
+    operation = holder.get("operation")
+    age = holder.get("age_seconds")
+    state = {
+        "busy_with": label,
+        "age_seconds": age,
+        "same_process": bool(holder.get("same_process")),
+        "holder_pid": holder.get("pid"),
+        "waited_seconds": round(exc.waited, 1),
+    }
+    inside = ""
+    if operation and not label.startswith(operation):
+        state["operation"] = operation
+        inside = f" ({operation})"
     return _err(
-        f"Resolve is busy with {label}"
+        f"Resolve is busy with {label}{inside}"
         + (f" (running for {age}s)" if age is not None else "")
-        + f"; this call waited {exc.waited:.0f}s for the scripting bridge. Retry after it completes.",
+        + f"; this call waited {exc.waited:.0f}s for the scripting bridge and did not run. Retry after it completes.",
         code="RESOLVE_BUSY", category="busy",
         remediation="Wait for the named operation to finish, then retry this call.",
-        state={
-            "busy_with": label,
-            "age_seconds": age,
-            "same_process": False,
-            "holder_pid": holder.get("pid") or op.get("pid"),
-            "waited_seconds": round(exc.waited, 1),
-        },
+        state=state,
     )
 
 
 def _check():
-    busy = resolve_busy.wait_until_free()
+    busy = resolve_gate.wait_until_free()
     if busy:
         return None, None, _err(
             f"Resolve is busy with a long operation: {busy['label']} "
@@ -7396,20 +7592,76 @@ def _timeline_copy_range_impl(proj, tl, p: Dict[str, Any], *, overwrite: bool = 
 
     duration = end - start
     deleted = None
+    removed_rows = []
     if overwrite:
         dest_end = dest_start + duration
+        # Only the tracks the copies land on, unless the caller asks for every
+        # track of the copied types.
+        all_tracks = _coerce_bool(p.get("all_tracks", p.get("allTracks")), False)
+        allow_partial = _coerce_bool(
+            p.get("allow_partial_item_delete", p.get("allowPartialItemDelete")), False)
+        dest_tracks = set()
+        for track_type, source_track, _, _, _ in items:
+            if all_tracks:
+                dest_tracks.update(
+                    (track_type, i) for i in range(1, _timeline_track_count(tl, track_type) + 1))
+                continue
+            dest_track, track_err = _resolve_duplicate_track_index(
+                source_track, "same_time", p, track_type=track_type)
+            if track_err:
+                return track_err
+            dest_tracks.add((track_type, dest_track))
+        source_ids = {str(_safe_timeline_item_id(item)) for _, _, item, _, _ in items
+                      if _safe_timeline_item_id(item) is not None}
         delete_targets = []
-        for track_type, _, _, _, _ in items:
-            for track_index in range(1, _timeline_track_count(tl, track_type) + 1):
-                for existing in (tl.GetItemListInTrack(track_type, track_index) or []):
-                    existing_start = _frame_int(existing.GetStart())
-                    existing_end = _frame_int(existing.GetEnd())
-                    if existing_start is None or existing_end is None:
-                        continue
-                    if existing_start < dest_end and existing_end > dest_start:
-                        delete_targets.append(existing)
+        refused = []
+        sources_hit = []
+        for track_type, track_index in sorted(dest_tracks):
+            for existing in (tl.GetItemListInTrack(track_type, track_index) or []):
+                existing_start = _frame_int(existing.GetStart())
+                existing_end = _frame_int(existing.GetEnd())
+                if existing_start is None or existing_end is None:
+                    continue
+                if not (existing_start < dest_end and existing_end > dest_start):
+                    continue
+                row = _range_removal_row(track_type, track_index, existing, dest_start, dest_end)
+                if str(row["timeline_item_id"]) in source_ids:
+                    sources_hit.append(row)
+                elif row["whole_item_beyond_range"] and not allow_partial:
+                    refused.append(row)
+                else:
+                    delete_targets.append(existing)
+                    removed_rows.append(row)
+        if sources_hit:
+            return {
+                "error": (
+                    f"The destination {dest_start}-{dest_end} overlaps the source range on "
+                    f"{_describe_removal_rows(sources_hit)}; overwriting would delete the "
+                    "material being copied. Nothing was changed."
+                ),
+                "blocked": sources_hit,
+            }
+        if refused:
+            return {
+                "error": (
+                    f"The destination {dest_start}-{dest_end} only partly covers "
+                    f"{_describe_removal_rows(refused)}. Resolve's API cannot split an item, so "
+                    "overwriting would delete all of it. Nothing was changed. Pass "
+                    "allow_partial_item_delete=True to delete whole overlapping items."
+                ),
+                "blocked": refused,
+            }
         if delete_targets:
             deleted = _timeline_delete_clips_verified(tl, delete_targets, False, resolve=resolve)
+            if not deleted:
+                return {
+                    "error": (
+                        "overwrite_range could not confirm the destination items were removed; "
+                        "nothing was copied"
+                    ),
+                    "deleted_destination_overlaps": False,
+                    "destination_items": removed_rows,
+                }
 
     results = []
     for track_type, source_track, item, overlap_start, overlap_end in items:
@@ -7455,6 +7707,7 @@ def _timeline_copy_range_impl(proj, tl, p: Dict[str, Any], *, overwrite: bool = 
     }
     if overwrite:
         out["deleted_destination_overlaps"] = bool(deleted)
+        out["deleted_destination_items"] = removed_rows
     return out
 
 
@@ -7472,32 +7725,130 @@ def _apply_cuts_skip_reason(cut):
     return None
 
 
-def _timeline_lift_range_impl(tl, p: Dict[str, Any], *, resolve=None):
+def _track_label(track_type: str, track_index: int) -> str:
+    prefix = {"video": "V", "audio": "A", "subtitle": "S"}.get(track_type, track_type)
+    return f"{prefix}{track_index}"
+
+
+def _range_removal_row(track_type: str, track_index: int, item, range_start: int, range_end: int):
+    """One timeline item a range edit would remove, as a preview shows it."""
+    item_start = _frame_int(item.GetStart())
+    item_end = _frame_int(item.GetEnd())
+    return {
+        "timeline_item_id": _safe_timeline_item_id(item),
+        "name": _safe_timeline_item_name(item),
+        "track": _track_label(track_type, track_index),
+        "track_type": track_type,
+        "track_index": track_index,
+        "item_start": item_start,
+        "item_end": item_end,
+        "range_start": range_start,
+        "range_end": range_end,
+        "overlap_start": max(item_start, range_start),
+        "overlap_end": min(item_end, range_end),
+        # The API has no razor: an item the range only partly covers can only be
+        # deleted whole, frames outside the range included.
+        "whole_item_beyond_range": item_start < range_start or item_end > range_end,
+    }
+
+
+def _describe_removal_rows(rows, limit: int = 5) -> str:
+    shown = [
+        f"{row.get('name')!r} on {row.get('track')} ({row.get('item_start')}-{row.get('item_end')})"
+        for row in rows[:limit]
+    ]
+    if len(rows) > limit:
+        shown.append(f"and {len(rows) - limit} more")
+    return ", ".join(shown)
+
+
+def _timeline_lift_range_plan(tl, p: Dict[str, Any], *, exclude_ids=()):
+    """What lift_range would remove and refuse, read-only.
+
+    Returns ({start, end, remove: [(row, item)], refused: [row]}, None) or
+    (None, error). `exclude_ids` drops items an earlier step already claims.
+    """
     start, end, items, err = _collect_timeline_items_in_range(tl, p)
     if err:
-        return err
-    allow_partial = _coerce_bool(p.get("allow_partial_item_delete", p.get("allowPartialItemDelete")))
-    delete_items = []
-    blocked = []
-    for _, _, item, overlap_start, overlap_end in items:
-        item_start = _frame_int(item.GetStart())
-        item_end = _frame_int(item.GetEnd())
-        if not allow_partial and (overlap_start != item_start or overlap_end != item_end):
-            blocked.append({
-                "timeline_item_id": _safe_timeline_item_id(item),
-                "name": _safe_timeline_item_name(item),
-                "item_start": item_start,
-                "item_end": item_end,
-                "overlap_start": overlap_start,
-                "overlap_end": overlap_end,
-            })
+        return None, err
+    allow_partial = _coerce_bool(p.get("allow_partial_item_delete", p.get("allowPartialItemDelete")), False)
+    excluded = {str(x) for x in exclude_ids}
+    remove = []
+    refused = []
+    for track_type, track_index, item, _overlap_start, _overlap_end in items:
+        row = _range_removal_row(track_type, track_index, item, start, end)
+        if row["timeline_item_id"] is not None and str(row["timeline_item_id"]) in excluded:
             continue
-        delete_items.append(item)
-    if blocked:
+        if row["whole_item_beyond_range"] and not allow_partial:
+            refused.append(row)
+        else:
+            remove.append((row, item))
+    return {"start": start, "end": end, "remove": remove, "refused": refused}, None
+
+
+def _apply_cuts_removal_plan(tl, applicable, allow_partial: bool):
+    """Per cut, in apply order: the items it would remove and the items it refuses.
+
+    Read-only. A cut that refuses any item removes nothing. An item an earlier
+    cut already removes is not listed again. The confirm token is bound to this.
+    """
+    claimed = set()
+    plan = []
+    for c in applicable:
+        sp = c["span"]
+        step = {"action": c["action"], "span": sp, "kind": c.get("kind"),
+                "would_remove": [], "refused": []}
+        lift_plan, err = _timeline_lift_range_plan(tl, {
+            "start_frame": sp["start"],
+            "end_frame": sp["end"],
+            "allow_partial_item_delete": allow_partial,
+        }, exclude_ids=claimed)
+        if err:
+            step["error"] = err.get("error") if isinstance(err, dict) else str(err)
+        elif lift_plan["refused"]:
+            step["refused"] = lift_plan["refused"]
+        else:
+            step["would_remove"] = [row for row, _ in lift_plan["remove"]]
+            claimed.update(str(row["timeline_item_id"]) for row in step["would_remove"]
+                           if row["timeline_item_id"] is not None)
+        plan.append(step)
+    return plan
+
+
+def _timeline_lift_range_impl(tl, p: Dict[str, Any], *, resolve=None, expected_ids=None):
+    """Delete the items inside a range.
+
+    `expected_ids` is the list a preview showed; when the items found now differ,
+    nothing is deleted.
+    """
+    plan, err = _timeline_lift_range_plan(tl, p)
+    if err:
+        return err
+    start, end = plan["start"], plan["end"]
+    if plan["refused"]:
         return {
-            "error": "Range partially overlaps timeline items; pass allow_partial_item_delete=True to delete whole overlapping items",
-            "blocked": blocked,
+            "error": (
+                f"Range {start}-{end} only partly covers {len(plan['refused'])} timeline item(s): "
+                f"{_describe_removal_rows(plan['refused'])}. Resolve's API cannot split an item, so "
+                "removing one deletes all of it. Nothing was deleted. Pass "
+                "allow_partial_item_delete=True to delete whole overlapping items."
+            ),
+            "blocked": plan["refused"],
         }
+    rows = [row for row, _ in plan["remove"]]
+    delete_items = [item for _, item in plan["remove"]]
+    if expected_ids is not None:
+        found = sorted(str(row["timeline_item_id"]) for row in rows)
+        if found != sorted(str(x) for x in expected_ids):
+            return {
+                "success": False,
+                "error": (
+                    f"Range {start}-{end} no longer holds the items the preview listed; "
+                    "nothing was deleted"
+                ),
+                "expected_ids": list(expected_ids),
+                "found": rows,
+            }
     if not delete_items:
         return {"success": True, "deleted": 0, "range": {"start": start, "end": end}}
     deleted_ids = _timeline_item_ids(delete_items)
@@ -7505,6 +7856,7 @@ def _timeline_lift_range_impl(tl, p: Dict[str, Any], *, resolve=None):
         "success": _timeline_delete_clips_verified(tl, delete_items, _coerce_bool(p.get("ripple")), resolve=resolve),
         "deleted": len(delete_items),
         "deleted_ids": deleted_ids,
+        "removed": rows,
         "range": {"start": start, "end": end},
     }
 
@@ -7527,7 +7879,7 @@ def _timeline_edit_kernel_capabilities():
             "range_operations": [
                 "copy_range",
                 "duplicate_range",
-                "overwrite_range by deleting whole destination overlaps",
+                "overwrite_range by deleting whole destination overlaps on the destination tracks",
                 "lift_range by deleting whole matching items",
             ],
             "copy_properties": list(_DUPLICATE_COPY_ALL) + ["transitions"],
@@ -8629,6 +8981,11 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
         if ti_err:
             return _err(ti_err.replace("clip_infos[", "ranges[", 1),
                         code="INVALID_TRACK_INDEX", category="invalid_input")
+        if track_index > _clip_info_tracks.MAX_NEW_TIMELINE_TRACKS:
+            return _err(
+                f"ranges[{index}] track_index {track_index} is past the "
+                f"{_clip_info_tracks.MAX_NEW_TIMELINE_TRACKS} tracks a variant is given; nothing was created",
+                code="INVALID_TRACK_INDEX", category="invalid_input")
         if media_type == 1:
             max_tracks["video"] = max(max_tracks["video"], track_index)
         else:
@@ -8701,10 +9058,12 @@ def _timeline_create_variant_from_ranges(proj, source_tl, p: Dict[str, Any]) -> 
                 remediation="Check the timecode is valid for the timeline's frame rate, "
                             "or omit start_timecode to build at the default start.",
             )
-    for track_type, needed in max_tracks.items():
-        while int(new_tl.GetTrackCount(track_type) or 0) < needed:
-            if not new_tl.AddTrack(track_type):
-                break
+    # A clip aimed at a track that does not exist lands on track 1 and reports success.
+    track_err = _clip_info_tracks.ensure_tracks(new_tl, max_tracks)
+    if track_err:
+        return _err(
+            f"The variant '{name}' was created without the tracks it needs: {track_err}; no clips were placed",
+            code="TRACK_CREATE_FAILED", category="api_error", retryable=False)
     appended = _guarded_append(mp, new_tl, append_infos, proj=proj)
     if not appended:
         return _err("AppendToTimeline returned no items for variant")
@@ -8898,8 +9257,20 @@ def _contact_sheet_png_bytes(samples: List[Dict[str, Any]], columns: int = 4, pa
     return width, height, _rgb_to_png_bytes(width, height, bytes(canvas))
 
 
+# The sheet is held uncompressed, and each sample moves the playhead and waits for the viewer.
+MAX_CONTACT_SHEET_SAMPLES = 200
+MAX_CONTACT_SHEET_GAP = 200
+
+
 def _timeline_contact_sheet_samples(tl, p: Dict[str, Any]) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Dict[str, Any]]]:
     max_samples = max(1, int(p.get("max_samples", p.get("maxSamples", 12))))
+    if max_samples > MAX_CONTACT_SHEET_SAMPLES:
+        return None, _err(
+            f"max_samples {max_samples} is over the limit of {MAX_CONTACT_SHEET_SAMPLES} frames in one contact sheet",
+            category="invalid_input")
+    for key in ("padding", "label_height", "labelHeight"):
+        if key in p and not 0 <= int(p[key] or 0) <= MAX_CONTACT_SHEET_GAP:
+            return None, _err(f"{key} must be between 0 and {MAX_CONTACT_SHEET_GAP} pixels", category="invalid_input")
     frames = p.get("frames")
     samples = []
     if frames is not None:
@@ -9001,7 +9372,7 @@ def _timeline_thumbnail_contact_sheet(proj, tl, p: Dict[str, Any]) -> Dict[str, 
     os.makedirs(sheet_dir, exist_ok=True)
     filename = f"{slugify(tl.GetName() or 'timeline')}-{int(time.time())}.png"
     path = os.path.join(sheet_dir, filename)
-    with open(path, "wb") as handle:
+    with _write_atomically(path) as staging, open(staging, "wb") as handle:
         handle.write(png_bytes)
     for sample in sampled:
         sample.pop("thumbnail_rgb", None)
@@ -9021,9 +9392,7 @@ def _timeline_thumbnail_contact_sheet(proj, tl, p: Dict[str, Any]) -> Dict[str, 
             "Treat contact sheets as review evidence, not final visual analysis.",
         ],
     }
-    with open(metadata_path, "w", encoding="utf-8") as handle:
-        json.dump(metadata, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
+    _write_text_atomically(metadata_path, json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")
     return {
         "success": True,
         "path": path,
@@ -9120,15 +9489,31 @@ def _timeline_export_spec(p: Dict[str, Any], resolve_obj=None):
     }
 
 
-def _export_timeline_checked(tl, p: Dict[str, Any]):
+def _timeline_export_to(tl, path: str, spec: Dict[str, Any], *, overwrite: bool) -> bool:
+    """Timeline.Export to a path that is already confined."""
+    def export(target):
+        return tl.Export(target, spec["export_type"], spec["export_subtype"])
+
+    if "AAF" in str(spec["export_type_name"]).upper():
+        # An AAF can come with media files it names by path, and one subtype
+        # works from the AAF already there, so Resolve gets the real path.
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return bool(export(path))
+    from src.utils import output_paths as _output_paths
+
+    return _output_paths.export_through(path, export, overwrite=overwrite)
+
+
+def _export_timeline_checked(tl, p: Dict[str, Any], *, server_path: bool = False):
+    """`server_path` is for a path this server made up; a caller cannot pass it."""
     path = p.get("path")
     if not path:
         return _err("path is required")
     if _coerce_bool(p.get("require_temp_path"), True) and not _render_temp_path_ok(path):
         return _err("path must be under the system temp directory unless require_temp_path=False")
-    folder = os.path.dirname(os.path.abspath(path))
-    if folder:
-        os.makedirs(folder, exist_ok=True)
+    if not server_path:
+        path = _confine_planned_file(p, "path")
+    overwrite = _coerce_bool(p.get("overwrite"), False)
     # Resolve enum constants via get_resolve(), not the module global `resolve`
     # (which can be None and silently degrade the EXPORT_* args to strings — the
     # same failure class as issue #70).
@@ -9157,7 +9542,7 @@ def _export_timeline_checked(tl, p: Dict[str, Any]):
         return _ok(path=path, would_export=True, spec={k: v for k, v in spec.items() if k != "export_type"})
 
     def _work():
-        success = bool(tl.Export(path, spec["export_type"], spec["export_subtype"]))
+        success = _timeline_export_to(tl, path, spec, overwrite=overwrite)
         files = []
         primary_file = path
         if success and os.path.isdir(path):
@@ -9200,15 +9585,16 @@ def _drt_expected_media_paths(path: str):
     file (measured: item readback even shows the wrong clip name). The archive
     is the ground truth for which files the timeline meant.
     """
-    import zipfile as _zf
     paths = set()
     try:
-        with _zf.ZipFile(path) as zf:
+        with BoundedZipFile(path) as zf:
             for n in zf.namelist():
                 if re.search(r"SeqContainer/.+\.xml$", n) or re.search(r"/SeqContainer\d*\.xml$", n):
                     xml = zf.read(n).decode("utf-8", "replace")
                     for m in re.finditer(r"<MediaFilePath>([^<]+)</MediaFilePath>", xml):
                         paths.add(m.group(1))
+    except LimitError:
+        raise
     except Exception:
         return None
     return paths or None
@@ -9339,9 +9725,26 @@ _BINARY_INTERCHANGE_EXTS = {".aaf"}
 _JSON_INTERCHANGE_EXTS = {".otio"}
 
 
-_FCP7_SEQUENCE_NAME_RE = re.compile(
-    r"(<sequence\b[^>]*>(?:(?!<name>|</sequence>)[\s\S])*?<name>)([\s\S]*?)(</name>)"
-)
+def _fcp7_sequence_name_span(text: str) -> Optional[Tuple[int, int]]:
+    """Where the first named <sequence> keeps its name, or None.
+
+    One pass: a single regular expression for this starts over at every <sequence> that has no
+    name, which takes hours on a file with many of them.
+    """
+    resume = 0
+    for opening in re.finditer(r"<sequence\b[^<>]*>", text):
+        if opening.start() < resume:
+            continue
+        name = text.find("<name>", opening.end())
+        if name < 0:
+            return None
+        closing = text.find("</sequence>", opening.end(), name)
+        if closing >= 0:
+            resume = closing
+            continue
+        end = text.find("</name>", name)
+        return (name + len("<name>"), end) if end >= 0 else None
+    return None
 
 
 def _rewrite_fcp7_sequence_name(xml_path: str, new_name: str):
@@ -9356,18 +9759,16 @@ def _rewrite_fcp7_sequence_name(xml_path: str, new_name: str):
     would drop the xmeml DOCTYPE).
     """
     try:
-        with open(xml_path, encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
-    except OSError as exc:
+        text = read_text_bounded(xml_path, errors="replace")
+    except (OSError, LimitError) as exc:
         return None, False, f"could not read {xml_path}: {exc}"
     escaped = (
         new_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     )
-    text, count = _FCP7_SEQUENCE_NAME_RE.subn(
-        lambda m: m.group(1) + escaped + m.group(3), text, count=1
-    )
-    if not count:
+    span = _fcp7_sequence_name_span(text)
+    if span is None:
         return None, False, None
+    text = text[:span[0]] + escaped + text[span[1]:]
     fd, out_path = tempfile.mkstemp(prefix="timeline_name_", suffix=".xml")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
@@ -9384,9 +9785,8 @@ def _drt_looks_tool_authored(path: str) -> Optional[str]:
     of those (measured: a real export re-imports; the same archive minus
     project.xml, or with an authored container, does not).
     """
-    import zipfile
     try:
-        with zipfile.ZipFile(path) as zf:
+        with BoundedZipFile(path) as zf:
             names = zf.namelist()
             has_project_xml = any(n == "project.xml" or n.endswith("/project.xml") for n in names)
             for n in names:
@@ -9396,6 +9796,8 @@ def _drt_looks_tool_authored(path: str) -> Optional[str]:
                         return "flat container-level <StartFrame>/<StartTC> elements"
             if not has_project_xml:
                 return "no project.xml in the archive"
+    except LimitError:
+        raise
     except Exception:
         return None
     return None
@@ -9439,7 +9841,12 @@ def _import_timeline_checked(proj, mp, p: Dict[str, Any]):
         # (measured live — the call neither returns nor times out until a
         # human dismisses the dialog), so a post-failure diagnosis may never
         # run. The authored template shape is detectable from the zip alone.
-        authored_shape = _drt_looks_tool_authored(path)
+        try:
+            authored_shape = _drt_looks_tool_authored(path)
+            # Read in full here, so an archive too large to check is refused before the import.
+            _drt_expected_media_paths(path)
+        except LimitError as exc:
+            return _err(str(exc), code="INPUT_TOO_LARGE", category="invalid_input")
         if authored_shape:
             return _err(
                 f"This {ext} carries the tool-AUTHORED template schema "
@@ -9770,7 +10177,9 @@ def _drp_pool_sequence_names(zf) -> Dict[str, Dict[str, str]]:
         if entry.endswith("/") or not re.search(r"(^|/)MpFolder[^/]*\.xml$", entry):
             continue
         try:
-            xml = zf.read(entry).decode("utf-8", "replace")
+            xml = read_zip_xml(zf, entry)
+        except LimitError:
+            raise
         except Exception:
             continue
         for m in re.finditer(r'<(Sm2MpTimelineClip|Sm2MpCompoundClip) DbId="([^"]+)">([\s\S]*?)</\1>', xml):
@@ -9795,7 +10204,9 @@ def _drp_seq_containers(zf) -> List[Dict[str, Any]]:
     out = []
     for index, entry in enumerate(entries):
         try:
-            xml = zf.read(entry).decode("utf-8", "replace")
+            xml = read_zip_xml(zf, entry)
+        except LimitError:
+            raise
         except Exception:
             xml = ""
         sid = re.search(r"<Sequence>([0-9a-f-]{36})</Sequence>", xml)
@@ -9826,49 +10237,46 @@ def _extract_seqcontainer_from_drp(drp_path: str, seq_entry: str, out_path: str)
     """
     import zipfile
 
-    with zipfile.ZipFile(drp_path, "r") as zf:
+    with BoundedZipFile(drp_path, "r") as zf:
         names = [n for n in zf.namelist() if not n.endswith("/")]
         seq_entries = [n for n in names if _SEQ_CONTAINER_RE.search(n)]
-        keep_xml = zf.read(seq_entry).decode("utf-8", "replace")
-        keep_seq_ids = re.findall(r"<Sequence>([0-9a-f-]{36})</Sequence>", keep_xml)
+        keep_xml = read_zip_xml(zf, seq_entry)
+        keep_seq_ids = set(re.findall(r"<Sequence>([0-9a-f-]{36})</Sequence>", keep_xml))
         # COMPOUND CLIPS (E130, the E45 law ported from drt.extract_from_drp): a
         # compound is a pool Sm2MpCompoundClip with an EMBEDDED Sm2Sequence
         # whose tracks live in their OWN SeqContainer — dropping that container
         # ships a compound that imports and reads back but is hollow. Walk the
         # kept container's MediaRefs → compound pool elements → embedded
         # sequence ids → keep those containers too, recursively.
-        mp_texts = {}
+        # Both directions are indexed once: a feature reel has thousands of MediaRefs, and
+        # searching every MpFolder.xml again for each of them takes hours.
+        compound_sequences: Dict[str, set] = {}
         for name in names:
-            if name.endswith("MpFolder.xml"):
-                mp_texts[name] = zf.read(name).decode("utf-8", "replace")
-        seq_xml_by_entry = {seq_entry: keep_xml}
+            if not name.endswith("MpFolder.xml"):
+                continue
+            for cm in re.finditer(
+                r'<Sm2MpCompoundClip DbId="([^"]+)">[\s\S]*?</Sm2MpCompoundClip>', read_zip_xml(zf, name)
+            ):
+                im = re.search(r'<Sm2Sequence DbId="([0-9a-f-]{36})">', cm.group(0))
+                if im:
+                    compound_sequences.setdefault(cm.group(1), set()).add(im.group(1))
+        containers_of: Dict[str, List[str]] = {}
+        refs_of: Dict[str, set] = {}
+        if compound_sequences:
+            for entry_name in seq_entries:
+                sx = keep_xml if entry_name == seq_entry else read_zip_xml(zf, entry_name)
+                refs_of[entry_name] = set(re.findall(r"<MediaRef>([0-9a-f-]{36})</MediaRef>", sx))
+                for sequence_id in set(re.findall(r"<Sequence>([0-9a-f-]{36})</Sequence>", sx)):
+                    containers_of.setdefault(sequence_id, []).append(entry_name)
         keep_containers = {seq_entry}
-        seen_refs = set()
-        queue = [keep_xml]
+        queue = [seq_entry]
         while queue:
-            xml = queue.pop()
-            for ref in re.findall(r"<MediaRef>([0-9a-f-]{36})</MediaRef>", xml):
-                if ref in seen_refs:
-                    continue
-                for mp_xml in mp_texts.values():
-                    cm = re.search(r'<Sm2MpCompoundClip DbId="%s">[\s\S]*?</Sm2MpCompoundClip>' % re.escape(ref), mp_xml)
-                    if not cm:
-                        continue
-                    seen_refs.add(ref)
-                    im = re.search(r'<Sm2Sequence DbId="([0-9a-f-]{36})">', cm.group(0))
-                    if not im:
-                        continue
-                    inner = im.group(1)
-                    for entry_name in seq_entries:
-                        if entry_name in keep_containers:
-                            continue
-                        sx = seq_xml_by_entry.get(entry_name)
-                        if sx is None:
-                            sx = zf.read(entry_name).decode("utf-8", "replace")
-                            seq_xml_by_entry[entry_name] = sx
-                        if ("<Sequence>%s</Sequence>" % inner) in sx:
+            for ref in refs_of.get(queue.pop(), ()):
+                for inner in compound_sequences.get(ref, ()):
+                    for entry_name in containers_of.get(inner, ()):
+                        if entry_name not in keep_containers:
                             keep_containers.add(entry_name)
-                            queue.append(sx)
+                            queue.append(entry_name)
         with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as out:
             for name in names:
                 if name == "Gallery.xml":
@@ -9927,10 +10335,12 @@ def _import_from_drp(proj, mp, p: Dict[str, Any]):
         return _err(_PRPROJ_REFUSAL, category="invalid_input")
 
     try:
-        with zipfile.ZipFile(drp_path, "r") as zf:
+        with BoundedZipFile(drp_path, "r") as zf:
             containers = _drp_seq_containers(zf)
     except zipfile.BadZipFile:
         return _err(f"Not a valid .drp/.drt (not a zip archive): {drp_path}", category="invalid_input")
+    except LimitError as exc:
+        return _err(str(exc), code="INPUT_TOO_LARGE", category="invalid_input")
     if not containers:
         return _err(f"No SeqContainer entries found in {drp_path} — is this a .drp/.drt?", category="invalid_input")
 
@@ -10201,15 +10611,21 @@ def _compare_timelines(proj, tl, p: Dict[str, Any]):
 
 
 def _probe_interchange_roundtrip(proj, mp, tl, p: Dict[str, Any]):
-    output_dir = p.get("output_dir") or tempfile.mkdtemp(prefix="mcp_conform_roundtrip_")
-    if _coerce_bool(p.get("require_temp_path"), True) and not _render_temp_path_ok(output_dir):
-        return _err("output_dir must be under the system temp directory unless require_temp_path=False")
-    os.makedirs(output_dir, exist_ok=True)
+    from src.utils import output_paths as _output_paths
+
     spec = _timeline_export_spec(p, resolve)
-    base_name = p.get("name") or f"roundtrip_{str(spec['requested']).lower()}"
-    path = p.get("path") or os.path.join(output_dir, base_name + spec["extension"])
+    file_name = _output_paths.confine_file_prefix(
+        (p.get("name") or f"roundtrip_{str(spec['requested']).lower()}") + spec["extension"], field="name")
+    output_dir = p.get("output_dir")
+    if output_dir:
+        if _coerce_bool(p.get("require_temp_path"), True) and not _render_temp_path_ok(output_dir):
+            return _err("output_dir must be under the system temp directory unless require_temp_path=False")
+        output_dir = _output_paths.confine_output_path(output_dir, field="output_dir", kind="dir")
+    server_path = not output_dir and not p.get("path")
+    path = p.get("path") or os.path.join(
+        output_dir or tempfile.mkdtemp(prefix="mcp_conform_roundtrip_"), file_name)
     # background is a top-level option; a sub-step export must run synchronously.
-    export_result = _export_timeline_checked(tl, {**p, "path": path, "require_temp_path": _coerce_bool(p.get("require_temp_path"), True), "background": False, "async_job": False})
+    export_result = _export_timeline_checked(tl, {**p, "path": path, "require_temp_path": _coerce_bool(p.get("require_temp_path"), True), "background": False, "async_job": False}, server_path=server_path)
     if export_result.get("error") or not export_result.get("success"):
         return {"success": False, "stage": "export", "export": export_result}
     import_path = export_result.get("primary_file") or export_result.get("path") or path
@@ -11024,6 +11440,10 @@ def _audio_mapping_report(mp, tl, p: Dict[str, Any]):
     return {"timeline_items": timeline_items, "media_pool_items": clip_rows}
 
 
+# Each one is a separate ffmpeg run of up to a minute.
+MAX_EXTRACT_FRAMES = 500
+
+
 def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
     """Extract still frames from a clip's source media at given timestamps.
 
@@ -11037,9 +11457,17 @@ def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
         src = None
     if not src or not os.path.isfile(src):
         return _err("Clip has no readable source file (File Path)")
+    try:
+        source_args = ffmpeg_input(src, "source file")
+    except MediaInputRefused as exc:
+        return _err(str(exc), code=exc.code, category="invalid_input", retryable=False)
     timestamps = p.get("timestamps")
     if not isinstance(timestamps, list) or not timestamps:
         return _err("extract_frames requires 'timestamps' (a non-empty list of seconds)")
+    if len(timestamps) > MAX_EXTRACT_FRAMES:
+        return _err(
+            f"extract_frames was given {len(timestamps)} timestamps; the limit is {MAX_EXTRACT_FRAMES} in one call",
+            category="invalid_input")
     if not shutil.which("ffmpeg"):
         return _err("ffmpeg not found on PATH")
     from src.utils import output_paths as _output_paths
@@ -11069,11 +11497,11 @@ def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
         out_path = os.path.join(out_dir, f"frame_{i:04d}.jpg")
         try:
             safe_run(
-                ["ffmpeg", "-y", "-ss", str(float(ts)), "-i", src,
+                ["ffmpeg", "-nostdin", "-y", "-ss", str(float(ts)), *source_args,
                  "-frames:v", "1", "-q:v", "2", out_path],
                 capture_output=True, timeout=60,
             )
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        except (OSError, subprocess.SubprocessError, TypeError, ValueError) as exc:
             errors.append({"timestamp": ts, "error": str(exc)})
             continue
         if os.path.isfile(out_path):
@@ -11442,16 +11870,30 @@ def _transcription_capabilities(mp, p: Dict[str, Any]):
     }
 
 
-def _subtitle_generation_probe(tl, p: Dict[str, Any]):
+def _run_create_subtitles(label: str, proj, tl, p: Dict[str, Any]):
+    """Create subtitles; the track count only means something once Resolve has finished."""
+    if _coerce_bool(p.get("dry_run"), False):
+        return _safe_create_subtitles(tl, p)
+
+    def _recount(result):
+        after = int(tl.GetTrackCount("subtitle") or 0)
+        before = int(result.get("subtitle_tracks_before") or 0)
+        return {**result, "subtitle_tracks_after": after, "verified": after > before}
+
+    result = _run_ai_job(label, p, proj, "subtitles", lambda: _safe_create_subtitles(tl, p), finish=_recount)
+    if result.get("finished") is False:
+        result["verified"] = None  # The track is not there yet, which proves nothing.
+    return result
+
+
+def _subtitle_generation_probe(tl, p: Dict[str, Any], proj=None):
     settings, ignored = _normalize_auto_caption_settings(p.get("settings"), get_resolve())
     if not _coerce_bool(p.get("allow_generate")):
         return _ok(would_generate=True, settings=settings, ignored_settings=ignored,
                    note="Pass allow_generate=True to call CreateSubtitlesFromAudio.")
     if not _has_method(tl, "CreateSubtitlesFromAudio"):
         return _err("CreateSubtitlesFromAudio unavailable")
-    return _run_maybe_background(
-        "timeline.create_subtitles_from_audio", p, lambda: _safe_create_subtitles(tl, p)
-    )
+    return _run_create_subtitles("timeline.create_subtitles_from_audio", proj, tl, p)
 
 
 def _fairlight_boundary_report(proj, mp, tl, p: Dict[str, Any]):
@@ -11574,6 +12016,7 @@ _MEDIA_POOL_KERNEL_ACTIONS = [
     "organize_clips",
     "copy_metadata",
     "normalize_metadata",
+    "apply_clip_data",
     "probe_clip_properties",
     "metadata_field_inventory",
     "safe_relink",
@@ -11646,7 +12089,10 @@ def _set_multicam_track_names(tl, plan: Dict[str, Any]):
 
 def _setup_multicam_timeline(proj, mp, p: Dict[str, Any]):
     root = mp.GetRootFolder()
-    plan, plan_err = build_multicam_setup_plan(root, p, _find_clip)
+    # The new timeline takes the project's rate, so that outranks a supplied one.
+    project_rate = project_frame_rate(proj)
+    plan_params = {**p, "timeline_frame_rate": project_rate} if project_rate else p
+    plan, plan_err = build_multicam_setup_plan(root, plan_params, _find_clip)
     if plan_err:
         return plan_err
     if _coerce_bool(p.get("dry_run"), False):
@@ -12571,7 +13017,7 @@ _MEDIA_ANALYSIS_DEFAULT_PREFS = {
     "metadata_writeback_default": True,
     "ask_before_metadata_publish": False,
     "dry_run_first_default": False,
-    # C6: when true, archive_current_timeline calls project.SaveProject() after
+    # C6: when true, archive_current_timeline saves the project after
     # recording the version so a Resolve crash can't lose the archive. Default
     # off because automatic saves can disrupt interactive editing sessions.
     "timeline_versioning_auto_save_after_archive": False,
@@ -12621,7 +13067,7 @@ def _read_json_strict(path: str) -> Dict[str, Any]:
             raw = handle.read()
     except FileNotFoundError:
         return {}
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise ConfigParseError(f"{path}: {exc}") from exc
     if not raw.strip():
         return {}
@@ -12629,7 +13075,9 @@ def _read_json_strict(path: str) -> Dict[str, Any]:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ConfigParseError(f"{path}: {exc}") from exc
-    return payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict):
+        raise ConfigParseError(f"{path}: expected a JSON object, found {type(payload).__name__}")
+    return payload
 
 
 _SERVER_PREFS_ENV = "RESOLVE_MCP_SERVER_PREFS"
@@ -12661,17 +13109,7 @@ def _write_server_preferences(preferences: Dict[str, Any]) -> None:
     # would then persist that empty state over the user's settings.
     path = _server_preferences_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(preferences, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    _write_text_atomically(path, json.dumps(preferences, indent=2, sort_keys=True) + "\n")
 
 
 def _apply_persisted_envelope_mode() -> str:
@@ -12710,18 +13148,12 @@ def _write_media_analysis_preferences(preferences: Dict[str, Any]) -> None:
     # reader resets to {} on corruption and the next save would then wipe every
     # remaining user preference.
     path = _media_analysis_preferences_path()
+    # Every writer of this file passes here, so this is where weakening an
+    # operator-only setting is refused, whichever tool asked for it.
+    _operator_settings.check(_operator_settings.media_preference_violations(
+        _read_media_analysis_preferences(), preferences, path=path))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(preferences, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    _write_text_atomically(path, json.dumps(preferences, indent=2, sort_keys=True) + "\n")
 
 
 def _setup_text_key(value: Any) -> str:
@@ -14620,7 +15052,7 @@ def _compact_manifest_for_response(manifest: Any, *, verbose: bool = False) -> A
             "success", "analysis_version", "schema_version",
             "vision_pending", "vision_pending_clip_count",
             "clip_count", "successful_clip_count", "failed_clip_count",
-            "caps_refusal_clip_count", "error",
+            "caps_refusal_clip_count", "error", "warnings",
             "partial_success", "completed_clip_ids", "failed_clip_ids",
             "started_at", "completed_at",
             "project_name", "project_id",
@@ -14995,6 +15427,8 @@ async def _publish_clip_metadata_from_analysis(
         }
         plan = {"success": True, "pre_resolved": True, "clip_count": len(records)}
     else:
+        if _media_analysis_bool(analysis_params.get("session_only"), False):
+            use_media_analysis_session_root(analysis_params)
         plan = build_media_analysis_plan(
             project_name=project_name,
             project_id=project_id,
@@ -15300,6 +15734,7 @@ def _media_pool_ingest_capabilities():
                 "third-party metadata get/set",
                 "media_pool.copy_metadata across clips",
                 "media_pool.normalize_metadata bulk writes",
+                "media_pool.apply_clip_data per-clip Start TC and metadata in one call",
                 "clip property snapshot",
                 "clip property set when Resolve accepts the key",
                 "media_pool.probe_clip_properties read-only property snapshots",
@@ -15467,7 +15902,13 @@ def _imported_clip_summaries(items):
     }
 
 
+# Every frame file is checked before the import. About 11 hours at 25 frames a second.
+MAX_SEQUENCE_FRAMES = 1_000_000
+
+
 def _format_sequence_path(pattern: str, index: int):
+    if re.search(r"%[^a-zA-Z%]*\d{3}", str(pattern)):
+        return None  # %999999999d asks for a gigabyte of padding
     try:
         return pattern % index
     except (TypeError, ValueError):
@@ -15699,6 +16140,10 @@ def _safe_import_sequence(mp, p: Dict[str, Any]):
         return _err("StartIndex/EndIndex must be integers")
     if end < start:
         return _err("EndIndex must be greater than or equal to StartIndex")
+    if end - start + 1 > MAX_SEQUENCE_FRAMES:
+        return _err(
+            f"StartIndex {start} to EndIndex {end} is {end - start + 1} frames; the limit is {MAX_SEQUENCE_FRAMES}",
+            category="invalid_input")
     missing, unformattable = _missing_sequence_frames(pattern, start, end)
     if unformattable:
         return _err("Sequence pattern must be printf-style, e.g. frame_%03d.png")
@@ -15821,6 +16266,29 @@ def _normalize_metadata(root, mp, p: Dict[str, Any]):
                     row["hint"] = silent["hint"]
         results.append(row)
     return {"success": all(row.get("success") for row in results), "count": len(results), "missing": missing, "results": results}
+
+
+def _apply_clip_data(mp, p: Dict[str, Any]):
+    clips = p.get("clips")
+    if not isinstance(clips, dict) or not clips:
+        return _err('clips must be an object keyed by clip name or id, such as '
+                    '{"A001.mp4": {"start_tc": "14:30:07:00", "metadata": {"Scene": "12"}}}',
+                    category="invalid_input")
+    folder, folder_err = _folder_from_params(mp, p, "folder_path", "folderPath", no_address="root")
+    if folder_err:
+        return folder_err
+    rows = _clip_data.plan(folder, clips)
+    if _coerce_bool(p.get("dry_run", p.get("dryRun"))):
+        return _clip_data.apply(rows, _verify_writeback, dry_run=True)
+    action_key = "media_pool.apply_clip_data"
+    preview = _clip_data.confirmation_preview(action_key, rows)
+    if preview:
+        if not _token_supplied(p) and _confirm_token_required():
+            return _issue_confirm_token(action=action_key, params=p, preview=preview)
+        blocked = _consume_confirm_token(action=action_key, params=p)
+        if blocked:
+            return blocked
+    return _clip_data.apply(rows, _verify_writeback)
 
 
 def _probe_clip_properties(root, mp, p: Dict[str, Any]):
@@ -16073,14 +16541,15 @@ def _ffprobe_media_summary(path: str) -> Optional[Dict[str, Any]]:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return None
-    refused = option_like_path_error(path)
-    if refused:
-        return {"error": refused, "code": OPTION_LIKE_PATH_REFUSED}
+    try:
+        source_args = ffprobe_input(path)
+    except MediaInputRefused as exc:
+        return {"error": str(exc), "code": exc.code}
     try:
         proc = subprocess.run(
             [ffprobe, "-v", "error", "-show_entries",
              "format=duration,size:stream=codec_type,codec_name",
-             "-of", "json", path],
+             "-of", "json", *source_args],
             capture_output=True, encoding="utf-8", errors="replace",
             timeout=20,
             stdin=subprocess.DEVNULL,
@@ -16116,9 +16585,10 @@ def _probe_media_file(path: str):
             "error": "ffprobe is not installed or not on PATH",
             "path": path,
         }
-    refused = option_like_path_error(path)
-    if refused:
-        return {"success": False, "code": OPTION_LIKE_PATH_REFUSED, "error": refused, "path": path}
+    try:
+        source_args = ffprobe_input(path)
+    except MediaInputRefused as exc:
+        return {"success": False, "code": exc.code, "error": str(exc), "path": path}
     try:
         proc = subprocess.run(
             [
@@ -16128,7 +16598,7 @@ def _probe_media_file(path: str):
                 "-show_streams",
                 "-of",
                 "json",
-                path,
+                *source_args,
             ],
             capture_output=True,
             encoding="utf-8",
@@ -16955,7 +17425,6 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
     requires the media file to exist locally.
     """
     import hashlib
-    import zipfile as _zipfile
 
     media_path = p.get("media_path") or p.get("path")
     if not media_path or not os.path.isabs(str(media_path)):
@@ -16972,33 +17441,55 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
         cache_dir, hashlib.sha1(media_path.encode("utf-8")).hexdigest() + ".json"
     )
 
-    previous = None
-    try:
-        cur = pm.GetCurrentProject()
-        previous = cur.GetName() if cur else None
-    except Exception:
-        previous = None
-
     # CreateProject(scratch) replaces the CURRENT project, and a current
     # project that was never saved is simply gone afterwards — the restore
     # below cannot LoadProject a name that exists only in memory (measured
     # 2026-09-01, E108: a freshly created project with two imported timelines
-    # vanished; Resolve fell back to a transient "Untitled Project"). Save it
-    # first so the switch-back lands on the caller's own project.
-    if previous:
-        try:
-            if not pm.SaveProject():
-                return _err(
-                    f"could not save the current project {previous!r} before the capture switches "
-                    "away from it — an unsaved project would be lost; save it (project_manager.save) and retry"
-                )
-        except Exception as exc:  # pragma: no cover - API surprise
-            return _err(f"SaveProject before capture raised: {exc}")
+    # vanished; Resolve fell back to a transient "Untitled Project"). The switch
+    # saves it first; here we make sure it can also be opened again.
+    before = project_switch.read_open_project(pm)
+    previous = before.name if before.state == "open" and before.name != UNSAVED_DEFAULT_PROJECT else None
+    if previous and previous not in (pm.GetProjectListInCurrentFolder() or []):
+        return _err(
+            f"{previous!r} is not in the project folder the Project Manager shows, so it could not be "
+            "reopened after the capture. Nothing was changed.",
+            code="PROJECT_NOT_REOPENABLE", category="precondition",
+            remediation="Open that folder with project_manager_folders, then retry.")
     scratch = f"_mcp_media_tpl_{int(time.time())}"
-    proj = pm.CreateProject(scratch)
-    if not proj:
-        return _err(f"Could not create scratch project {scratch!r}")
-    drp_tmp = os.path.join(tempfile.gettempdir(), f"{scratch}.drp")
+    made = _create_project(pm, scratch)
+    if not made.ok:
+        refused = _switch_refused(made)
+        refused["error"]["message"] = f"Could not open the scratch project for the capture: {made.message}"
+        return refused
+    try:
+        result = _read_native_media_template(r, pm, made, media_path, cache_path)
+    except Exception as exc:
+        result = _err(f"The capture failed: {exc!r}")
+    # Close the open project only while it is our scratch one: someone may have
+    # opened another by hand since.
+    ours = project_switch.is_open(pm, made.uid)
+    removed = project_cleanup.delete_project_safely(pm, scratch, switch_to=previous, close_current=ours)
+    if not removed["success"]:
+        logger.warning("media template: scratch project %r was left behind: %s", scratch, removed["detail"])
+        (result["error"] if "error" in result else result)["leftover_project"] = scratch
+    if ours and previous and not project_switch.is_open(pm, before.uid):
+        return _err(
+            f"{previous!r} was saved before the capture but did not reopen afterwards.",
+            code="PROJECT_NOT_REOPENED", category="resolve_api_failed", retryable=False,
+            remediation=f"Open {previous!r} in Resolve before doing anything else.",
+            state={"capture": result, "cache_path": result.get("cache_path")})
+    if "error" not in result:
+        result.update(made.note())
+    return result
+
+
+def _read_native_media_template(r, pm, made, media_path: str, cache_path: str) -> Dict[str, Any]:
+    """Describe `media_path` in the open scratch project `made` and cache what Resolve wrote."""
+    import zipfile as _zipfile
+
+    proj, scratch = made.project, made.name
+    drp_dir = tempfile.mkdtemp(prefix="mcp_media_template_")
+    drp_tmp = os.path.join(drp_dir, f"{scratch}.drp")
     try:
         mp_obj = proj.GetMediaPool()
         clips = mp_obj.ImportMedia([media_path])
@@ -17011,12 +17502,15 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
             return _err(describe_switch_failure(detail, "the media-template capture"))
         if not mp_obj.AppendToTimeline([clips[0]]):
             return _err("AppendToTimeline failed during capture")
+        # SaveProject saves whichever project is open, so it has to be ours.
+        if not project_switch.is_open(pm, made.uid):
+            return _err(f"{scratch!r} is no longer the open project; the capture stopped")
         if not pm.SaveProject():
             return _err("SaveProject failed — ExportProject would snapshot an empty timeline")
         if not pm.ExportProject(scratch, drp_tmp):
             return _err("ExportProject failed during capture")
 
-        with _zipfile.ZipFile(drp_tmp) as zf:
+        with BoundedZipFile(drp_tmp) as zf:
             mp_xml = zf.read("MediaPool/Master/MpFolder.xml").decode("utf-8", "replace")
             seq_xml = ""
             for n in zf.namelist():
@@ -17070,8 +17564,7 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
             "videoClipElement": vclip_m.group(0) if vclip_m else None,
             "audioClipElement": aclip_m.group(0) if aclip_m else None,
         }
-        with open(cache_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
+        _write_text_atomically(cache_path, json.dumps(payload))
         return _ok(
             cache_path=cache_path,
             media_ref=media_ref,
@@ -17084,12 +17577,7 @@ def _capture_media_template(r, pm, p: Dict[str, Any]) -> Dict[str, Any]:
             ),
         )
     finally:
-        try:
-            os.unlink(drp_tmp)
-        except OSError:
-            pass
-        from src.utils.project_cleanup import delete_project_safely
-        delete_project_safely(pm, scratch, switch_to=previous)
+        shutil.rmtree(drp_dir, ignore_errors=True)
 
 
 def _get_clip_marks(root, mp, p: Dict[str, Any]):
@@ -17308,11 +17796,15 @@ def _ffmpeg_scale_to_bytes(src_path: str, max_width: Optional[int], out_format: 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return None, "ffmpeg not found on PATH"
+    try:
+        source_args = ffmpeg_input(src_path, "still")
+    except MediaInputRefused as exc:
+        return None, str(exc)
     suffix = ".jpg" if out_format in ("jpg", "jpeg") else ".png"
     fd, tmp_out = tempfile.mkstemp(suffix=suffix)
     os.close(fd)
     try:
-        args = [ffmpeg, "-y", "-loglevel", "error", "-i", src_path]
+        args = [ffmpeg, "-nostdin", "-y", "-loglevel", "error", *source_args]
         if max_width:
             # -2 keeps the height even (required by some encoders) and preserves AR.
             args += ["-vf", f"scale='min({int(max_width)},iw)':-2:flags=lanczos"]
@@ -17513,7 +18005,7 @@ def _render_check_progress(proj, p: Dict[str, Any]) -> Dict[str, Any]:
     return _ser(result)
 
 
-def _render_target_dir(proj, teardown: List[str]) -> Optional[str]:
+def _render_target_dir(proj, teardown: List[str], inherited: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """The project's current render TargetDir, read off a throwaway render job.
 
     There is no GetRenderSettings, but a queued job carries the settings it
@@ -17526,6 +18018,8 @@ def _render_target_dir(proj, teardown: List[str]) -> Optional[str]:
     render target does (AddRenderJob returns ''), and then there is nothing to
     put back. A job that was queued and could not be removed again is reported
     through `teardown`: it is the one thing this read can leave behind.
+
+    `inherited` receives the rest of the job's entry, the render range among it.
     """
     try:
         job = proj.AddRenderJob()
@@ -17538,6 +18032,8 @@ def _render_target_dir(proj, teardown: List[str]) -> Optional[str]:
         for entry in proj.GetRenderJobList() or []:
             if isinstance(entry, dict) and entry.get("JobId") == job:
                 target = entry.get("TargetDir")
+                if inherited is not None:
+                    inherited.update(entry)
                 break
     except Exception:
         target = None
@@ -17649,6 +18145,22 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
         frame = int(frame)
     except (TypeError, ValueError):
         return _err("frame must be an integer", code="INVALID_FRAME", category="invalid_input")
+    # Resolve clamps a render range to the timeline without a word (api_truth
+    # 'SetRenderSettings MarkIn/MarkOut ...'), so a frame outside it would come
+    # back as another frame under the requested number. Only for a frame the
+    # caller named: the playhead may rest just past the last one.
+    if p.get("frame") is not None or timecode is not None:
+        try:
+            first, end = int(tl.GetStartFrame()), int(tl.GetEndFrame())
+        except (TypeError, ValueError):
+            first = end = None
+        if end is not None and first < end and not first <= frame < end:
+            return _err(
+                f"Frame {frame} is outside the timeline, which runs from {first} to {end - 1}",
+                code="INVALID_FRAME", category="invalid_input",
+                remediation="frame is an absolute record frame: add the timeline's start frame to a relative one.",
+                state={"frame": frame, "first_frame": first, "last_frame": end - 1},
+            )
 
     # A directory of this capture's own, inside the shared capture folder. The
     # render is NOT given a CustomName (see the docstring), so the file comes
@@ -17713,18 +18225,18 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
     # timeline MarkIn=MarkOut=86420 rendered frame 20, and MarkIn=MarkOut=20 was
     # silently clamped to the start and rendered frame 0, one frame, no error.
     # Handing a relative range straight back would "restore" a clamped range
-    # with no signal. A mark below the timeline start is therefore relative and
-    # is offset; one at or above it was written absolute (SetMarkInOut stores
-    # whatever it is given) and is kept as-is.
+    # with no signal. SetMarkInOut stores whatever it is given, so a script may
+    # also have left absolute ones. In a timeline longer than its own start
+    # frame the numbers alone do not say which they are; the throwaway job read
+    # below carries the range Resolve itself made of them, in absolute frames.
+    marks_unsure = False
     if original_marks:
         try:
             tl_start = int(round(float(tl.GetStartFrame())))
-            original_marks = {
-                key: (int(original_marks[key]) + tl_start
-                      if int(original_marks[key]) < tl_start
-                      else int(original_marks[key]))
-                for key in ("in", "out")
-            }
+            mark_in, mark_out = int(original_marks["in"]), int(original_marks["out"])
+            offset = tl_start if mark_in < tl_start else 0
+            marks_unsure = not offset and mark_out <= int(round(float(tl.GetEndFrame()))) - tl_start
+            original_marks = {"in": mark_in + offset, "out": mark_out + offset}
         except Exception:
             original_marks = None
 
@@ -17746,7 +18258,11 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
         # in single-clip mode: in individual-clips mode a job may not queue at
         # all (generator-only timeline, 19.1.3.7), and then there is no entry
         # to read it from.
-        original_target = _render_target_dir(proj, teardown)
+        inherited: Dict[str, Any] = {}
+        original_target = _render_target_dir(proj, teardown, inherited)
+        if original_marks and isinstance(inherited.get("MarkIn"), int) and isinstance(inherited.get("MarkOut"), int):
+            original_marks = {"in": inherited["MarkIn"], "out": inherited["MarkOut"]}
+            marks_unsure = False
         codecs = proj.GetRenderCodecs("JPEG" if fmt == "jpg" else fmt.upper()) or {}
         codec = list(codecs.values())[0] if isinstance(codecs, dict) and codecs else fmt
         # The output folder goes in BEFORE the format change. Switching format
@@ -17917,6 +18433,12 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
             marks_exc = None
         except Exception as exc:
             marks_restored, marks_exc = False, exc
+        if marks_restored and marks_unsure and range_pinned:
+            teardown.append(
+                f"The render range was put back as {restored_marks['MarkIn']} to {restored_marks['MarkOut']}, "
+                "but Resolve did not say whether the timeline's marks count from the timeline start. "
+                "Check the range before the next render."
+            )
         if not marks_restored:
             logger.warning(
                 "frame capture could not restore the render range: %s",
@@ -18364,6 +18886,14 @@ def _playhead_frame_capture(p: Dict[str, Any]):
             return _err("during_playback captures the frame on screen now; timecode, frame and timeline_name "
                         "do not apply", code="INVALID_PARAM", category="invalid_input")
         return _provider_frame_capture(p, during)
+    # Here, not after the capture: every route below converts it only then, and
+    # the frame would be lost with it.
+    max_width = p.get("max_width", p.get("maxWidth"))
+    try:
+        int(max_width or 0)
+    except (TypeError, ValueError):
+        return _err(f"max_width must be an integer; got {max_width!r}", code="INVALID_PARAM",
+                    category="invalid_input")
     proj, tl, err = _get_tl()
     if err:
         return err
@@ -18643,17 +19173,7 @@ def _write_setup_update_state(state: Dict[str, Any]) -> None:
     can't truncate the file that _setup_update_state then resets to {} (PS2)."""
     path = str(update_state_path(project_dir))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(state, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    _write_text_atomically(path, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def _setup_update_env() -> Dict[str, str]:
@@ -18782,56 +19302,100 @@ def _setup_destructive_defaults() -> Dict[str, Any]:
     }
 
 
-# Guards an MCP caller may switch on but never off. A prompt-injected agent
-# could otherwise drop every guard and the audit trail in one ordinary-looking
-# setup call, and the change would outlive the call it was approved in
-# (GHSA-3rvw-8897-xq63). Lowering them is the operator's job: edit the
-# preferences file, or use the installer for the update mode.
-_SETUP_PROTECTED_DESTRUCTIVE_KEYS = ("require_confirm_token", "safe_mode", "audit_log", "operation_log")
+_SETUP_DESTRUCTIVE_KEY_ALIASES = {
+    "requireconfirmtoken": "require_confirm_token",
+    "confirmtoken": "require_confirm_token",
+    "safemode": "safe_mode",
+    "auditlog": "audit_log",
+    "auditlogpath": "audit_log_path",
+    "operationlog": "operation_log",
+    "operationlogpath": "operation_log_path",
+}
+_SETUP_ANALYSIS_ROOT_ALIASES = {"preferredanalysisroot", "analysisroot"}
+_SETUP_UPDATE_MODE_KEYS = ("mode", "update_mode", "updateMode", "policy", "update_policy", "updatePolicy")
 
 
-def _setup_security_refusal(update_defaults: Dict[str, Any], destructive_defaults: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Refuse a set_defaults call that would weaken a security setting.
+def _setup_destructive_key(raw_key: Any) -> Optional[str]:
+    return _SETUP_DESTRUCTIVE_KEY_ALIASES.get(_setup_text_key(raw_key).replace("_", ""))
 
-    Runs before any section is written, so a refused call changes nothing.
-    """
-    lowered: List[str] = []
-    if destructive_defaults:
-        before = _setup_destructive_defaults()
-        defaults_if_cleared = {"require_confirm_token": True, "safe_mode": False, "audit_log": True, "operation_log": True}
-        for raw_key, raw_value in destructive_defaults.items():
-            compact = _setup_text_key(raw_key).replace("_", "")
-            key = next((k for k in _SETUP_PROTECTED_DESTRUCTIVE_KEYS
-                        if compact in {k.replace("_", ""), *(("confirmtoken",) if k == "require_confirm_token" else ())}),
-                       None)
-            if not key:
-                continue
-            current = bool(before.get(key))
-            if raw_value is None or (not isinstance(raw_value, bool) and _setup_text_key(raw_value) in _SETUP_CHOICE_CLEAR_VALUES):
-                after = defaults_if_cleared[key]
-            else:
-                after = _setup_bool(raw_value, current)
-            if current and not after:
-                lowered.append(f"destructive.{key}")
-    if update_defaults:
-        mode = _first_param(update_defaults, "mode", "update_mode", "updateMode", "policy",
-                            "update_policy", "updatePolicy", default=None)
-        if mode is not None and str(mode).strip().lower().replace("-", "_") in {"auto", "automatic", "autoupdate", "auto_update"}:
-            if (_setup_updates_defaults().get("mode") or "") != "auto":
-                lowered.append("updates.mode=auto")
-    if not lowered:
+
+def _setup_clear_requested(raw: Any) -> bool:
+    return raw is None or (not isinstance(raw, bool) and _setup_text_key(raw) in _SETUP_CHOICE_CLEAR_VALUES)
+
+
+def _setup_log_path_refusal(key: str, raw_value: Any) -> Optional[Dict[str, Any]]:
+    problem = log_paths.log_path_problem(raw_value)
+    if not problem:
         return None
     return _err(
-        "Refusing to lower security settings through the MCP surface: " + ", ".join(lowered) + ". "
-        "Nothing was changed.",
-        code="SECURITY_SETTING_OPERATOR_ONLY", category="destructive_blocked",
+        f"Refusing destructive.{key}: {problem}.",
+        code="LOG_PATH_NOT_ALLOWED", category="invalid_input",
         remediation=(
-            "These can be switched on from here but only switched off by the operator: edit the "
-            f"'destructive' section of {_media_analysis_preferences_path()}, or for automatic updates run "
-            "`python install.py --update-policy auto`. For a single high-risk call while safe mode is on, "
-            "pass allow_risky_operation=true on that call instead."
+            f"Use a .jsonl or .log file under {log_paths.server_log_dir()} or the system temp "
+            "directory. To log elsewhere, the operator sets RESOLVE_MCP_AUDIT_LOG_FILE or "
+            "RESOLVE_MCP_OPERATION_LOG_FILE in the server's environment."
         ),
     )
+
+
+def _setup_operator_refusal(violations: List[Dict[str, Any]]) -> Dict[str, Any]:
+    remediation = _operator_settings.refusal_remediation(violations)
+    if any(v["setting"] == "destructive.safe_mode" for v in violations):
+        remediation += (" For a single high-risk call while safe mode is on, pass "
+                        "allow_risky_operation=true on that call instead.")
+    return _err(
+        _operator_settings.refusal_message(violations),
+        code="SECURITY_SETTING_OPERATOR_ONLY", category="destructive_blocked",
+        remediation=remediation,
+        state={"settings": violations},
+    )
+
+
+def _setup_security_refusal(update_defaults: Dict[str, Any], destructive_defaults: Dict[str, Any],
+                            media_defaults: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Refuse a set_defaults/clear_defaults call that would weaken an operator-only setting.
+
+    Runs before any section is written, so a refused call changes nothing. The
+    writers check the same table again (src/utils/operator_settings.py); this
+    pass only makes a multi-section call all-or-nothing.
+    """
+    if _operator_settings.is_operator():
+        return None
+    before = _read_media_analysis_preferences()
+    after = dict(before)
+    section = dict(before.get("destructive") if isinstance(before.get("destructive"), dict) else {})
+    current = _setup_destructive_defaults()
+    for raw_key, raw_value in (destructive_defaults or {}).items():
+        key = _setup_destructive_key(raw_key)
+        if not key:
+            continue
+        if _setup_clear_requested(raw_value):
+            section.pop(key, None)
+        elif key in {"audit_log_path", "operation_log_path"}:
+            refused = _setup_log_path_refusal(key, raw_value)
+            if refused:
+                return refused
+            section[key] = log_paths.normalize(raw_value)
+        else:
+            section[key] = _setup_bool(raw_value, bool(current.get(key)))
+    after["destructive"] = section
+    for raw_key, raw_value in (media_defaults or {}).items():
+        if _setup_text_key(raw_key).replace("_", "") not in _SETUP_ANALYSIS_ROOT_ALIASES:
+            continue
+        if _setup_clear_requested(raw_value):
+            after.pop("preferred_analysis_root", None)
+        else:
+            after["preferred_analysis_root"] = os.path.realpath(os.path.abspath(os.path.expanduser(str(raw_value))))
+    violations = _operator_settings.media_preference_violations(
+        before, after, path=_media_analysis_preferences_path())
+    mode = _first_param(update_defaults or {}, *_SETUP_UPDATE_MODE_KEYS, default=None)
+    if mode is not None and str(mode).strip().lower().replace("-", "_") in {"auto", "automatic", "autoupdate", "auto_update"}:
+        env = _setup_update_env()
+        found = _operator_settings.update_mode_violation(
+            stored_update_mode(project_dir, env), "auto", path=str(update_state_path(project_dir, env)))
+        if found:
+            violations.append(found)
+    return _setup_operator_refusal(violations) if violations else None
 
 
 def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
@@ -18844,27 +19408,9 @@ def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_ru
     if refusal:
         return refusal
 
-    alias_to_key = {
-        "require_confirm_token": "require_confirm_token",
-        "requireconfirmtoken": "require_confirm_token",
-        "confirm_token": "require_confirm_token",
-        "confirmtoken": "require_confirm_token",
-        "safe_mode": "safe_mode",
-        "safemode": "safe_mode",
-        "audit_log": "audit_log",
-        "auditlog": "audit_log",
-        "audit_log_path": "audit_log_path",
-        "auditlogpath": "audit_log_path",
-        "operation_log": "operation_log",
-        "operationlog": "operation_log",
-        "operation_log_path": "operation_log_path",
-        "operationlogpath": "operation_log_path",
-    }
     requested: Dict[str, Any] = {}
     for key, value in destructive_defaults.items():
-        normalized_key = alias_to_key.get(_setup_text_key(key).replace("_", ""))
-        if not normalized_key:
-            normalized_key = alias_to_key.get(_setup_text_key(key))
+        normalized_key = _setup_destructive_key(key)
         if normalized_key:
             requested[normalized_key] = value
     if not requested:
@@ -18880,11 +19426,8 @@ def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_ru
     destructive = dict(next_preferences.get("destructive") if isinstance(next_preferences.get("destructive"), dict) else {})
     updates: Dict[str, Dict[str, Any]] = {}
 
-    def clear_requested(raw: Any) -> bool:
-        return raw is None or (not isinstance(raw, bool) and _setup_text_key(raw) in _SETUP_CHOICE_CLEAR_VALUES)
-
     for key, raw_value in requested.items():
-        if clear_requested(raw_value):
+        if _setup_clear_requested(raw_value):
             destructive.pop(key, None)
             updates[key] = {"before": before.get(key), "after": _setup_destructive_defaults().get(key), "cleared": True}
         elif key in {"require_confirm_token", "safe_mode", "audit_log", "operation_log"}:
@@ -18892,17 +19435,9 @@ def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_ru
             destructive[key] = normalized
             updates[key] = {"before": before.get(key), "after": normalized}
         elif key in {"audit_log_path", "operation_log_path"}:
-            problem = log_paths.log_path_problem(raw_value)
-            if problem:
-                return _err(
-                    f"Refusing destructive.{key}: {problem}.",
-                    code="LOG_PATH_NOT_ALLOWED", category="invalid_input",
-                    remediation=(
-                        f"Use a .jsonl or .log file under {log_paths.server_log_dir()} or the system temp "
-                        "directory. To log elsewhere, the operator sets RESOLVE_MCP_AUDIT_LOG_FILE or "
-                        "RESOLVE_MCP_OPERATION_LOG_FILE in the server's environment."
-                    ),
-                )
+            refused = _setup_log_path_refusal(key, raw_value)
+            if refused:
+                return refused
             path = log_paths.normalize(raw_value)
             destructive[key] = path
             updates[key] = {"before": before.get(key), "after": path}
@@ -18924,7 +19459,10 @@ def _setup_set_destructive_defaults(destructive_defaults: Dict[str, Any], dry_ru
         else:
             destructive.pop(f"{key}_updated_at", None)
     next_preferences["destructive"] = destructive
-    _write_media_analysis_preferences(next_preferences)
+    try:
+        _write_media_analysis_preferences(next_preferences)
+    except _operator_settings.OperatorOnlyChange as exc:
+        return _setup_operator_refusal(exc.violations)
     after = _setup_destructive_defaults()
     return {
         "changed": before != after,
@@ -19300,7 +19838,10 @@ def _setup_set_media_analysis_defaults(media_defaults: Dict[str, Any], dry_run: 
             next_preferences.pop(f"{key}_updated_at", None)
         else:
             next_preferences[f"{key}_updated_at"] = updated_at
-    _write_media_analysis_preferences(next_preferences)
+    try:
+        _write_media_analysis_preferences(next_preferences)
+    except _operator_settings.OperatorOnlyChange as exc:
+        return _setup_operator_refusal(exc.violations)
     after = _media_analysis_effective_preferences()
     return {
         "changed": before != after,
@@ -19375,7 +19916,10 @@ def _setup_set_updates_defaults(update_defaults: Dict[str, Any], dry_run: bool) 
     except ConfigParseError as exc:
         return _err(f"Refusing to update settings: {exc}. The update-state file exists but is unparseable; fix or delete it to avoid wiping saved update preferences.")
     if "mode" in updates:
-        set_update_mode(project_dir, updates["mode"]["after"], env=_setup_update_env())
+        try:
+            set_update_mode(project_dir, updates["mode"]["after"], env=_setup_update_env())
+        except _operator_settings.OperatorOnlyChange as exc:
+            return _setup_operator_refusal(exc.violations)
         try:
             state = _setup_update_state_strict()
         except ConfigParseError as exc:
@@ -19410,8 +19954,30 @@ def _setup_clear_defaults(keys: Any, dry_run: bool) -> Dict[str, Any]:
 
     clear_all = not normalized_keys or "all" in normalized_keys
     result: Dict[str, Any] = {"dry_run": dry_run, "cleared": []}
-    if not clear_all and normalized_keys & {"safe_mode", "destructive.safe_mode"}:
-        refusal = _setup_security_refusal({}, {"safe_mode": "clear"})
+
+    destructive_clear_keys = {
+        "require_confirm_token": "destructive.require_confirm_token",
+        "safe_mode": "destructive.safe_mode",
+        "audit_log": "destructive.audit_log",
+        "audit_log_path": "destructive.audit_log_path",
+        "operation_log": "destructive.operation_log",
+        "operation_log_path": "destructive.operation_log_path",
+    }
+    destructive_payload: Dict[str, Any] = {}
+    if clear_all or "destructive" in normalized_keys:
+        # A blanket reset keeps what it may not change (safe mode on, a log
+        # path the operator chose) rather than refusing the whole reset.
+        kept = [key for key in destructive_clear_keys
+                if _setup_security_refusal({}, {key: "clear"}) is not None]
+        destructive_payload = {key: "clear" for key in destructive_clear_keys if key not in kept}
+        if kept:
+            result["kept"] = [destructive_clear_keys[key] for key in kept]
+    else:
+        for key, label in destructive_clear_keys.items():
+            if key in normalized_keys or label in normalized_keys:
+                destructive_payload[key] = "clear"
+        # Checked before anything is cleared, so a refused call changes nothing.
+        refusal = _setup_security_refusal({}, destructive_payload)
         if refusal:
             return refusal
 
@@ -19455,27 +20021,6 @@ def _setup_clear_defaults(keys: Any, dry_run: bool) -> Dict[str, Any]:
             return result["media_analysis"]
         result["cleared"].extend(media_clear_keys[key] for key in media_payload)
 
-    destructive_clear_keys = {
-        "require_confirm_token": "destructive.require_confirm_token",
-        "safe_mode": "destructive.safe_mode",
-        "audit_log": "destructive.audit_log",
-        "audit_log_path": "destructive.audit_log_path",
-        "operation_log": "destructive.operation_log",
-        "operation_log_path": "destructive.operation_log_path",
-    }
-    destructive_payload: Dict[str, Any] = {}
-    if clear_all or "destructive" in normalized_keys:
-        destructive_payload = {key: "clear" for key in destructive_clear_keys}
-        # Clearing safe_mode resets it to off. A blanket reset keeps it on
-        # rather than refusing the whole reset; switching it off stays
-        # operator-only (GHSA-3rvw-8897-xq63).
-        if _setup_destructive_defaults().get("safe_mode"):
-            destructive_payload.pop("safe_mode")
-            result["kept"] = ["destructive.safe_mode"]
-    else:
-        for key, label in destructive_clear_keys.items():
-            if key in normalized_keys or label in normalized_keys:
-                destructive_payload[key] = "clear"
     if destructive_payload:
         result["destructive"] = _setup_set_destructive_defaults(destructive_payload, dry_run)
         if result["destructive"].get("error"):
@@ -19552,6 +20097,12 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
       media_analysis.*: analysis, metadata, marker, reporting, and workflow defaults
       updates.*: MCP update policy, interval, and snooze defaults
       destructive.*: confirm-token, safe-mode, and audit-log defaults
+
+    Operator-only: switching safe mode, confirm tokens or either log off, moving
+    a log, switching updates.mode to auto, and a preferred_analysis_root outside
+    the output roots are refused (SECURITY_SETTING_OPERATOR_ONLY); the refusal
+    names the file, key and value for the user to edit. Turning protection on
+    is allowed.
     """
     p = _params(params)
     if action in {"schema", "capabilities", "options"}:
@@ -19591,7 +20142,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                 "media_analysis.include_source_time_notes": {"values": [True, False], "storage": _media_analysis_preferences_path()},
                 "media_analysis.analysis_summary_style": {"values": ["concise", "assistant_editor", "qc", "producer", "full"], "storage": _media_analysis_preferences_path()},
                 "media_analysis.report_format": {"values": ["compact", "full", "machine_readable"], "storage": _media_analysis_preferences_path()},
-                "media_analysis.preferred_analysis_root": {"values": "absolute or expandable path", "storage": _media_analysis_preferences_path()},
+                "media_analysis.preferred_analysis_root": {"description": "A tool may choose a folder inside the output roots or the default analysis folder; anywhere else is operator-only (preferences file or DAVINCI_RESOLVE_MCP_ANALYSIS_ROOT).", "values": "absolute or expandable path", "storage": _media_analysis_preferences_path()},
                 "media_analysis.preferred_generated_media_folder": {"values": "absolute or expandable path", "storage": _media_analysis_preferences_path()},
                 "media_analysis.inventory_limit": {"description": "Maximum clips indexed during the Media Pool inventory walk.", "values": "integer 1..10000 (default 500)", "storage": _media_analysis_preferences_path()},
                 "media_analysis.inventory_exclude_bins": {"description": "Comma-separated folder names to skip entirely during the inventory walk. Empty indexes every folder.", "values": "comma-separated folder names (default none)", "storage": _media_analysis_preferences_path()},
@@ -19609,7 +20160,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                 "media_analysis.sampling_frame_floor": {"description": "Minimum frames per clip for duration/content-scaled modes.", "values": "integer > 0 (default 3)", "storage": _media_analysis_preferences_path()},
                 "media_analysis.sampling_frame_ceiling": {"description": "Maximum frames per clip for Balanced + Thorough modes (the Thorough per-clip cap).", "values": "integer > 0 (default 80)", "storage": _media_analysis_preferences_path()},
                 "updates.mode": {
-                    "description": "Local MCP update policy.",
+                    "description": "Local MCP update policy. 'auto' is operator-only: python install.py --update-policy auto.",
                     "values": sorted(_SETUP_UPDATE_MODES),
                     "storage": str(update_state_path(project_dir)),
                 },
@@ -19627,7 +20178,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                     "storage": _server_preferences_path(),
                 },
                 "destructive.require_confirm_token": {
-                    "description": "Require one-time confirmation tokens for registered high-risk destructive actions.",
+                    "description": "Require one-time confirmation tokens for registered high-risk destructive actions. Switching it off is operator-only (edit the preferences file).",
                     "values": [True, False],
                     "storage": _media_analysis_preferences_path(),
                 },
@@ -19637,22 +20188,22 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.audit_log": {
-                    "description": "Write JSONL security audit records for destructive operations.",
+                    "description": "Write JSONL security audit records for destructive operations. Switching it off is operator-only (edit the preferences file).",
                     "values": [True, False],
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.audit_log_path": {
-                    "description": "Path for the JSONL security audit log: a .jsonl or .log file under the server's logs directory or the system temp directory. The operator can log elsewhere with an environment variable.",
+                    "description": "Path for the JSONL security audit log: a .jsonl or .log file under the server's logs directory or the system temp directory. Operator-only: set it in the preferences file or with RESOLVE_MCP_AUDIT_LOG_FILE; a tool call that changes it is refused.",
                     "values": "path under logs/ or the temp directory",
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.operation_log": {
-                    "description": "Write compact JSONL records for every recognised mutating operation.",
+                    "description": "Write compact JSONL records for every recognised mutating operation. Switching it off is operator-only (edit the preferences file).",
                     "values": [True, False],
                     "storage": _media_analysis_preferences_path(),
                 },
                 "destructive.operation_log_path": {
-                    "description": "Path for the mutating-operation JSONL log: a .jsonl or .log file under the server's logs directory or the system temp directory. The operator can log elsewhere with an environment variable.",
+                    "description": "Path for the mutating-operation JSONL log: a .jsonl or .log file under the server's logs directory or the system temp directory. Operator-only: set it in the preferences file or with RESOLVE_MCP_OPERATION_LOG_FILE; a tool call that changes it is refused.",
                     "values": "path under logs/ or the temp directory",
                     "storage": _media_analysis_preferences_path(),
                 },
@@ -19788,7 +20339,7 @@ def setup(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
             } if any(key in merged for key in ("operation_log_path", "operationLogPath")) else {}),
         }
 
-        refusal = _setup_security_refusal(update_defaults, destructive_defaults)
+        refusal = _setup_security_refusal(update_defaults, destructive_defaults, media_defaults)
         if refusal:
             return refusal
         general_result = _setup_set_general_defaults(general_defaults, dry_run)
@@ -19862,6 +20413,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           install.py or the control panel).
       mcp_update_status(force_check?) -> {version, update, decision}
       set_mcp_update_policy(mode) -> {success, version, update, decision}
+        — mode 'auto' is operator-only (SECURITY_SETTING_OPERATOR_ONLY): the user
+          runs `python install.py --update-policy auto` or edits the state file.
       ignore_mcp_update() -> {success, version, update, decision}
       snooze_mcp_update(hours?) -> {success, version, update, decision}
       clear_mcp_update_preferences() -> {success, version, update, decision}
@@ -19908,7 +20461,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           check before submitting.
       job_status(job_id) -> {id, label, status, result?, error?, started_at, ended_at}
         — poll a background job started by a long op run with background=True
-          (no connection needed). status is running, done, or error.
+          (no connection needed). status is running, done, or error. Never waits:
+          while Resolve is in use it answers with the last known state.
       list_jobs() -> {jobs}  — compact status of every known background job
         (no connection needed).
       get_page() -> {page}
@@ -19917,7 +20471,12 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         visit during playback has hung Resolve's main thread (Studio 19.1.3.7).
       get_keyframe_mode() -> {mode}
       set_keyframe_mode(mode) -> {success}
-      quit() -> {success}
+      quit() -> {success, exited, saved_project?}
+        Saves the open project, quits, and waits until Resolve has gone. Refuses when
+        the save fails, a render is running, or the open project is a never-saved
+        "Untitled Project" with anything in it. exited is null when this server cannot
+        see the process (a remote Resolve). Nothing is killed: an error saying Resolve
+        is still running usually means it shows a dialog.
       get_fairlight_presets() -> {presets}
       search_api(pattern, kind?, limit?, source?) -> {methods, option_types, total_matches, stub, stub_source}
         — regex over the Resolve typed stub. Each hit says whether THIS server
@@ -19953,7 +20512,7 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         (reported on 21.0.4.5: single-arg returns True, not a TypeError) and
         the preset is then named after the file, so pass name when the preset
         should be called something the filename does not say.
-      export_user_preferences_preset(name, path) -> {success}  — Resolve 21.0.4+
+      export_user_preferences_preset(name, path, overwrite?) -> {success}  — Resolve 21.0.4+
       open_control_panel(port?, open_browser?, force_restart?) -> {success, url, pid, port, status}
         — Launches the analysis control panel (src/analysis_dashboard.py) as a background process.
           Idempotent: returns the existing URL if already running. Binds
@@ -19961,6 +20520,12 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           override. The returned url carries a per-launch bearer token in its
           fragment (#token=…); the panel refuses every request without it, so
           give the user that exact URL, not a bare http://127.0.0.1:8765.
+          force_restart replaces only a panel this server started: pid, start
+          time, command line, port and token fingerprint must all match its
+          record. Any other program on the port is left running and the call
+          fails with PORT_IN_USE, naming a free port to use instead. Does not
+          hold the Resolve gate; the panel listens first and loads the project
+          afterwards.
       control_panel_status() -> {running, pid, port, url}
       connected_clients() -> {instance, networked, transport, you, clients, count}
         — Which MCP clients this server process is serving. On a networked server
@@ -19970,6 +20535,9 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           client. transport is {transport, url, loopback} — never the token.
           No connection needed.
       close_control_panel() -> {success, was_running}
+        — Ends the recorded panel only if it is still the same process (same
+          start time and command line); otherwise drops the record and leaves
+          the process running.
       save_state() -> {state_token, page, current_timeline_id, current_timecode, selected_clip_ids}
         — Captures the current Resolve UI state so it can be restored after a preview.
       restore_state(state_token, allow_during_playback?) -> {success, restored: {...}}
@@ -20034,11 +20602,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     elif action == "api_truth":
         facts = lookup_api_truth(p.get("query"))
         live_version = p.get("resolve_version")
-        if not live_version and resolve is not None:
-            try:
-                live_version = resolve.GetVersionString()
-            except Exception:
-                live_version = None
+        if not live_version:
+            live_version = (_connected_build() or (None, None))[1]
         result = {
             "verified_on": _API_TRUTH_VERIFIED_ON,
             "count": len(facts),
@@ -20064,11 +20629,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         # prose. Answers `unknown` unless a gate is recorded — see
         # utils/resolve_versions.py for why that default is the load-bearing one.
         live_version = p.get("resolve_version")
-        if not live_version and resolve is not None:
-            try:
-                live_version = resolve.GetVersionString()
-            except Exception:
-                live_version = None
+        if not live_version:
+            live_version = (_connected_build() or (None, None))[1]
         if not live_version:
             return _err(
                 "No Resolve version available",
@@ -20119,7 +20681,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             )
         environment = None
         if _setup_bool(p.get("include_environment", p.get("includeEnvironment")), True):
-            environment = _issue_report.collect_environment(resolve, VERSION)
+            environment = _issue_report.collect_environment(
+                resolve, VERSION, build=" ".join(str(part) for part in _connected_build() or ()))
         draft = _issue_report.build_issue(
             kind,
             title,
@@ -20266,7 +20829,10 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         mode = str(p.get("mode") or "").strip().lower()
         if mode not in {"prompt", "auto", "notify", "never"}:
             return _err("set_mcp_update_policy requires mode: prompt, auto, notify, or never")
-        set_update_mode(project_dir, mode, env=_setup_update_env())
+        try:
+            set_update_mode(project_dir, mode, env=_setup_update_env())
+        except _operator_settings.OperatorOnlyChange as exc:
+            return _setup_operator_refusal(exc.violations)
         return _ok(**_mcp_update_status_payload())
     elif action == "ignore_mcp_update":
         update = get_cached_update_status(project_dir, VERSION, env=_setup_update_env())
@@ -20417,8 +20983,11 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     elif action == "set_keyframe_mode":
         return {"success": bool(r.SetKeyframeMode(p["mode"]))}
     elif action == "quit":
-        r.Quit()
-        return _ok()
+        left = app_control.quit_resolve_app(r)
+        if left["success"]:
+            return left
+        return _err(left["error"], code=left["code"], category="precondition", retryable=False,
+                    remediation=left["remediation"], state={"saved_project": left.get("saved_project")})
     elif action == "get_fairlight_presets":
         missing = _requires_method(r, "GetFairlightPresets", "20.2.2")
         if missing:
@@ -20499,7 +21068,8 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         })
         if err:
             return _err(err)
-        return {"success": bool(r.ExportUserPreferencesPreset(clean["name"], clean["path"]))}
+        return {"success": _native_export(
+            p, "path", lambda staged: r.ExportUserPreferencesPreset(clean["name"], staged))}
     return _unknown(action, ["transport_status","transport_press","is_studio","get_keyboard_presets","get_current_keyboard_preset","launch","runtime_mode","get_version","search_api","describe_api","api_surface","api_truth","check_version_support","verification_stats","report_issue","job_status","list_jobs","get_execution_trace","get_execution","list_recent_executions","begin_execution","end_execution","export_execution_report","clear_executions","inspect_operation","list_lifecycle_hooks","mcp_update_status","set_mcp_update_policy","ignore_mcp_update","snooze_mcp_update","clear_mcp_update_preferences","get_page","open_page","get_keyframe_mode","set_keyframe_mode","quit","get_fairlight_presets","set_high_priority","disable_background_tasks_for_current_session","list_user_preferences_presets","save_user_preferences_preset","load_user_preferences_preset","delete_user_preferences_preset","import_user_preferences_preset","export_user_preferences_preset","open_control_panel","control_panel_status","connected_clients","close_control_panel","save_state","restore_state"])
 
 
@@ -20898,6 +21468,60 @@ def _control_panel_read_token() -> Optional[str]:
     return str(token) if token else None
 
 
+def _control_panel_token_id(token: Optional[str]) -> Optional[str]:
+    """A short, non-secret fingerprint of a launch token, safe to log or compare."""
+    from src.utils.private_state import token_fingerprint
+    return token_fingerprint(token)
+
+
+def _control_panel_is_ours(record: Dict[str, Any], pid: Optional[int], port: int) -> bool:
+    """True only when every value recorded at launch matches the live process on `port`.
+
+    Pid, port, token fingerprint, and the process's start time and command line:
+    a pid can be reused by another program, and the start time tells them apart.
+    """
+    if not record or pid is None or record.get("pid") != pid or record.get("port") != port:
+        return False
+    if not record.get("token") or record.get("token_id") != _control_panel_token_id(record.get("token")):
+        return False
+    start, command = record.get("process_start"), record.get("process_command")
+    if not start or not command:
+        return False
+    return process_identity(pid) == {"start": start, "command": command}
+
+
+def _control_panel_stranger_error(host: str, port: int, pid: Optional[int]) -> Dict[str, Any]:
+    import socket
+    suggestion = None
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as sock:
+            sock.bind((host, 0))
+            suggestion = sock.getsockname()[1]
+    except OSError:
+        pass
+    owner = f" (PID {pid})" if pid else ""
+    if _control_panel_probe(host, port)["is_dashboard"]:
+        # Our own panel from before identities were recorded, or one whose
+        # record is gone. Say so, but never end it on its own word.
+        return _err(
+            f"Port {port} is in use by what looks like an earlier control panel{owner}, but this "
+            "server has no record that proves it started that process, so it is left running.",
+            code="PORT_IN_USE", category="precondition",
+            remediation=("Ask the user to end the old panel once"
+                         + (f" (process {pid})" if pid else "")
+                         + (f", or re-call open_control_panel with port={suggestion}." if suggestion
+                            else ", or pass a different port.")),
+        )
+    return _err(
+        f"Port {port} is in use by a program this server did not start{owner}. It is left "
+        "running. Open the control panel on another port"
+        + (f", for example port={suggestion}." if suggestion else "."),
+        code="PORT_IN_USE", category="precondition",
+        remediation=(f"Re-call open_control_panel with port={suggestion}." if suggestion
+                     else "Re-call open_control_panel with a different port."),
+    )
+
+
 _CONTROL_PANEL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -20955,6 +21579,12 @@ def _control_panel_status() -> Dict[str, Any]:
             except OSError:
                 pass
         return {"running": False, "pid": None, "port": None, "url": None}
+    if not _control_panel_is_ours(state, pid, state.get("port")):
+        # The recorded URL carries the token, and another program may hold the
+        # port by now. Hand it out only for the process this server started.
+        return {"running": False, "pid": None, "port": None, "url": None,
+                "note": f"PID {pid} could not be confirmed as the control panel this server started, "
+                        "so its URL is not shown. Call open_control_panel."}
     return {
         "running": True,
         "pid": pid,
@@ -21000,16 +21630,17 @@ def _pick_dashboard_python(repo_root: str) -> Tuple[str, Optional[str]]:
     return _sys.executable, "sys.executable"
 
 
-def _control_panel_probe(host: str, port: int, timeout: float = 1.5,
-                         token: Optional[str] = None) -> Dict[str, Any]:
+def _control_panel_probe(host: str, port: int, timeout: float = 1.5) -> Dict[str, Any]:
     """Probe a port to see whether a dashboard is listening and what version.
+
+    Never sends the token: whatever listens on the port would receive it.
 
     Returns ``{"is_dashboard": bool, "version": Optional[str]}``.
 
     - ``is_dashboard`` is True when /api/boot responds with a recognizable
       dashboard payload (``success: true`` plus a project field), OR answers
-      401 with the panel's self-identifying body (a live panel whose token we
-      do not hold). This lets callers distinguish an older dashboard that
+      401 or 503 with the panel's self-identifying body (a live panel whose
+      token we do not hold, or one still loading its project). This lets callers distinguish an older dashboard that
       predates the ``mcp_version`` surface from a non-dashboard process
       squatting on the port.
     - ``version`` is the reported MCP version, or None if the dashboard
@@ -21018,13 +21649,12 @@ def _control_panel_probe(host: str, port: int, timeout: float = 1.5,
     import urllib.error
     import urllib.request
     url = f"http://{_control_panel_url_host(host)}:{port}/api/boot"
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:
-        if exc.code != 401:
+        # 401: a panel whose token we lack. 503: a panel still loading its project.
+        if exc.code not in (401, 503):
             return {"is_dashboard": False, "version": None}
         try:
             payload = json.loads(exc.read().decode("utf-8") or "{}")
@@ -21050,9 +21680,39 @@ def _control_panel_probe(host: str, port: int, timeout: float = 1.5,
     return {"is_dashboard": is_dashboard, "version": version}
 
 
+def _control_panel_reported_token_id(host: str, port: int, timeout: float = 1.5) -> Optional[str]:
+    """The fingerprint of its launch token a panel on `port` reports, or None.
+
+    Asks without a token, which a panel answers with 401 before any route runs,
+    and over a plain connection, so no proxy setting or redirect can send the
+    question elsewhere.
+    """
+    import http.client
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/api/boot")
+        payload = json.loads(conn.getresponse().read(65536).decode("utf-8"))
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+    token_id = payload.get("token_id") if isinstance(payload, dict) else None
+    return str(token_id) if token_id else None
+
+
 def _control_panel_remote_version(host: str, port: int, timeout: float = 1.5) -> Optional[str]:
     """Backwards-compat wrapper around :func:`_control_panel_probe`. None on failure."""
     return _control_panel_probe(host, port, timeout).get("version")
+
+
+def _port_accepts_connections(host: str, port: int, timeout: float = 0.5) -> bool:
+    """True when something is listening on the port, whoever it is."""
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _port_owner_pid(host: str, port: int, timeout: float = 3.0) -> Optional[int]:
@@ -21114,7 +21774,6 @@ def _port_owner_pid(host: str, port: int, timeout: float = 3.0) -> Optional[int]
 
 def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     import subprocess
-    import socket
     import time as _t
 
     host = str(p.get("host") or "127.0.0.1")
@@ -21127,52 +21786,47 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     port = int(p.get("port") or 8765)
     force_restart = _media_analysis_bool(p.get("force_restart", p.get("forceRestart")), False)
 
-    # Freshness check: probe the port directly (works whether or not THIS MCP
-    # tracks the listener in its pidfile). This unifies two scenarios:
-    #   1. Tracked stale: pidfile present, our prior MCP spawn still alive,
-    #      now running an older VERSION.
-    #   2. Untracked stale: process survived an MCP restart with
-    #      start_new_session=True; pidfile was removed but the dashboard is
-    #      still listening on the port.
-    # Both surface as `status: "stale_running"` so the caller knows to
-    # force_restart. A non-dashboard squatter on the port still falls through
-    # to a port-collision error.
-    existing = _control_panel_status()
+    # Something already listens on the port. It is ours only if every value
+    # recorded at launch (pid, start time, command line, port, token
+    # fingerprint) matches the live process. Anything else, including a panel
+    # whose launch record is gone, is a program this server did not start: it
+    # is named and left running, never signalled.
+    _control_panel_status()  # drops a record whose process has exited
+    record = _control_panel_read_state() or {}
     port_pid = _port_owner_pid(host, port)
     live_version = VERSION
+    if port_pid is None and _port_accepts_connections(host, port):
+        # The owner cannot be looked up (no lsof, as on Windows, or it timed
+        # out). Only our own recorded panel, still the same process, may stand
+        # in for it; anything else is a stranger.
+        if not _control_panel_is_ours(record, record.get("pid"), port):
+            return _control_panel_stranger_error(host, port, None)
+        port_pid = record["pid"]
 
-    if port_pid is not None and not force_restart:
-        tracked = existing if existing.get("running") else {}
-        tracked_token = _control_panel_read_token() if tracked else None
-        probe = _control_panel_probe(host, port, token=tracked_token)
-        url = tracked.get("url") or f"http://{host}:{port}"
-        if probe["is_dashboard"]:
-            remote_version = probe["version"]
-            # Compare with explicit None handling: an older dashboard that
-            # predates the mcp_version field is also stale — it can't honor
-            # newer surfaces and the caller needs to know. A panel whose token
-            # we don't hold (untracked survivor) is unusable too: nobody can
-            # log in to it, so it must be relaunched.
-            if remote_version != live_version or not tracked_token:
+    if port_pid is not None:
+        if not _control_panel_is_ours(record, port_pid, port):
+            return _control_panel_stranger_error(host, port, port_pid)
+        if not force_restart:
+            # No token on the probe: the panel answers 401 with its version
+            # before any route runs, so the probe never waits on Resolve. The
+            # identity check above already tied the recorded token to it.
+            probe = _control_panel_probe(host, port)
+            remote_version = probe["version"] if probe["is_dashboard"] else None
+            url = record.get("url") or f"http://{_control_panel_url_host(host)}:{port}"
+            if remote_version != live_version:
                 reported = remote_version or "unknown (predates the mcp_version field)"
-                why = (
-                    f"The running control panel reports version {reported} but the "
-                    f"MCP server is at {live_version}."
-                    if remote_version != live_version else
-                    "The running control panel's launch token is not on record, so "
-                    "its URL cannot be issued."
-                )
                 return {
                     "success": True,
                     "status": "stale_running",
-                    "url": url if tracked_token else None,
+                    "url": url,
                     "pid": port_pid,
                     "port": port,
                     "running_version": remote_version,
                     "live_version": live_version,
                     "remediation": (
-                        f"{why} Re-call open_control_panel with "
-                        "force_restart=true to terminate the stale process and relaunch."
+                        f"The running control panel reports version {reported} but the "
+                        f"MCP server is at {live_version}. Re-call open_control_panel with "
+                        "force_restart=true to end it and relaunch."
                     ),
                 }
             return {
@@ -21184,23 +21838,12 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
                 "running_version": remote_version,
                 "note": "Control panel already running; returning existing URL.",
             }
-        # Port held by a non-dashboard process — surface as collision.
-        return _err(
-            f"Port {port} is already in use by PID {port_pid} (not a control panel). "
-            "Re-call with force_restart=true to terminate it, or pass a different port.",
-        )
-
-    # Force-restart path: kill whatever owns the port (could be the tracked PID
-    # or an untracked stale process) before re-spawning.
-    if force_restart:
-        tracked_pid = int((existing or {}).get("pid") or 0)
-        for victim in {tracked_pid, port_pid or 0} - {0}:
-            try:
-                os.kill(victim, 15)  # SIGTERM
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
+        outcome = terminate_recorded_process(
+            port_pid, record.get("process_start"), record.get("process_command"))
+        if outcome == "not_ours":
+            return _control_panel_stranger_error(host, port, port_pid)
         for _ in range(20):
-            if _port_owner_pid(host, port) is None:
+            if _port_owner_pid(host, port) is None and not _port_accepts_connections(host, port):
                 break
             _t.sleep(0.1)
         try:
@@ -21208,15 +21851,22 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
         except OSError:
             pass
 
-    # Safety net: if force_restart couldn't free the port (e.g. PID owned by
-    # another user, SIGTERM ignored), bail rather than spawning a child that
-    # will crash silently with "Address already in use".
+    # Safety net: if the port is still held (SIGTERM ignored, or a program took
+    # it meanwhile), bail rather than spawning a child that will crash silently
+    # with "Address already in use".
     port_pid = _port_owner_pid(host, port)
     if port_pid is not None:
-        return _err(
-            f"Port {port} is still in use by PID {port_pid} after force_restart. "
-            "Pass a different port or kill the process manually.",
-        )
+        if _control_panel_is_ours(record, port_pid, port):
+            return _err(
+                f"Port {port} is still held by the previous control panel (PID {port_pid}) "
+                "after it was asked to stop. Retry in a moment, or pass a different port.",
+                code="PORT_IN_USE", category="precondition",
+            )
+        return _control_panel_stranger_error(host, port, port_pid)
+    if _port_accepts_connections(host, port):
+        # Owner unknown but the port is taken. Launching would look like a
+        # success: the wait below connects to whoever is already there.
+        return _control_panel_stranger_error(host, port, None)
     project_name = p.get("project_name") or "Dashboard Analysis"
     project_id = p.get("project_id") or "dashboard"
     analysis_root = p.get("analysis_root") or os.path.expanduser("~/Documents/davinci-resolve-mcp-analysis")
@@ -21250,7 +21900,10 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     log_path = os.path.join(os.path.expanduser("~/Documents/davinci-resolve-mcp-analysis"), ".control_panel.log")
     try:
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        log_handle = open(log_path, "a", encoding="utf-8")
+        # 0600 also repairs a log an earlier release left readable by others,
+        # which holds the tokens of the panels it started.
+        from src.utils.private_state import open_private_log
+        log_handle = open_private_log(log_path)
     except OSError:
         log_handle = subprocess.DEVNULL
 
@@ -21276,26 +21929,30 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     # failures, etc. would otherwise leave us reporting "launched" while the
     # child has already died. Poll until the child is serving or we time out.
     serving = False
-    for _ in range(40):  # ~4 seconds total
+    deadline = _t.monotonic() + 10
+    for _ in range(40):  # ~4 seconds, longer only if something on the port stalls
         rc = proc.poll()
         if rc is not None:
             # Child already exited — capture the tail of the log for diagnostics.
             tail = ""
             try:
-                with open(log_path, "r", encoding="utf-8") as handle:
-                    tail = handle.read()[-800:]
+                with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+                    # Earlier releases wrote launch tokens into this log.
+                    tail = re.sub(r"#token=[\w-]+", "#token=[hidden]", handle.read())[-800:]
             except OSError:
                 pass
             return _err(
                 f"Control panel child exited (rc={rc}) before serving. "
                 f"Log tail: {tail.strip()!r}",
             )
-        try:
-            with socket.create_connection((host, port), timeout=0.25):
-                serving = True
-                break
-        except OSError:
-            pass
+        # Accepting a connection is not enough: another program may have taken the
+        # port since it was checked. Only our child knows this launch's token, so
+        # only it can report the fingerprint. Until then the URL goes nowhere.
+        if _control_panel_reported_token_id(host, port) == _control_panel_token_id(panel_token):
+            serving = True
+            break
+        if _t.monotonic() >= deadline:
+            break
         _t.sleep(0.1)
     if not serving:
         try:
@@ -21303,7 +21960,7 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
         except OSError:
             pass
         return _err(
-            f"Control panel did not start accepting connections within 4s "
+            f"Control panel did not start answering on port {port} "
             f"(pid {proc.pid}). Check {log_path} for details.",
         )
 
@@ -21311,12 +21968,18 @@ def _open_control_panel(p: Dict[str, Any]) -> Dict[str, Any]:
     # URL fragment — browsers never send fragments, so it stays out of every
     # request line and log.
     url = f"http://{_control_panel_url_host(host)}:{port}/#token={panel_token}"
+    # Read once the child is serving: by then any interpreter re-exec is done,
+    # so the command line is the one a later restart or close will see.
+    identity = process_identity(proc.pid) or {}
     state = {
         "pid": proc.pid,
         "port": port,
         "host": host,
         "url": url,
         "token": panel_token,
+        "token_id": _control_panel_token_id(panel_token),
+        "process_start": identity.get("start"),
+        "process_command": identity.get("command"),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "project_name": project_name,
         "project_id": project_id,
@@ -21373,6 +22036,10 @@ def _resolve_save_state() -> Dict[str, Any]:
     }
     if proj is not None:
         try:
+            state["project_id"], state["project_name"] = proj.GetUniqueId(), proj.GetName()
+        except Exception:
+            pass
+        try:
             tl = proj.GetCurrentTimeline()
         except Exception:
             tl = None
@@ -21413,6 +22080,12 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
     r = get_resolve()
     if r is None:
         return _err("Not connected to DaVinci Resolve.")
+    # A page, timeline and selection saved in one project mean nothing in another.
+    if state.get("project_id") and not project_switch.is_open(r.GetProjectManager(), state["project_id"]):
+        return _err(
+            f"The saved state belongs to {state.get('project_name')!r}, which is not the open project. "
+            "Nothing was restored.", code="STATE_OF_ANOTHER_PROJECT", category="precondition",
+            remediation=f"Load {state.get('project_name')!r} with project_manager load, then restore again.")
     # This is the call that timed out during playback after a Color-page
     # visit, and left every later scripting call hung (Studio 19.1.3.7). It
     # switches the page and then seeks, so it refuses while the transport runs.
@@ -21420,7 +22093,7 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
         current_page = r.GetCurrentPage()
     except Exception:
         current_page = None
-    if state.get("page") and current_page != state.get("page"):
+    if (state.get("page") and current_page != state.get("page")) or state.get("current_timecode"):
         refused = _playback_refusal(p, "restore_state", resolve=r)
         if refused:
             return refused
@@ -21461,6 +22134,10 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
                             moved = bool(tl.SetCurrentTimecode(state["current_timecode"]))
                         except Exception as exc:
                             moved, restored["current_timecode_error"] = False, str(exc)
+                        now_at = tl.GetCurrentTimecode() if moved else None
+                        if now_at and now_at != state["current_timecode"]:
+                            moved = False
+                            restored["current_timecode_error"] = f"the playhead is at {now_at}"
                         if moved:
                             restored["current_timecode"] = state["current_timecode"]
                         else:
@@ -21470,6 +22147,9 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
                                 "returned False; the playhead is elsewhere",
                             )
                     break
+            else:
+                restored["current_timeline_error"] = (
+                    f"timeline {state.get('current_timeline_name')!r} is no longer in the project")
         except Exception as exc:
             restored["timeline_error"] = str(exc)
 
@@ -21497,10 +22177,13 @@ def _resolve_restore_state(p: Dict[str, Any]) -> Dict[str, Any]:
                                    "never opened)")
                             )
                         break  # SetSelectedClip is singular; pick the first
+                else:
+                    restored["selection_error"] = "the selected clips are no longer in the media pool"
         except Exception as exc:
             restored["selection_error"] = str(exc)
 
-    return {"success": True, "state_token": token, "restored": restored}
+    failed = [key for key in restored if key.endswith("_error")]
+    return {"success": not failed, "state_token": token, "restored": restored}
 
 
 def _close_control_panel() -> Dict[str, Any]:
@@ -21514,10 +22197,19 @@ def _close_control_panel() -> Dict[str, Any]:
         except OSError:
             pass
         return {"success": True, "was_running": False, "note": "Stale pidfile cleaned up."}
-    try:
-        os.kill(pid, 15)  # SIGTERM
-    except (ProcessLookupError, PermissionError, OSError) as exc:
-        return _err(f"Failed to terminate control panel (pid {pid}): {exc}")
+    outcome = terminate_recorded_process(pid, state.get("process_start"), state.get("process_command"))
+    if outcome != "terminated":
+        try:
+            os.remove(_control_panel_pidfile())
+        except OSError:
+            pass
+        if outcome == "gone":
+            return {"success": True, "was_running": False, "note": "Stale pidfile cleaned up."}
+        return {
+            "success": True, "was_running": False,
+            "note": (f"PID {pid} is no longer the control panel this server started, so it was "
+                     "left running. The stale record was removed."),
+        }
     # Best-effort: give it a moment to die, then remove pidfile
     import time as _t
     for _ in range(10):
@@ -21546,7 +22238,7 @@ def layout_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
       save(name) -> {success}
       load(name) -> {success}
       update(name) -> {success}
-      export(name, path) -> {success}
+      export(name, path, overwrite?) -> {success}
       import_preset(path, name?) -> {success}
       delete(name) -> {success}
     """
@@ -21575,7 +22267,7 @@ def layout_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         })
         if err:
             return _err(err)
-        return {"success": bool(r.ExportLayoutPreset(p["name"], p["path"]))}
+        return {"success": _native_export(p, "path", lambda staged: r.ExportLayoutPreset(p["name"], staged))}
     elif action == "import_preset":
         if "name" in p:
             return {"success": bool(r.ImportLayoutPreset(p["path"], p["name"]))}
@@ -21597,9 +22289,9 @@ def render_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
 
     Actions:
       import_render(path) -> {success}
-      export_render(name, path) -> {success, file}
+      export_render(name, path, overwrite?) -> {success, file}
       import_burnin(path) -> {success}
-      export_burnin(name, path) -> {success, file}
+      export_burnin(name, path, overwrite?) -> {success, file}
         Resolve treats an export `path` as a FOLDER: it creates it and writes
         `<name>.xml` inside (a path ending in .xml becomes a folder of that
         name). On success `file` is that .xml, the path to give import_render /
@@ -21617,15 +22309,11 @@ def render_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
     if action == "import_render":
         return {"success": bool(r.ImportRenderPreset(p["path"]))}
     elif action == "export_render":
-        if not r.ExportRenderPreset(p["name"], p["path"]):
-            return {"success": False}
-        return {"success": True, "file": _preset_export_file(p["path"], p["name"])}
+        return _native_preset_export(p, lambda name, folder: r.ExportRenderPreset(name, folder))
     elif action == "import_burnin":
         return {"success": bool(r.ImportBurnInPreset(p["path"]))}
     elif action == "export_burnin":
-        if not r.ExportBurnInPreset(p["name"], p["path"]):
-            return {"success": False}
-        return {"success": True, "file": _preset_export_file(p["path"], p["name"])}
+        return _native_preset_export(p, lambda name, folder: r.ExportBurnInPreset(name, folder))
     elif action == "list_burnin":
         missing = _requires_method(r, "GetBurnInPresetList", "21.0.4")
         if missing:
@@ -21755,11 +22443,6 @@ def _project_path_guard(path: Any, *, field: str = "path", require_temp_path: bo
     if require_temp_path and not _render_temp_path_ok(path):
         return _err(f"{field} must be under the system temp directory unless require_temp_path=False")
     return None
-
-
-def _project_path_parent(path: str) -> str:
-    parent = os.path.dirname(os.path.abspath(path))
-    return parent or os.getcwd()
 
 
 def _project_object_summary(project) -> Optional[Dict[str, Any]]:
@@ -21997,8 +22680,43 @@ def _safe_project_create(pm, resolve_obj, p: Dict[str, Any]) -> Dict[str, Any]:
             return _err("ProjectManager.CreateProject media_location_path requires DaVinci Resolve 20.2.2+")
     if _coerce_bool(p.get("dry_run")):
         return _ok(would_create=True, name=name, media_location_path=media_location_path)
-    project = pm.CreateProject(name, media_location_path) if media_location_path else pm.CreateProject(name)
-    return _ok(project=_project_object_summary(project), name=project.GetName()) if project else _err(f"Failed to create '{name}'")
+    made = _create_project(pm, name, media_location_path)
+    if not made.ok:
+        return _switch_refused(made)
+    return _ok(project=_project_object_summary(made.project), name=made.name, **made.note())
+
+
+def _create_project(pm, name: str, media_location_path: Optional[str] = None):
+    """CreateProject, which also opens the new project. Saves the outgoing one first."""
+    args = (name, media_location_path) if media_location_path else (name,)
+    return project_switch.switch_project(pm, lambda: pm.CreateProject(*args), f"create {name!r}", name=name)
+
+
+def _load_project(pm, name: str):
+    """LoadProject. Saves the outgoing project first."""
+    return project_switch.switch_project(pm, lambda: pm.LoadProject(name), f"load {name!r}", name=name)
+
+
+def _project_added(result) -> Dict[str, Any]:
+    """Reply for an import or restore: which project is open now is part of the answer."""
+    return _ok(open_project=result.name, **result.note()) if result.ok else _switch_refused(result)
+
+
+def _import_project(pm, path: str, name: Optional[str]) -> Dict[str, Any]:
+    return _project_added(project_switch.add_project(
+        pm, lambda: pm.ImportProject(path, name), f"import {path!r}"))
+
+
+def _restore_project(pm, path: str, name: Optional[str]) -> Dict[str, Any]:
+    return _project_added(project_switch.add_project(
+        pm, lambda: pm.RestoreProject(path, name), f"restore {path!r}"))
+
+
+def _set_current_database(pm, db_info: Any) -> Dict[str, Any]:
+    if not isinstance(db_info, dict):
+        return _err("db_info must include DbType and DbName", category="invalid_input")
+    switched = project_switch.switch_database(pm, db_info)
+    return _ok(**switched.note()) if switched.ok else _switch_refused(switched)
 
 
 def _safe_project_export(pm, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22010,11 +22728,11 @@ def _safe_project_export(pm, p: Dict[str, Any]) -> Dict[str, Any]:
     path_err = _project_path_guard(path, require_temp_path=_coerce_bool(p.get("require_temp_path"), True))
     if path_err:
         return path_err
-    os.makedirs(_project_path_parent(path), exist_ok=True)
     with_stills = _coerce_bool(p.get("with_stills_and_luts"), False)
     if _coerce_bool(p.get("dry_run")):
+        _confine_planned_file(p, "path")
         return _ok(would_export=True, name=name, path=path, with_stills_and_luts=with_stills)
-    return {"success": bool(pm.ExportProject(name, path, with_stills))}
+    return {"success": _native_export(p, "path", lambda staged: pm.ExportProject(name, staged, with_stills))}
 
 
 def _safe_project_import(pm, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22030,7 +22748,7 @@ def _safe_project_import(pm, p: Dict[str, Any]) -> Dict[str, Any]:
         return invalid
     if _coerce_bool(p.get("dry_run")):
         return _ok(would_import=True, path=path, name=name)
-    return {"success": bool(pm.ImportProject(path, name))}
+    return _import_project(pm, path, name)
 
 
 def _safe_project_archive(pm, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22054,7 +22772,7 @@ def _safe_project_archive(pm, p: Dict[str, Any]) -> Dict[str, Any]:
         refused = archive_guard.crash_refusal("project_manager", "safe_project_archive", flags)
         if refused:
             return refused
-    os.makedirs(_project_path_parent(path), exist_ok=True)
+    path = _confine_planned_file(p, "path")
     if _coerce_bool(p.get("dry_run")):
         return _ok(
             would_archive=True,
@@ -22064,6 +22782,8 @@ def _safe_project_archive(pm, p: Dict[str, Any]) -> Dict[str, Any]:
             render_cache=render_cache,
             proxy_media=proxy_media,
         )
+    # Not staged: an archive can hold all of the project's media.
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     native = pm.ArchiveProject(name, path, src_media, render_cache, proxy_media)
     return archive_guard.outcome(native, flags, name=name, path=path)
 
@@ -22081,7 +22801,7 @@ def _safe_project_restore(pm, p: Dict[str, Any]) -> Dict[str, Any]:
         return invalid
     if _coerce_bool(p.get("dry_run")):
         return _ok(would_restore=True, path=path, name=name)
-    return {"success": bool(pm.RestoreProject(path, name))}
+    return _restore_project(pm, path, name)
 
 
 def _safe_project_delete(pm, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22091,24 +22811,14 @@ def _safe_project_delete(pm, p: Dict[str, Any]) -> Dict[str, Any]:
         return invalid
     if _coerce_bool(p.get("dry_run")):
         return _ok(would_delete=True, name=name)
-    current = pm.GetCurrentProject()
-    # Route through delete_project_safely: DeleteProject silently returns False
-    # when the target is/was current and is flaky on the first attempt (#19).
-    from src.utils.project_cleanup import delete_project_safely
-    current_name = current.GetName() if current and _has_method(current, "GetName") else None
-    if current_name == name:
-        if not _coerce_bool(p.get("close_current")):
-            return _err("Refusing to delete the currently open project; pass close_current=True")
-        saved = bool(pm.SaveProject()) if _coerce_bool(p.get("save_current"), True) else None
-        closed = bool(pm.CloseProject(current))
-        if not closed:
-            return _err(f"Failed to close current project '{name}' before delete")
-        deleted = delete_project_safely(pm, name)
-        result = {"success": bool(deleted.get("success")), "delete_detail": deleted}
-        if saved is False:
-            result["warning"] = "SaveProject returned False before close; unsaved changes may have been discarded"
-        return result
-    deleted = delete_project_safely(pm, name)
+    return _delete_project(pm, name, p, save=_coerce_bool(p.get("save_current"), True))
+
+
+def _delete_project(pm, name: str, p: Dict[str, Any], *, save: bool = True) -> Dict[str, Any]:
+    deleted = project_switch.delete_project(
+        pm, name, close_current=_coerce_bool(p.get("close_current")), save=save)
+    if deleted.get("refused"):
+        return _switch_refused(deleted["refused"])
     return {"success": bool(deleted.get("success")), "delete_detail": deleted}
 
 
@@ -22150,9 +22860,10 @@ def _safe_set_current_database(pm, p: Dict[str, Any]) -> Dict[str, Any]:
             current=current,
             target=_ser(db_info),
             requires_allow_switch=True,
-            note="SetCurrentDatabase closes any open project; pass allow_switch=True and dry_run=False to execute.",
+            note=("SetCurrentDatabase closes any open project, which is saved first; "
+                  "pass allow_switch=True and dry_run=False to execute."),
         )
-    return {"success": bool(pm.SetCurrentDatabase(db_info))}
+    return _set_current_database(pm, db_info)
 
 
 def _preset_lifecycle_probe(resolve_obj, project, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -22251,7 +22962,18 @@ class _SpecLiveExecutor:
         self._r = r
         self._pm = pm
         self._spec = spec
-        self._proj = pm.GetCurrentProject()
+        try:
+            self._proj = pm.GetCurrentProject()
+        except Exception as exc:
+            raise _project_spec.SpecError(f"The open project could not be read ({exc!r}). Nothing was changed.")
+        self._uid: Optional[str] = None  # set once the spec's own project is open
+
+    def _require_project(self) -> None:
+        """Every write goes to the open project, so check it is still the spec's one."""
+        if not project_switch.is_open(self._pm, self._uid):
+            raise _project_spec.SpecError(
+                f"{self._spec.project!r} is no longer the open project, so nothing more was written. "
+                "Open it again and re-run apply_spec: it continues where it stopped.")
 
     def _media_pool_bin_paths(self) -> List[str]:
         if not self._proj or not getattr(self._spec, "bins", None):
@@ -22336,26 +23058,29 @@ class _SpecLiveExecutor:
         }
 
     def ensure_project(self, name: str) -> bool:
-        if self._proj and self._proj.GetName() == name:
+        now = project_switch.read_open_project(self._pm)
+        if now.state == "open" and now.name == name:
+            self._proj, self._uid = now.project, now.uid
             return True
-        projects = list(self._pm.GetProjectListInCurrentFolder() or [])
-        proj = self._pm.LoadProject(name) if name in projects else self._pm.CreateProject(name)
-        if proj:
-            self._proj = proj
-            return True
-        return False
+        projects = self._pm.GetProjectListInCurrentFolder()
+        if projects is None:
+            raise _project_spec.SpecError(
+                f"Resolve did not list its projects, so it is not known whether {name!r} exists. Nothing was changed.")
+        opened = _load_project(self._pm, name) if name in projects else _create_project(self._pm, name)
+        if not opened.ok:
+            raise _project_spec.SpecError(opened.text, state={"code": opened.code})
+        self._proj, self._uid = opened.project, opened.uid
+        return True
 
     def set_project_setting(self, key: str, value: Any) -> bool:
-        if not self._proj:
-            return False
+        self._require_project()
         try:
             return bool(self._proj.SetSetting(key, str(value)))
         except Exception:
             return False
 
     def ensure_bin(self, path: str) -> bool:
-        if not self._proj:
-            return False
+        self._require_project()
         try:
             mp = self._proj.GetMediaPool()
         except Exception:
@@ -22366,8 +23091,7 @@ class _SpecLiveExecutor:
         return err is None
 
     def ensure_timeline(self, name: str, fps: Optional[float]) -> bool:
-        if not self._proj:
-            return False
+        self._require_project()
         tl = _find_project_timeline(self._proj, name)
         if tl is None:
             mp = self._proj.GetMediaPool()
@@ -22390,7 +23114,8 @@ class _SpecLiveExecutor:
         return True
 
     def set_timeline_setting(self, tl_name: str, key: str, value: Any) -> bool:
-        tl = _find_project_timeline(self._proj, tl_name) if self._proj else None
+        self._require_project()
+        tl = _find_project_timeline(self._proj, tl_name)
         if tl is None:
             return False
         try:
@@ -22399,7 +23124,8 @@ class _SpecLiveExecutor:
             return False
 
     def add_marker(self, tl_name: str, marker: Dict[str, Any]) -> bool:
-        tl = _find_project_timeline(self._proj, tl_name) if self._proj else None
+        self._require_project()
+        tl = _find_project_timeline(self._proj, tl_name)
         if tl is None:
             return False
         try:
@@ -22489,7 +23215,10 @@ def _spec_action(r, pm, action: str, p: Dict[str, Any], *, allow_hooks: bool = F
     except _project_spec.SpecError as exc:
         return _err(str(exc), code="SPEC_INVALID", category="invalid_input", state=exc.state)
 
-    executor = _SpecLiveExecutor(r, pm, spec)
+    try:
+        executor = _SpecLiveExecutor(r, pm, spec)
+    except _project_spec.SpecError as exc:
+        return _err(str(exc), code="OPEN_PROJECT_UNKNOWN", category="resolve_api_failed")
     if action == "diff_to_spec":
         return _ok(project=spec.project, **_project_spec.plan_spec(spec, executor.live_state()))
     if action == "plan_spec":
@@ -22737,28 +23466,36 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         fields are probe_timeline_structure's, unchanged: start/end
         are TimelineItem GetStart/GetEnd record frames; source_start/source_end
         are file-relative frames at source_fps, source_end exclusive.
-      create(name, media_location_path?) -> {success, name}
-      load(name) -> {success}
+      create(name, media_location_path?) -> {success, name, saved_project?}
+      load(name) -> {success, saved_project?}
+        LEAVING THE OPEN PROJECT SAVES IT. create, load, close, import_project,
+        restore, delete with close_current, apply_spec for another project and a
+        database switch all save the open project first (saved_project names it)
+        and then read back which project is open. They refuse, changing nothing,
+        when the save fails, a render is running, the open project cannot be read,
+        or it is a never-saved "Untitled Project" with anything in it: save that
+        one under a name in Resolve first. There is no flag to discard it.
       save() -> {success}
-      close(stop_render?) -> {success}
+      close(stop_render?) -> {success, saved_project?}
         Refuses while a render is in progress — closing mid-render orphans the
         render and wedges Resolve's pipeline until restart (stuck
         IsRenderingInProgress, 0% jobs, refused Quit). stop_render=true stops
         the render, waits for the flag to clear, then closes.
       delete(name, close_current?) -> {success}
-      import_project(path, name?) -> {success}
-      export_project(name, path, with_stills_and_luts?) -> {success}
-      archive(name, path, src_media?, render_cache?, proxy_media?) -> {success}
-      restore(path, name?) -> {success}
+      import_project(path, name?) -> {success, open_project}
+      export_project(name, path, with_stills_and_luts?, overwrite?) -> {success}
+      archive(name, path, src_media?, render_cache?, proxy_media?, overwrite?) -> {success}
+      restore(path, name?) -> {success, open_project}
       project_capabilities() -> {capabilities}
       probe_project_lifecycle() -> {project_manager, ...}
       probe_project_settings(keys?, try_write?) -> {snapshot, candidate_settings}
       safe_project_create(name, media_location_path?, dry_run?) -> {success}
-      safe_project_export(name, path, with_stills_and_luts?, dry_run?) -> {success}
+      safe_project_export(name, path, with_stills_and_luts?, overwrite?, dry_run?) -> {success}
       safe_project_import(path, name, dry_run?) -> {success}
-      safe_project_archive(name, path, src_media=false, render_cache=false, proxy_media=false, dry_run?) -> {success}
+      safe_project_archive(name, path, src_media=false, render_cache=false, proxy_media=false, overwrite?, dry_run?) -> {success}
       safe_project_restore(path, name, dry_run?) -> {success}
-      safe_project_delete(name, close_current?, dry_run?) -> {success}
+      safe_project_delete(name, close_current?, save_current?, dry_run?) -> {success}
+        save_current=false closes the open project without saving it.
       safe_set_project_settings(settings, restore?, dry_run?) -> {success}
       project_settings_snapshot(name?) -> {project, settings, presets, ...}
       database_capabilities() -> {methods, current, databases}
@@ -22772,7 +23509,11 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         timelines:[{name,fps?,settings?,markers?}], hooks?}.
       plan_spec(spec_path|spec) -> {dry_run, actions, diff, change_count} — same as apply with dry_run.
       apply_spec(spec_path|spec, dry_run?, continue_on_error?) -> {success, applied, failures, hooks_not_run?}
-        Reconcile the project toward the spec (idempotent: re-runs are no-ops). Color/HDR
+        Reconcile the project toward the spec (idempotent: re-runs are no-ops). Opens or
+        creates the spec's project first (see load), compares the spec with that project,
+        and stops if another project is opened meanwhile, also with continue_on_error.
+        Previewing a spec whose project is not open returns a note: every setting is
+        listed, because its real values cannot be read. Color/HDR
         settings are applied in dependency order; markers only added if absent. Spec hooks
         never run from an MCP call: run_hooks=true is refused (SPEC_HOOKS_NOT_RUN), and a
         spec's hooks come back in hooks_not_run. Run them yourself, or use
@@ -22844,66 +23585,34 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             version = r.GetVersion() or [0]
             if version[0] < 20 or (version[0] == 20 and len(version) > 2 and (version[1], version[2]) < (2, 2)):
                 return _err("ProjectManager.CreateProject media_location_path requires DaVinci Resolve 20.2.2+")
-        proj = pm.CreateProject(p["name"], media_location_path) if media_location_path else pm.CreateProject(p["name"])
-        return _ok(name=proj.GetName()) if proj else _err(f"Failed to create '{p['name']}'")
+        made = _create_project(pm, p["name"], media_location_path)
+        return _ok(name=made.name, **made.note()) if made.ok else _switch_refused(made)
     elif action == "load":
         if not p.get("name"):
             return _err("load requires name")
-        proj = pm.LoadProject(p["name"])
-        return _ok() if proj else _err(f"Failed to load '{p['name']}'")
+        loaded = _load_project(pm, p["name"])
+        return _ok(**loaded.note()) if loaded.ok else _switch_refused(loaded)
     elif action == "save":
-        return {"success": bool(pm.SaveProject())}
+        return _save_current_project(pm)
     elif action == "close":
-        proj = pm.GetCurrentProject()
-        if not proj:
-            return _err("No project open")
         # Closing mid-render orphans the render and wedges Resolve's pipeline
-        # (api_truth IsRenderingInProgress entry, measured live). Refuse by
+        # (api_truth IsRenderingInProgress entry, measured live). Refused by
         # default; stop_render=true stops the render and waits before closing.
-        try:
-            rendering = bool(proj.IsRenderingInProgress())
-        except Exception:
-            rendering = False
-        if rendering:
-            if not _coerce_bool(p.get("stop_render")):
-                return _err(
-                    "A render is in progress on this project. Closing now would "
-                    "orphan the render and wedge Resolve's render pipeline — the "
-                    "stuck IsRenderingInProgress flag blocks every later render "
-                    "and refuses Quit until Resolve is restarted.",
-                    category="invalid_input",
-                    remediation=(
-                        "Wait for the render (poll render.get_job_status), or pass "
-                        "stop_render=true to stop it and close once the flag clears."
-                    ),
-                )
-            from src.utils.project_cleanup import stop_render_before_close
-            render_state = stop_render_before_close(proj)
-            if not render_state.get("safe"):
-                return _err(render_state["detail"], category="api_error")
-        return {"success": bool(pm.CloseProject(proj))}
+        closed = project_switch.close_open_project(pm, stop_render=_coerce_bool(p.get("stop_render")))
+        if closed.ok:
+            return _ok(**closed.note())
+        if closed.code == "RENDER_IN_PROGRESS" and not _coerce_bool(p.get("stop_render")):
+            closed.remediation = ("Wait for the render (poll render.get_job_status), or pass "
+                                  "stop_render=true to stop it and close once the flag clears.")
+        return _switch_refused(closed)
     elif action == "delete":
         if not p.get("name"):
             return _err("delete requires name")
-        # Refuse the open project unless the caller says so, as
-        # safe_project_delete does. delete_project_safely closes and deletes the
-        # current project without asking — the call that loses a project someone
-        # is working in. If the current project cannot be read, DeleteProject on
-        # an open project fails anyway (the session holds its lock).
-        try:
-            _open = pm.GetCurrentProject()
-            _open_name = _open.GetName() if _open else None
-        except Exception:
-            _open_name = None
-        if _open_name == p["name"] and not _coerce_bool(p.get("close_current")):
-            return _err("Refusing to delete the currently open project; pass close_current=True")
-        from src.utils.project_cleanup import delete_project_safely
-        deleted = delete_project_safely(pm, p["name"])
-        return {"success": bool(deleted.get("success")), "delete_detail": deleted}
+        return _delete_project(pm, p["name"], p)
     elif action == "import_project":
         if not p.get("path"):
             return _err("import_project requires path")
-        return {"success": bool(pm.ImportProject(p["path"], p.get("name")))}
+        return _import_project(pm, p["path"], p.get("name"))
     elif action == "export_project":
         err, _clean = _validate_params(p, {
             "name": {"type": str, "required": True, "non_empty": True},
@@ -22911,7 +23620,9 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         })
         if err:
             return _err(err)
-        return {"success": bool(pm.ExportProject(p["name"], p["path"], _coerce_bool(p.get("with_stills_and_luts"), True)))}
+        with_stills = _coerce_bool(p.get("with_stills_and_luts"), True)
+        return {"success": _native_export(
+            p, "path", lambda staged: pm.ExportProject(p["name"], staged, with_stills))}
     elif action == "archive":
         err, _clean = _validate_params(p, {
             "name": {"type": str, "required": True, "non_empty": True},
@@ -22928,13 +23639,15 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
             refused = archive_guard.crash_refusal("project_manager", "archive", flags)
             if refused:
                 return refused
-        native = pm.ArchiveProject(p["name"], p["path"], flags["src_media"],
+        archive_path = _confine_planned_file(p, "path")
+        os.makedirs(os.path.dirname(archive_path), exist_ok=True)
+        native = pm.ArchiveProject(p["name"], archive_path, flags["src_media"],
                                    flags["render_cache"], flags["proxy_media"])
         return archive_guard.outcome(native, flags, name=p["name"], path=p["path"])
     elif action == "restore":
         if not p.get("path"):
             return _err("restore requires path")
-        return {"success": bool(pm.RestoreProject(p["path"], p.get("name")))}
+        return _restore_project(pm, p["path"], p.get("name"))
     return _unknown(action, ["list","list_attributes","get_current","snapshot","create","load","save","close","delete","import_project","export_project","archive","restore","lint","diff_to_spec","plan_spec","apply_spec", *_PROJECT_KERNEL_ACTIONS])
 
 
@@ -22967,16 +23680,22 @@ def _pm_folders_delete(p, pm):
     return {"success": bool(pm.DeleteFolder(p["name"]))}
 
 
+def _folder_changed(result) -> Dict[str, Any]:
+    if result.code == "FOLDER_NOT_CHANGED":
+        return {"success": False}
+    return {"success": True} if result.ok else _switch_refused(result)
+
+
 def _pm_folders_open(p, pm):
-    return {"success": bool(pm.OpenFolder(p["name"]))}
+    return _folder_changed(project_switch.change_folder(pm, lambda: pm.OpenFolder(p["name"])))
 
 
 def _pm_folders_goto_root(p, pm):
-    return {"success": bool(pm.GotoRootFolder())}
+    return _folder_changed(project_switch.change_folder(pm, lambda: pm.GotoRootFolder()))
 
 
 def _pm_folders_goto_parent(p, pm):
-    return {"success": bool(pm.GotoParentFolder())}
+    return _folder_changed(project_switch.change_folder(pm, lambda: pm.GotoParentFolder()))
 
 
 _PROJECT_MANAGER_FOLDERS_ACTIONS = ActionTable("project_manager_folders", (
@@ -23014,6 +23733,9 @@ def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None
 def project_manager_cloud(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Cloud project operations (requires DaVinci Resolve cloud infrastructure).
 
+    Each one saves the open project first, and refuses when it cannot be saved or is
+    rendering (see project_manager load).
+
     Actions:
       create(settings) -> {success}  — settings: {CLOUD_SETTING_PROJECT_NAME, ...}
       load(settings) -> {success}
@@ -23032,16 +23754,23 @@ def project_manager_cloud(action: str, params: Optional[Dict[str, Any]] = None) 
     settings, ignored = _normalize_cloud_settings(p.get("settings"), r)
 
     if action == "create":
-        proj = pm.CreateCloudProject(settings)
-        return _ok(name=proj.GetName(), ignored_settings=ignored) if proj else _err("Failed to create cloud project")
+        done = project_switch.switch_project(
+            pm, lambda: pm.CreateCloudProject(settings), "create the cloud project")
     elif action == "load":
-        proj = pm.LoadCloudProject(settings)
-        return _ok(name=proj.GetName(), ignored_settings=ignored) if proj else _err("Failed to load cloud project")
+        done = project_switch.switch_project(
+            pm, lambda: pm.LoadCloudProject(settings), "load the cloud project")
     elif action == "import_project":
-        return {"success": bool(pm.ImportCloudProject(p["path"], settings)), "ignored_settings": ignored}
+        done = project_switch.add_project(
+            pm, lambda: pm.ImportCloudProject(p["path"], settings), "import the cloud project")
     elif action == "restore":
-        return {"success": bool(pm.RestoreCloudProject(p["folder_path"], settings)), "ignored_settings": ignored}
-    return _unknown(action, ["create","load","import_project","restore"])
+        done = project_switch.add_project(
+            pm, lambda: pm.RestoreCloudProject(p["folder_path"], settings), "restore the cloud project")
+    else:
+        return _unknown(action, ["create","load","import_project","restore"])
+    if not done.ok:
+        return _switch_refused(done, ignored_settings=ignored)
+    named = "name" if action in ("create", "load") else "open_project"
+    return _ok(**{named: done.name}, ignored_settings=ignored, **done.note())
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -23057,7 +23786,8 @@ def project_manager_database(action: str, params: Optional[Dict[str, Any]] = Non
     Actions:
       get_current() -> {db_type, db_name}
       list() -> {databases}
-      set_current(db_info) -> {success}  — db_info: {DbType, DbName}
+      set_current(db_info) -> {success}  — db_info: {DbType, DbName}. Closes the open
+        project, which is saved first (see project_manager load).
     """
     p = _params(params)
     r = get_resolve()
@@ -23073,7 +23803,7 @@ def project_manager_database(action: str, params: Optional[Dict[str, Any]] = Non
     elif action == "list":
         return {"databases": pm.GetDatabaseList()}
     elif action == "set_current":
-        return {"success": bool(pm.SetCurrentDatabase(p["db_info"]))}
+        return _set_current_database(pm, p["db_info"])
     return _unknown(action, ["get_current","list","set_current"])
 
 
@@ -23131,7 +23861,7 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
       set_preset(name) -> {success}
       refresh_luts() -> {success}
       get_gallery() -> {available}
-      export_frame_as_still(path) -> {success}
+      export_frame_as_still(path, overwrite?) -> {success}
       project_summary(include_clips?, clip_limit?) -> {project, current_page, timeline_count, current_timeline, media_pool}
         Live structural readout — what's in this project right now (no analysis needed).
       load_burnin_preset(name) -> {success}
@@ -23198,7 +23928,7 @@ def project_settings(action: str, params: Optional[Dict[str, Any]] = None) -> Di
         })
         if err:
             return _err(err)
-        return {"success": bool(proj.ExportCurrentFrameAsStill(clean["path"]))}
+        return {"success": _native_export(p, "path", proj.ExportCurrentFrameAsStill)}
     elif action == "project_summary":
         return _project_summary(
             proj,
@@ -23630,38 +24360,20 @@ def _render_settings_warnings(settings: Dict[str, Any], version_major: Optional[
     return warnings
 
 
-#: RenderSettings keys typed `bool` in the 21.1 stub that are COERCED rather than
-#: required to be a JSON boolean: an MCP client that sends "false" means false,
-#: and forwarding the string would hand Resolve a truthy value. Only keys added
-#: alongside this helper are listed; the older bool keys keep their strict check.
+#: The key `validate_render_settings` coerces; it wants real booleans for the older
+#: ones. `set_settings` validates nothing else, so it coerces them all.
 _RENDER_COERCED_BOOL_KEYS = ("UseUniqueFilenames",)
-
-
-def _coerce_render_bool_settings(settings: Any):
-    """Return ``(settings_copy, errors)`` with the coerced bool keys normalised.
-
-    A value that does not unambiguously name a boolean is an error, never a
-    default: ``UseUniqueFilenames: "maybe"`` must not quietly become False.
-    """
-    if not isinstance(settings, dict):
-        return settings, []
-    out = dict(settings)
-    errors = []
-    for key in _RENDER_COERCED_BOOL_KEYS:
-        if key not in out:
-            continue
-        coerced = _recognised_bool(out[key])
-        if coerced is None:
-            errors.append(f"{key} must be a boolean (true/false)")
-        else:
-            out[key] = coerced
-    return out, errors
 
 
 def _validate_render_settings_payload(settings: Dict[str, Any], *, require_temp_target: bool = False):
     if not isinstance(settings, dict) or not settings:
         return None, _err("settings must be a non-empty object")
-    settings, coerce_errors = _coerce_render_bool_settings(settings)
+    refusal = None
+    try:
+        settings = _confine_render_output(settings)
+    except _OutputPathRefused as exc:
+        refusal = str(exc)  # one of possibly several problems, so reported with the others
+    settings, coerce_errors = _render_settings.coerce_bools(settings, _RENDER_COERCED_BOOL_KEYS)
     unknown = sorted(key for key in settings if key not in _RENDER_SETTING_KEYS)
     errors = list(coerce_errors)
     target_dir = settings.get("TargetDir")
@@ -23674,8 +24386,10 @@ def _validate_render_settings_payload(settings: Dict[str, Any], *, require_temp_
             errors.append("TargetDir must be under the system temp directory for this safe operation")
     elif require_temp_target:
         errors.append("TargetDir is required for this safe operation")
+    if refusal:
+        errors.append(refusal)
     for key in ("FormatWidth", "FormatHeight", "MarkIn", "MarkOut", "AudioBitDepth", "AudioSampleRate", "AddFrameHandles"):
-        if key in settings and not isinstance(settings[key], int):
+        if key in settings and (not isinstance(settings[key], int) or isinstance(settings[key], bool)):
             errors.append(f"{key} must be an integer")
     for key in ("SelectAllFrames", "ExportVideo", "ExportAudio", "ExportAlpha", "MultiPassEncode", "NetworkOptimization", "ReplaceExistingFilesInPlace", "ExportSubtitle", "UseFullExtents"):
         if key in settings and not isinstance(settings[key], bool):
@@ -23686,7 +24400,8 @@ def _validate_render_settings_payload(settings: Dict[str, Any], *, require_temp_
         errors.append("AudioFormat must be a non-empty string (an audio file extension, e.g. 'wav')")
     if "DataBurnIn" in settings and not isinstance(settings["DataBurnIn"], str):
         errors.append("DataBurnIn must be a string (a burn-in preset name, 'Same as project', or 'None')")
-    if "MarkIn" in settings and "MarkOut" in settings and settings["MarkOut"] < settings["MarkIn"]:
+    marks = [settings.get("MarkIn"), settings.get("MarkOut")]
+    if all(isinstance(mark, int) for mark in marks) and marks[1] < marks[0]:
         errors.append("MarkOut must be greater than or equal to MarkIn")
     result = {"valid": not errors, "unknown_keys": unknown, "errors": errors,
               "warnings": _render_settings_warnings(settings), "settings": dict(settings)}
@@ -23728,8 +24443,18 @@ def _safe_set_render_settings(proj, p: Dict[str, Any]):
         return {"success": False, "validation": validation}
     if _coerce_bool(p.get("dry_run")):
         return _ok(validation=validation)
-    settings = validation["settings"]  # coerced bool keys, see _coerce_render_bool_settings
+    settings = validation["settings"]  # coerced bool keys
     before = _render_settings_snapshot(proj)
+    restore = _coerce_bool(p.get("restore"))
+    if restore and not _render_settings.settings_were_read(before.get("settings")):
+        return _err(
+            "restore=true needs the current render settings so they can be put back, and Resolve does not "
+            "report them. Nothing was changed.",
+            code="RENDER_SETTINGS_UNREADABLE", category="precondition",
+            remediation="Leave restore out to apply the settings and keep them, or load a render preset "
+                        "afterwards to return to a known state.",
+            state={"before": before},
+        )
     success = bool(proj.SetRenderSettings(settings))
     after_settings = _ser(proj.GetRenderSettings()) if _has_method(proj, "GetRenderSettings") else {}
     result = {
@@ -23739,9 +24464,19 @@ def _safe_set_render_settings(proj, p: Dict[str, Any]):
         "after": after_settings,
         "diff": _settings_diff(settings, after_settings),
     }
-    if _coerce_bool(p.get("restore")) and isinstance(before.get("settings"), dict):
-        result["restore_success"] = bool(proj.SetRenderSettings(before["settings"]))
+    if restore:
+        result.update(_render_settings.restore_settings(proj, settings, before["settings"]))
     return result
+
+
+def _render_left_changed(prepared: Dict[str, Any], preset_pin: Any = None) -> List[str]:
+    """What _prepare_render_job changed on the Deliver page; only part of it can be read back."""
+    changed = sorted(prepared["settings"]) if prepared.get("settings_success") else []
+    if prepared.get("format_success"):
+        changed.append("format and codec")
+    if preset_pin or prepared.get("preset_pinned"):
+        changed.append("render preset")
+    return changed
 
 
 def _prepare_render_job(proj, p: Dict[str, Any]):
@@ -23752,8 +24487,16 @@ def _prepare_render_job(proj, p: Dict[str, Any]):
         return _err(f"target_dir does not exist: {target_dir}")
     if _coerce_bool(p.get("require_temp_target"), True) and not _render_temp_path_ok(target_dir):
         return _err("target_dir must be under the system temp directory unless require_temp_target=False")
-    settings = dict(p.get("settings") or {})
-    settings.setdefault("TargetDir", target_dir)
+    half = _render_settings.missing_half(p.get("format"), p.get("codec"))
+    if half:
+        return _err(
+            f"format and codec go together: {half} is missing. No render job was queued.",
+            code="RENDER_FORMAT_CODEC_INCOMPLETE", category="invalid_input",
+            reason="Resolve sets the two as a pair, so half of it would render in the format set before.",
+            remediation="Pass both, or neither to keep the current format and codec. "
+                        "render(action='get_codecs', params={'format': ...}) lists the codecs.",
+        )
+    settings = _confine_render_output({"TargetDir": target_dir, **(p.get("settings") or {})})
     if p.get("custom_name"):
         settings["CustomName"] = p["custom_name"]
     validation, err = _validate_render_settings_payload(settings, require_temp_target=_coerce_bool(p.get("require_temp_target"), True))
@@ -23763,7 +24506,7 @@ def _prepare_render_job(proj, p: Dict[str, Any]):
         return {"success": False, "validation": validation}
     if _coerce_bool(p.get("dry_run")):
         return _ok(validation=validation, format=p.get("format"), codec=p.get("codec"))
-    settings = validation["settings"]  # coerced bool keys, see _coerce_render_bool_settings
+    settings = validation["settings"]  # coerced bool keys
     before = _render_settings_snapshot(proj)
     # Pin the base render state before layering explicit settings on top. Without
     # this the job inherits the Deliver page's loaded preset for every key the
@@ -23814,6 +24557,10 @@ def _prepare_render_job(proj, p: Dict[str, Any]):
         "before": before,
         "settings": settings,
     }
+    if not job_id:
+        result["error"] = ("Resolve refused the render settings" if not settings_success
+                           else "Resolve did not queue the job") + "; no render job was queued."
+        result["left_changed"] = _render_left_changed(result, preset_pin)
     if preset_pin:
         result["preset_pinned"] = preset_pin
     elif settings.get("ExportVideo") is True:
@@ -24037,6 +24784,11 @@ def _prepare_delivery_job(proj, p: Dict[str, Any]):
     Target settings are the base; anything in `settings` wins, so a caller can
     pin TargetDir/CustomName (or override a dimension) without restating the target.
     """
+    # The QC spec has to describe what is rendered, so settings that win over the
+    # target win over it there too.
+    final = _delivery_targets.overrides_from_settings(p.get("settings"))
+    if final:
+        p = {**p, "overrides": {**(p.get("overrides") or {}), **final}}
     resolved, err = _resolve_delivery_target_live(proj, p)
     if err:
         return err
@@ -24072,8 +24824,19 @@ def _render_job_lifecycle_probe(proj, p: Dict[str, Any]):
         "job_id": job_id,
         "status_before_delete": status_before,
         "delete_success": delete_success,
+        # The job is gone; the settings it was queued with stay on the Deliver page.
+        "left_changed": _render_left_changed(prepared),
         "prepared": prepared,
     }
+
+
+def _quick_export_upload_gate(action: str, p: Dict[str, Any], *, preset: Any,
+                              target_dir: Any) -> Optional[Dict[str, Any]]:
+    """Confirm-token gate for a Quick Export that uploads; the token is bound to preset and params."""
+    if not _token_supplied(p) and _confirm_token_required():
+        return _issue_confirm_token(action=action, params=p,
+                                    preview=_quick_export_upload_preview(preset, target_dir))
+    return _consume_confirm_token(action=action, params=p)
 
 
 def _quick_export_capabilities(proj):
@@ -24113,46 +24876,22 @@ def _safe_quick_export(proj, p: Dict[str, Any]):
         return {"success": False, "validation": validation}
     if _coerce_bool(p.get("dry_run")) or not _coerce_bool(p.get("allow_render")):
         return _ok(would_render=False, preset=preset, params=params, validation=validation)
-    before = set()
-    if target_dir and os.path.isdir(target_dir):
-        before = set(os.listdir(target_dir))
-    status = _ser(proj.RenderWithQuickExport(preset, params))
-    out: Dict[str, Any] = {
-        "success": not (isinstance(status, dict) and status.get("error")),
-        "status": status,
-        "params": params,
-    }
-    # RenderWithQuickExport's status dict is trusted nowhere else in this
-    # repo's render surface anymore (issue #164 taught that lesson) — check
-    # what actually landed on disk. Best-effort: TargetDir is known, so a
-    # successful export must have produced at least one new file there.
-    if out["success"] and target_dir and os.path.isdir(target_dir):
-        new_files = sorted(set(os.listdir(target_dir)) - before)
-        outputs = []
-        for name in new_files:
-            path = os.path.join(target_dir, name)
-            if not os.path.isfile(path):
-                continue
-            rec: Dict[str, Any] = {"path": path, "size_bytes": os.path.getsize(path)}
-            probe = _ffprobe_media_summary(path)
-            if probe:
-                rec["duration_seconds"] = probe.get("duration_seconds")
-            outputs.append(rec)
-        out["outputs"] = outputs
-        if not outputs:
-            out["success"] = False
-            out["error"] = (
-                "RenderWithQuickExport reported success but wrote no file to "
-                f"{target_dir} — treat the status dict as unreliable and check "
-                "the Deliver page's render queue."
-            )
-    return out
+    out = _quick_export.run_quick_export(proj, preset, params)
+    out["params"] = params
+    for rec in out.get("outputs") or []:
+        probe = _ffprobe_media_summary(rec["path"])
+        if probe:
+            rec["duration_seconds"] = probe.get("duration_seconds")
+    return _ser(out)
 
 
 def _export_render_boundary_report(proj, p: Dict[str, Any]):
+    # Reads the render mode, which switches to Deliver; see get_mode.
+    with _restoring_page(get_resolve(), what="a render boundary report"):
+        settings = _render_settings_snapshot(proj)
     report = {
         "capabilities": _render_capabilities(proj),
-        "settings": _render_settings_snapshot(proj),
+        "settings": settings,
     }
     if _coerce_bool(p.get("include_matrix"), True):
         report["matrix"] = _probe_render_matrix(proj, {"max_pairs": p.get("max_pairs")})
@@ -24175,7 +24914,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       delete_all_jobs() -> {success}
       list_jobs() -> {jobs}
       get_job_status(job_id) -> {status}
-      verify_output(job_id, expected_frames?, expected_duration_seconds?) -> {status, output_path, output_exists, output_size_bytes, output_probe, mark_range_frames, timeline_item_extent_frames, expected_duration_seconds, duration_ratio, warnings, verified}
+      verify_output(job_id, expected_frames?, expected_duration_seconds?) -> {verdict, checks, verified, status, output_path, output_exists, output_size_bytes, output_probe, mark_range_frames, timeline_item_extent_frames, expected_duration_seconds, duration_ratio, warnings}
         JobStatus reports Complete even when the render produced a near-empty
         stub (content before the timeline start, issue #164), and Resolve
         rewrites the job's own MarkIn/MarkOut down to the collapsed extent, so
@@ -24187,7 +24926,16 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         a DELIBERATE short render (single-frame capture, excerpt) reads as a
         collapse warning unless the stated expectation matches the mark range.
         Verify BEFORE deleting the job; deleted jobs carry no TargetDir.
-      start(job_ids?, interactive?) -> {success}
+        verdict is verified only when every check passed: the file was written
+        after start ran here, it has the expected frames, and ffmpeg decodes it
+        at the start, middle and end. contradicted means a check failed, e.g.
+        an older file of the same name. unverified means one could not be made
+        (no ffmpeg, a render started in Resolve's window): not a pass, and not
+        proof of a bad file. checks gives the reason for each.
+      start(job_ids?, all?, interactive?) -> {success}
+        job_ids lists the jobs to render. all=true renders the WHOLE queue, and
+        has to be said: without either, nothing starts and the refusal lists
+        the queued jobs.
         StartRendering is state-dependent on 21.1 (api_truth
         'Project.StartRendering'): a freshly configured job can return False
         and stay Ready while an identical later job completes. Read the job
@@ -24217,7 +24965,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       set_mode(mode) -> {success}
       get_resolutions(format, codec) -> {resolutions}
       get_settings() -> {settings}  (alias for set_render_settings with get)
-      set_settings(settings) -> {success, ignored_settings?, warnings?}
+      set_settings(settings) -> {success, ignored_settings?, warnings?}  — a TargetDir must be inside an output folder; only the operator can approve another, such as an external drive
         Resolve 21.0.4+ settings keys: UseFullExtents (bool),
         AddFrameHandles (int >= 0), DataBurnIn (burn-in preset name,
         "Same as project", or "None"). AddFrameHandles is ignored while
@@ -24242,23 +24990,32 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       save_preset(name) -> {success}
       delete_preset(name) -> {success}
       quick_export_presets() -> {presets}
-      quick_export(preset, params?) -> {status}
+      quick_export(preset, params?) -> {success, finished, status, outputs?, error?, note?}
+        — finished=null means Resolve did not say; give TargetDir and the file
+          itself decides. A failed export, or one that left no playable file,
+          is success=false.
+        — params.EnableUpload=true uploads to the preset's service: HIGH risk
+          (safe mode blocks it) and the first call returns a preview naming the
+          preset and destination plus a confirm_token to send back.
       render_capabilities() -> {methods, formats, presets, quick_export_presets}
       probe_render_matrix(formats?, max_pairs?) -> {matrix, errors}
       probe_render_settings() -> {format_and_codec, mode, settings, jobs, is_rendering}
       validate_render_settings(settings, require_temp_target?) -> {valid, errors, unknown_keys}
       safe_set_render_settings(settings, dry_run?, restore?, require_temp_target?) -> {success, diff}
+        restore=true is refused, with nothing changed, when Resolve cannot
+        report the current settings (no GetRenderSettings on most builds).
       prepare_render_job(target_dir, settings?, format?, codec?, custom_name?, from_preset?, dry_run?) -> {success, job_id}
         from_preset pins the base render state (LoadRenderPreset) before the
         explicit settings go on top. Without it the job inherits the Deliver
         page's loaded preset for every key not passed, which the API gives no
         way to read back — see the SetRenderSettings api_truth entry.
+        format and codec go together. When no job was queued, left_changed
+        lists what stays changed on the Deliver page.
       render_job_lifecycle_probe(target_dir, settings?, format?, codec?, custom_name?) -> {success, job_id, status_before_delete}
       quick_export_capabilities() -> {presets, safe_params, guards}
       safe_quick_export(preset, target_dir?|params?, custom_name?, dry_run?, allow_render?) -> {success, status, outputs}
-        After a live export, the files that actually landed in TargetDir are
-        listed with size and ffprobe duration; a success status that wrote no
-        file flips success to false (the issue #164 trust lesson).
+        Judged as quick_export is. The new or replaced files in TargetDir are
+        listed with size and ffprobe duration.
       export_render_boundary_report(include_matrix?, max_pairs?, include_quick_export?) -> {capabilities, settings, matrix?}
       list_delivery_targets(tier?, check_availability?) -> {targets, tiers, schema_version}
       resolve_delivery_target(target, overrides?) -> {format_id, codec_id, settings, qc_spec}
@@ -24331,6 +25088,14 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         except (TypeError, ValueError):
             mark_frames = None
         result["mark_range_frames"] = mark_frames
+        expected_frames = expected_seconds = timeline_fps = None
+        try:
+            if p.get("expected_frames") is not None:
+                expected_frames = int(p["expected_frames"])
+            elif p.get("expected_duration_seconds") is not None:
+                expected_seconds = float(p["expected_duration_seconds"])
+        except (TypeError, ValueError):
+            warnings.append("expected_frames / expected_duration_seconds is not a number and was not used.")
         tl_for_job = None
         try:
             for i in range(1, int(proj.GetTimelineCount() or 0) + 1):
@@ -24393,6 +25158,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 result["timeline_item_extent_frames"] = (
                     None if extent_lo is None else extent_hi - extent_lo
                 )
+                timeline_fps = float(str(tl_for_job.GetSetting("timelineFrameRate")))
             except Exception:
                 pass
         else:
@@ -24400,7 +25166,13 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 f"Timeline {job.get('TimelineName')!r} was not found in the "
                 "project, so item-extent cross-checks were skipped."
             )
-        if output_path:
+        sequence = _render_check.image_sequence(output_path) if output_path else None
+        if sequence:
+            # One file per frame: OutputFilename is the first of them at most, and
+            # its size and duration say nothing about the render.
+            result["output_exists"] = True
+            result["output_frame_files"] = len(sequence)
+        elif output_path:
             exists = os.path.exists(output_path)
             result["output_exists"] = exists
             if exists:
@@ -24422,8 +25194,8 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                             expected = int(p["expected_frames"]) / fps
                         except (TypeError, ValueError):
                             expected = None
-                    elif mark_frames is not None and fps:
-                        expected = mark_frames / fps
+                    elif mark_frames is not None and (timeline_fps or fps):
+                        expected = mark_frames / (timeline_fps or fps)
                     result["expected_duration_seconds"] = expected
                     if duration is not None and expected and expected > 0:
                         result["duration_ratio"] = round(duration / expected, 4)
@@ -24452,17 +25224,23 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
                 f"{status.get('CompletionPercentage')}%, not complete"
                 + (f": {status.get('Error')}" if status.get("Error") else "")
             )
-        result["warnings"] = warnings
-        result["verified"] = bool(
-            output_path and result.get("output_exists") and not warnings
-        )
+        checked = _render_check.check_output(job, _render_job_completed(status), _render_check.Expected(
+            expected_frames, expected_seconds, mark_frames, fps, timeline_fps))
+        warnings.extend(f"{name}: {check['detail']}" for name, check in checked["checks"].items()
+                        if check["status"] != _render_check.PASSED)
+        if checked["verdict"] == "verified" and warnings:
+            checked["verdict"] = "unverified"
+        result.update(checked, warnings=warnings, verified=checked["verdict"] == "verified")
         return result
     elif action == "start":
-        job_ids = p.get("job_ids")
-        interactive = _coerce_bool(p.get("interactive"), False)
-        if job_ids:
-            return {"success": bool(proj.StartRendering(job_ids, interactive))}
-        return {"success": bool(proj.StartRendering(interactive))}
+        try:
+            return {"success": _start_render(proj, p.get("job_ids"), _coerce_bool(p.get("all"), False),
+                                             _coerce_bool(p.get("interactive"), False))}
+        except _RenderStartRefused as exc:
+            return _err(str(exc), code="RENDER_JOBS_NOT_NAMED", category="invalid_input",
+                        reason="Without job ids Resolve renders every job in the queue.",
+                        remediation="render(action='start', params={'job_ids': [...]}), or {'all': true}.",
+                        state={"queued_jobs": exc.jobs})
     elif action == "stop":
         from src.utils.project_cleanup import stop_render_before_close
         stopped = stop_render_before_close(proj)
@@ -24560,7 +25338,14 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         # Whitelist to documented keys; SetRenderSettings silently ignores unknown
         # keys, so a typo'd setting would be dropped with no signal (P1 #6).
         settings, ignored_settings = _filter_to_keys(p["settings"], _RENDER_SETTING_KEYS)
-        settings, bool_errors = _coerce_render_bool_settings(settings)
+        if ignored_settings and not settings:
+            return _err(
+                f"None of these is a render setting: {', '.join(ignored_settings)}",
+                code="INVALID_RENDER_SETTING", category="invalid_input",
+                reason="Nothing was sent to SetRenderSettings.",
+                remediation="render(action='render_capabilities') lists supported_settings.",
+            )
+        settings, bool_errors = _render_settings.coerce_bools(settings)
         if bool_errors:
             return _err(
                 "; ".join(bool_errors),
@@ -24572,6 +25357,7 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         if target_refusal:
             message = target_refusal.pop("message")
             return _err(message, **target_refusal)
+        settings = _confine_render_output(settings)
         result = {"success": bool(proj.SetRenderSettings(settings))}
         if ignored_settings:
             result["ignored_settings"] = ignored_settings
@@ -24603,10 +25389,18 @@ def render(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         qe_params, ignored_params = _filter_to_keys(
             p.get("params", {}), {"TargetDir", "CustomName", "VideoQuality", "EnableUpload"}
         )
-        out = _ser(proj.RenderWithQuickExport(p["preset"], qe_params))
-        if ignored_params and isinstance(out, dict):
+        qe_params = _confine_render_output(qe_params)
+        if _coerce_bool(qe_params.get("EnableUpload")):
+            gate = _quick_export_upload_gate("render.quick_export", p, preset=p["preset"],
+                                             target_dir=qe_params.get("TargetDir"))
+            if gate:
+                return gate
+        out = _quick_export.run_quick_export(proj, p["preset"], qe_params)
+        if isinstance(out["status"], dict):
+            out = {**out["status"], **out}  # Resolve's own keys stay where they were
+        if ignored_params:
             out["ignored_params"] = ignored_params
-        return out
+        return _ser(out)
     elif action == "render_capabilities":
         return _render_capabilities(proj)
     elif action == "probe_render_matrix":
@@ -24742,6 +25536,9 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
       setup_multicam_timeline(name, clip_ids|angles, sync_mode?, include_audio?, dry_run?) -> {success}
         — creates a stacked multicam prep timeline: one angle per video track, optional
           matching audio tracks. Native multicam clip conversion remains a Resolve UI step.
+          Clips may have different frame rates. Per angle, record_frame and record_offset
+          count TIMELINE frames; record_offset_seconds takes a time instead, such as
+          detect_sync_events' suggested_record_offset_seconds.
       import_timeline(path, options?, background?) -> {success, name | job_id}
         UNSAFE. No path sandboxing. Prefer timeline.import_timeline_checked.
       delete_timelines(timeline_ids) -> {success}
@@ -24792,7 +25589,7 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         UNSAFE. No dry_run. Prefer safe_relink.
       unlink(clip_ids) -> {success}
         UNSAFE. No dry_run. Prefer safe_unlink.
-      export_metadata(path, clip_ids?) -> {success}
+      export_metadata(path, clip_ids?, overwrite?) -> {success}
         — clip_ids omitted exports every clip; an empty clip_ids is INVALID_CLIP_IDS.
       get_unique_id() -> {id}
       create_stereo_clip(left_id, right_id) -> {success, name}
@@ -24814,6 +25611,12 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
       organize_clips(clip_ids|selected, target_path, create_missing?, dry_run?) -> {success}
       copy_metadata(source_clip_id, target_clip_ids, keys?, include_third_party?, dry_run?) -> {success, results}
       normalize_metadata(clip_ids|selected, metadata?, third_party_metadata?, dry_run?) -> {success, results}
+      apply_clip_data(clips, folder_path?, dry_run?, confirm_token?) -> {success, counts, results}
+        clips maps a clip name or id to its own values:
+        {"A001.mp4": {"start_tc": "14:30:07:00", "metadata": {"Scene": "12", "Take": "1"}}}
+        Reports every clip. Clips that already have their values are skipped, so the
+        same call can be sent again after a disconnect. Asks once, before writing
+        anything, if a clip in use would get a new Start TC.
       probe_clip_properties(clip_ids|selected) -> {items, count}
       metadata_field_inventory(clip_ids|selected, include_values?) -> {items, ui_group_names}
       safe_relink(clip_ids|selected, folder_path, dry_run?) -> {success}
@@ -25203,16 +26006,15 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         before = [_clip_identity(c) for c in clips]
         return _with_media_identity({"success": bool(mp.UnlinkClips(clips))}, before, clips)
     elif action == "export_metadata":
-        path = p["path"]
         if p.get("clip_ids") is None:
-            return {"success": bool(mp.ExportMetadata(path))}
+            return {"success": _native_export(p, "path", mp.ExportMetadata)}
         # Passing clip_ids at all asks for exactly those clips. An empty or
         # all-missing list must not reach ExportMetadata(path, []), whose
         # behaviour on an empty list is unmeasured and may be "export everything".
         clips, clips_err = _clips_from_ids(root, p["clip_ids"], verb="exported")
         if clips_err:
             return clips_err
-        return {"success": bool(mp.ExportMetadata(path, clips))}
+        return {"success": _native_export(p, "path", lambda staged: mp.ExportMetadata(staged, clips))}
     elif action == "get_unique_id":
         return {"id": mp.GetUniqueId()}
     elif action == "create_stereo_clip":
@@ -25277,6 +26079,8 @@ def media_pool(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         return _copy_metadata(root, p)
     elif action == "normalize_metadata":
         return _normalize_metadata(root, mp, p)
+    elif action == "apply_clip_data":
+        return _apply_clip_data(mp, p)
     elif action == "probe_clip_properties":
         return _probe_clip_properties(root, mp, p)
     elif action == "metadata_field_inventory":
@@ -25327,17 +26131,17 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
       get_subfolders(path?) -> {subfolders}
       is_stale(path?) -> {stale}
       get_unique_id(path?) -> {id}
-      export(path?, export_path) -> {success}
-      transcribe_audio(path?, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status)
+      export(path?, export_path, overwrite?) -> {success}
+      transcribe_audio(path?, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status), done when Resolve itself reports the job finished (21.2+)
       clear_transcription(path?) -> {success}
       perform_audio_classification(path?) -> {success}  — Resolve 21+
       clear_audio_classification(path?) -> {success}  — Resolve 21+
       analyze_for_intellisearch(path?, identify_faces?, is_better_mode?) -> {success}  — Resolve 21+, AI IntelliSearch Extra
-      analyze_for_slate(path?, marker_color?) -> {success}  — Resolve 21+, AI Slate ID Extra
+      analyze_for_slate(path?, marker_color?, background?) -> {success | job_id, error?, extras_packages?}  — Resolve 21+, AI Slate ID and AI IntelliSearch - Faster Extras. From 21.1.1 success means it started (reported); finished=false says it still runs
       remove_motion_blur(path?, deblur_option?) -> {success, created}  — Resolve 21+; renders NEW media (confirm-gated)
     """
     p = _params(params)
-    _, _, mp, err = _get_mp()
+    _, proj, mp, err = _get_mp()
     if err:
         return err
 
@@ -25358,15 +26162,14 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
     elif action == "get_unique_id":
         return {"id": f.GetUniqueId()}
     elif action == "export":
-        return {"success": bool(f.Export(p["export_path"]))}
+        return {"success": _native_export(p, "export_path", f.Export)}
     elif action == "transcribe_audio":
         usd = _first_param(p, "use_speaker_detection", "useSpeakerDetection")
-        if usd is None:
-            return _run_maybe_background(
-                "folder.transcribe_audio", p, lambda: {"success": bool(f.TranscribeAudio())}
-            )
-        return _run_maybe_background(
-            "folder.transcribe_audio", p, lambda: {"success": bool(f.TranscribeAudio(bool(usd)))}
+        args = () if usd is None else (bool(usd),)
+        return _run_ai_job(
+            "folder.transcribe_audio", p, proj, "transcribe",
+            lambda: {"success": bool(f.TranscribeAudio(*args))},
+            finish=lambda result: {**result, "transcription_status": _resolve_ai_jobs.transcription_counts(f)},
         )
     elif action == "clear_transcription":
         return {"success": bool(f.ClearTranscription())}
@@ -25403,10 +26206,15 @@ def folder(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         marker_color = _first_param(p, "marker_color", "markerColor", default="Blue")
         if marker_color not in _MARKER_COLORS:
             return _err(f"Invalid marker_color {marker_color!r}. Valid colors: {', '.join(_MARKER_COLORS)}")
-        with _ai_ledger_timed("analyze_for_slate") as _rec:
-            result = _ai_result_payload(f.AnalyzeForSlate(marker_color))
-            _rec.success = result["success"]
-        return result
+
+        def _slate():
+            with _ai_ledger_timed("analyze_for_slate") as _rec:
+                returned, details = _run_slate_analysis(f, get_resolve(), marker_color)
+                result = {**details, **_ai_result_payload(returned)}
+                _rec.success = result["success"]
+            return result
+
+        return _run_ai_job("folder.analyze_for_slate", p, proj, "slate", _slate)
     elif action == "remove_motion_blur":
         missing = _requires_method(f, "RemoveMotionBlur", "21.0")
         if missing:
@@ -25622,7 +26430,7 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
       monitor_growing_file(clip_id) -> {success}
       replace_clip_preserve_sub_clip(clip_id, path) -> {success}
       get_unique_id(clip_id) -> {id}
-      transcribe_audio(clip_id, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status)
+      transcribe_audio(clip_id, use_speaker_detection?, background?) -> {success | job_id}  — use_speaker_detection is Resolve 21+; background=true returns a job_id (poll resolve_control job_status), done when Resolve itself reports the job finished (21.2+)
       clear_transcription(clip_id) -> {success}
       get_transcription(clip_id, include_words?, use_nested_clip_transcription?) -> {text, segments, language, source, truncated, status, has_transcription}
         Read a clip's transcription. On Resolve 21.1+ this uses
@@ -25634,12 +26442,13 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         says which route ran. Clip-level and separate from the timeline subtitle
         transcript (timeline.get_transcript) that propose_cuts uses.
       extract_frames(clip_id, timestamps, output_dir?) -> {frame_paths, output_dir, count, errors}
+        (at most 500 timestamps a call)
         Extract still JPEGs from the clip's source at the given timestamps (seconds)
         via ffmpeg. Source-safe: reads source, writes only to a scratch dir.
       perform_audio_classification(clip_id) -> {success}  — Resolve 21+
       clear_audio_classification(clip_id) -> {success}  — Resolve 21+
       analyze_for_intellisearch(clip_id, identify_faces?, is_better_mode?) -> {success}  — Resolve 21+, AI IntelliSearch Extra
-      analyze_for_slate(clip_id, marker_color?) -> {success}  — Resolve 21+, AI Slate ID Extra
+      analyze_for_slate(clip_id, marker_color?, background?) -> {success | job_id, error?, extras_packages?}  — Resolve 21+, AI Slate ID and AI IntelliSearch - Faster Extras. From 21.1.1 success means it started (reported); finished=false says it still runs
       remove_motion_blur(clip_id, deblur_option?) -> {success, new, new_id}  — Resolve 21+; renders NEW media (confirm-gated)
       get_audio_mapping(clip_id) -> {mapping}
       get_mark_in_out(clip_id) -> {mark}
@@ -25868,12 +26677,12 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         return {"id": clip.GetUniqueId()}
     elif action == "transcribe_audio":
         usd = _first_param(p, "use_speaker_detection", "useSpeakerDetection")
-        if usd is None:
-            return _run_maybe_background(
-                "media_pool_item.transcribe_audio", p, lambda: {"success": bool(clip.TranscribeAudio())}
-            )
-        return _run_maybe_background(
-            "media_pool_item.transcribe_audio", p, lambda: {"success": bool(clip.TranscribeAudio(bool(usd)))}
+        args = () if usd is None else (bool(usd),)
+        return _run_ai_job(
+            "media_pool_item.transcribe_audio", p, proj, "transcribe",
+            lambda: {"success": bool(clip.TranscribeAudio(*args))},
+            finish=lambda result: {
+                **result, "transcription_status": _ser(clip.GetClipProperty("Transcription Status"))},
         )
     elif action == "clear_transcription":
         return {"success": bool(clip.ClearTranscription())}
@@ -25958,10 +26767,15 @@ def media_pool_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         marker_color = _first_param(p, "marker_color", "markerColor", default="Blue")
         if marker_color not in _MARKER_COLORS:
             return _err(f"Invalid marker_color {marker_color!r}. Valid colors: {', '.join(_MARKER_COLORS)}")
-        with _ai_ledger_timed("analyze_for_slate", clip_id=p.get("clip_id")) as _rec:
-            result = _ai_result_payload(clip.AnalyzeForSlate(marker_color))
-            _rec.success = result["success"]
-        return result
+
+        def _slate():
+            with _ai_ledger_timed("analyze_for_slate", clip_id=p.get("clip_id")) as _rec:
+                returned, details = _run_slate_analysis(clip, get_resolve(), marker_color)
+                result = {**details, **_ai_result_payload(returned)}
+                _rec.success = result["success"]
+            return result
+
+        return _run_ai_job("media_pool_item.analyze_for_slate", p, proj, "slate", _slate)
     elif action == "remove_motion_blur":
         missing = _requires_method(clip, "RemoveMotionBlur", "21.0")
         if missing:
@@ -26221,11 +27035,11 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
       review_timeline_markers(max_samples?, analysis_root?, vision?) -> {path, samples, vision_review?}
       summarize(analysis_root?) -> project summary from existing clip reports
       get_report(report_path?) -> load manifest or a report under the analysis root
-      build_index(analysis_root?) -> rebuild the single-user SQLite index from existing reports
+      build_index(analysis_root?) -> rebuild the single-user SQLite index from existing reports (never replaces an index.sqlite it did not build)
       index_status(analysis_root?) -> summarize index path, size, and row counts
       query_index(query, limit?, result_types?) -> search clips, markers, and transcripts
       start_batch_job(target, depth?, ...) -> create a durable slice-runnable analysis job; target may be selected, bin, project, sequence, file, or {type:"clips", clip_ids:[...]}
-      run_batch_job_slice(job_id, max_clips?, max_seconds?) -> process a bounded job slice and refresh the index after successful clips
+      run_batch_job_slice(job_id, max_clips?, max_seconds?) -> process a bounded job slice and refresh the index after successful clips (refused as job_paths_mismatch if the saved output paths differ from the recomputed ones)
       batch_job_status(job_id) -> progress, recent events, and clip states
       list_batch_jobs() -> recent durable analysis jobs
       cancel_batch_job(job_id) -> stop future slices
@@ -26266,9 +27080,11 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
     if resolve_gate.held_by_current_thread():
         # This thread already holds the gate (the control panel calling the tool
         # directly from inside a gated block): a worker could never take it.
-        return _media_analysis_sync(action, params, ctx)
+        return _media_analysis_guarded(action, params, ctx)
     label = _client_gate_label(f"media_analysis.{action}" if action else "media_analysis")
-    return await _run_gated_off_loop(label, _media_analysis_sync, action, params, ctx)
+    return await _run_gated_off_loop(
+        label, _media_analysis_guarded, action, params, ctx,
+        connection_free=_execution_lifecycle.is_connection_free("media_analysis", action))
 
 
 @_destructive_op("media_analysis")
@@ -26464,7 +27280,8 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
             try:
                 mix_target = _output_paths.confine_optional_output_path(
                     p.get("output_path") or p.get("outputPath"), field="output_path",
-                    overwrite=_coerce_bool(p.get("overwrite"), False))
+                    overwrite=_coerce_bool(p.get("overwrite"), False),
+                    inputs=[*dialogue, *(kwargs.get("music") or ()), *(kwargs.get("sfx") or ())])
             except _output_paths.OutputPathRefused as exc:
                 return _output_path_refused(exc)
             if not mix_target:
@@ -26932,6 +27749,7 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
                 expire=_media_analysis_bool(p.get("expire"), False),
                 max_age_days=p.get("max_age_days") or p.get("maxAgeDays"),
                 reoffer=_media_analysis_bool(p.get("reoffer"), False),
+                summary_style=p.get("analysis_summary_style") or p.get("analysisSummaryStyle"),
             )
         # Phase C — embeddings + similarity (local compute; no token caps).
         if action == "build_embeddings":
@@ -27345,11 +28163,7 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
             p["session_only"] = False
         if p["session_only"] and not p["dry_run"]:
             p["cleanup_frames"] = _media_analysis_bool(p.get("cleanup_frames"), True)
-            if not p.get("analysis_root"):
-                p["_reuse_default_analysis_root"] = True
-                session_root = tempfile.mkdtemp(prefix="davinci-resolve-mcp-analysis-session-")
-                p["analysis_root"] = session_root
-                p["_session_temp_base_root"] = session_root
+            use_media_analysis_session_root(p)
 
         target = _media_analysis_target_dict(p.get("target"), p)
         if target.get("_invalid_target"):
@@ -27529,6 +28343,12 @@ def _media_analysis_sync(action: str, params: Optional[Dict[str, Any]] = None, c
         "get_ai_governance",
         "set_ai_governance",
     ])
+
+
+# What media_analysis runs in its worker thread: the body, with the guard every
+# other tool has around it. The state hook and the timeline pin call Resolve, so
+# they belong in here, behind the gate.
+_media_analysis_guarded = _guard_missing_params(_media_analysis_sync, "media_analysis")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -27996,6 +28816,69 @@ def _edit_engine_find_slot_item(tl, track_index: int, slot_start: int, slot_end:
     return None
 
 
+def _edit_engine_swap_lifts(tl, item_block: Dict[str, Any]) -> Dict[str, Any]:
+    """The lifts execute_swap will run and the items they remove, read-only.
+
+    The video lift takes only items wholly inside the slot. The linked-audio
+    lift deletes whole items, since linked audio may run past the slot (a
+    split edit); those rows carry whole_item_beyond_range for the preview.
+    None when the plan's slot frames cannot be read.
+    """
+    try:
+        slot_start = int(item_block.get("timeline_start_frame"))
+        slot_end = int(item_block.get("timeline_end_frame"))
+        target_track = int(item_block.get("track_index") or 1)
+    except (TypeError, ValueError):
+        return None
+    # Capture the target's linked audio BEFORE the lift so the audio lift
+    # is scoped to exactly those tracks (the replacement appends linked
+    # video+audio, so both sides of the swap stay symmetric).
+    target_item = _edit_engine_find_slot_item(tl, target_track, slot_start, slot_end)
+    linked_audio_indices, audio_note = _edit_engine_linked_audio_tracks(
+        tl, target_item, slot_start, slot_end,
+    )
+    video_params = {
+        "start_frame": slot_start,
+        "end_frame": slot_end,
+        "track_types": ["video"],
+        "track_indices": [target_track],
+        "allow_partial_item_delete": False,
+        "ripple": False,
+    }
+    audio_params = None
+    if linked_audio_indices:
+        audio_params = {
+            "start_frame": slot_start,
+            "end_frame": slot_end,
+            "track_types": ["audio"],
+            "track_indices": linked_audio_indices,
+            "allow_partial_item_delete": True,
+            "ripple": False,
+        }
+    would_remove: List[Dict[str, Any]] = []
+    refused: List[Dict[str, Any]] = []
+    ids: Dict[str, List[Any]] = {"video": [], "audio": []}
+    for kind, params in (("video", video_params), ("audio", audio_params)):
+        if not params:
+            continue
+        lift_plan, _lift_err = _timeline_lift_range_plan(tl, params)
+        if lift_plan is None:
+            continue
+        rows = [row for row, _ in lift_plan["remove"]]
+        would_remove.extend(rows)
+        refused.extend(lift_plan["refused"])
+        ids[kind] = [row["timeline_item_id"] for row in rows]
+    return {
+        "video_params": video_params,
+        "audio_params": audio_params,
+        "audio_note": audio_note,
+        "would_remove": would_remove,
+        "refused": refused,
+        "video_ids": ids["video"],
+        "audio_ids": ids["audio"],
+    }
+
+
 def _edit_engine_linked_audio_tracks(
     tl, target_item, slot_start: int, slot_end: int,
 ) -> Tuple[List[int], str]:
@@ -28123,7 +29006,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     - setup_sheet(timeline_name?, track_index?) — one representative frame per
       camera setup, ordered by first appearance.
     - sound_density_audit(track_media, stream_limit?, duration_seconds?) — the
-      two-and-a-half rule over a set of audio stems. Read-only.
+      two-and-a-half rule over a set of audio stems (local files). Read-only.
     - first_impression(op, log_id?, timeline_name?, viewer?, time_seconds?,
       text?, first_log_id?, later_log_id?) — first-viewing logs. Opening a log
       fails rather than overwrite an existing one.
@@ -28134,7 +29017,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       levels per item and proposes a neutral pre-balance. Dry run.
     - plan_reference_match(reference_media, timeline_name?,
       reference_at_seconds?, max_items?, track_index?) — matches timeline clips
-      to a graded reference still. Dry run.
+      to a graded reference still (a local file). Dry run.
     - plan_beat_cuts(timeline_fps, clip_ref | media_path, mode?, beats_per_bar?,
       bars_per_phrase?, beat_offset?, min_shot_seconds?) — cut points from the
       music's pulse, for footage with no speech. Dry run.
@@ -29090,6 +29973,14 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return _err(f"alternate_index out of range (0-{len(alternates) - 1})")
         alternate = alternates[alt_index]
         item_block = plan.get("item") or {}
+        # Read-only: the timeline is looked up before the token is spent so the
+        # token can be checked against the exact items the preview listed.
+        tl, _tl_index = _find_timeline_by_name(proj, plan.get("timeline_name"))
+        swap_lifts = _edit_engine_swap_lifts(tl, item_block) if tl else None
+        removal_state = (
+            {"would_remove": swap_lifts["would_remove"], "refused": swap_lifts["refused"]}
+            if swap_lifts else {"timeline_found": bool(tl), "slot_readable": False}
+        )
         if not _token_supplied(p) and _confirm_token_required():
             return _issue_confirm_token(
                 action="edit_engine.execute_swap", params=p,
@@ -29099,7 +29990,8 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                         "Replaces one timeline item in place (lift + positioned append). "
                         "The timeline that is current when you confirm is archived first, then "
                         "the plan's timeline is made current and edited: make the plan's "
-                        "timeline current before confirming, or the archive will not cover it."
+                        "timeline current before confirming, or the archive will not cover it. "
+                        "Linked audio that runs past the slot is removed whole (see would_remove)."
                     ),
                     "timeline_name": plan.get("timeline_name"),
                     "slot": [item_block.get("timeline_start_frame"), item_block.get("timeline_end_frame")],
@@ -29108,14 +30000,18 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                         "shot_index": alternate.get("shot_index"),
                         "score": alternate.get("score"),
                     },
+                    **removal_state,
                 },
+                bound_state=removal_state,
             )
-        blocked = _consume_confirm_token(action="edit_engine.execute_swap", params=p)
-        if blocked:
-            return blocked
-        tl, _tl_index = _find_timeline_by_name(proj, plan.get("timeline_name"))
         if not tl:
             return _err(f"Timeline '{plan.get('timeline_name')}' not found")
+        blocked = _consume_confirm_token(
+            action="edit_engine.execute_swap", params=p, bound_state=removal_state)
+        if blocked:
+            return blocked
+        if swap_lifts is None:
+            return _err("The swap plan's item has no readable slot frames — re-plan")
         # The lift is handle-based and hits the right timeline; the append that
         # puts the replacement back is current-timeline-based. A failed switch
         # here punches a hole in the target and drops the alternate on whatever
@@ -29126,36 +30022,17 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             return switch_err
         before = _edit_engine_capture(tl)
         before["track_counts"] = _edit_engine_track_counts(tl)
-        slot_start = int(item_block.get("timeline_start_frame"))
-        slot_end = int(item_block.get("timeline_end_frame"))
-        target_track = int(item_block.get("track_index") or 1)
-        # Capture the target's linked audio BEFORE the lift so the audio lift
-        # is scoped to exactly those tracks (the replacement appends linked
-        # video+audio, so both sides of the swap stay symmetric).
-        target_item = _edit_engine_find_slot_item(tl, target_track, slot_start, slot_end)
-        linked_audio_indices, audio_note = _edit_engine_linked_audio_tracks(
-            tl, target_item, slot_start, slot_end,
-        )
-        lift = _timeline_lift_range_impl(tl, {
-            "start_frame": slot_start,
-            "end_frame": slot_end,
-            "track_types": ["video"],
-            "track_indices": [target_track],
-            "allow_partial_item_delete": True,
-            "ripple": False,
-        }, resolve=_r)
+        audio_note = swap_lifts["audio_note"]
+        # The video lift must find exactly the slot's item: a slot that now sits
+        # inside a longer item is refused, never widened to the whole item.
+        lift = _timeline_lift_range_impl(
+            tl, swap_lifts["video_params"], resolve=_r, expected_ids=swap_lifts["video_ids"])
         if not lift.get("success"):
             return {"success": False, "error": f"lift failed: {lift.get('error')}", "lift": lift}
         audio_lift = None
-        if linked_audio_indices:
-            audio_lift = _timeline_lift_range_impl(tl, {
-                "start_frame": slot_start,
-                "end_frame": slot_end,
-                "track_types": ["audio"],
-                "track_indices": linked_audio_indices,
-                "allow_partial_item_delete": True,
-                "ripple": False,
-            }, resolve=_r)
+        if swap_lifts["audio_params"]:
+            audio_lift = _timeline_lift_range_impl(
+                tl, swap_lifts["audio_params"], resolve=_r, expected_ids=swap_lifts["audio_ids"])
             if not audio_lift.get("success"):
                 return {
                     "success": False,
@@ -29216,7 +30093,7 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         })
         readback: Dict[str, Any] = {"before": before, "after": after}
         readback["audio_accounting"] = {
-            "linked_audio_tracks_lifted": linked_audio_indices,
+            "linked_audio_tracks_lifted": (swap_lifts["audio_params"] or {}).get("track_indices", []),
             "audio_items_lifted": (audio_lift or {}).get("deleted", 0),
             "video_items_lifted": lift.get("deleted", 0),
             **({"note": audio_note} if audio_note else {}),
@@ -29415,16 +30292,22 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         link state on shifted items are NOT preserved (the pre-mutation archive keeps them).
         # example: action_help(name='<action_name>')
       copy_range/duplicate_range(start_frame, end_frame, record_frame, ...) -> {results, count}
-      overwrite_range(start_frame, end_frame, record_frame, ...) -> {results, count}
-      lift_range(start_frame, end_frame, allow_partial_item_delete?, ripple?) -> {success, deleted}
+      overwrite_range(start_frame, end_frame, record_frame, all_tracks?, allow_partial_item_delete?, ...) -> {results, count, deleted_destination_items}
+        Clears only the destination tracks the copies land on (all_tracks=True: every
+        track of the copied types). A destination item only partly inside the range, or
+        a destination overlapping the source, is refused by name; nothing changes.
+      lift_range(start_frame, end_frame, allow_partial_item_delete?, ripple?) -> {success, deleted, removed}
         DESTRUCTIVE. Deletes timeline items whose record-frame range overlaps [start,end].
+        An item only partly inside is refused (named, with track and range) unless
+        allow_partial_item_delete=True, which deletes the WHOLE item — there is no razor.
         ripple=True closes the gap left by those deleted items (shifts later clips left). It
         does NOT close a pre-existing empty gap: if no item overlaps the range, deleted=0 and
         nothing moves. (frames here are TIMELINE/record frames.)
       story_spine_report() -> {beats, track_summaries, source_ranges, audio_spine}
       create_variant_from_ranges(name, ranges, markers?, cdl?, dry_run?) -> {success, id, items}
         ranges[] take track_type? (video|audio) and track_index? (1-based, within the
-        track_type, default 1); missing tracks are added, so V2/V3 multicam angles survive.
+        track_type, default 1, at most 32); missing tracks are added, so V2/V3 multicam angles
+        survive. If one cannot be added the call fails before any clip is placed.
         # example: action_help(name='<action_name>')
       bulk_set_item_properties(ops, dry_run?, readback?) -> {results, op_count}
         an op may carry clip_color and/or enabled with no other payload -- that is
@@ -29433,6 +30316,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       apply_look_to_items(target_ids, cdl?|copy_from_item_id?, dry_run?) -> {success}
         # example: action_help(name='<action_name>')
       thumbnail_contact_sheet(frames?|max_samples?, analysis_root?) -> {path, samples}
+        (max_samples: at most 200)
         frames are relative to the timeline start (frame 0 = first frame), like marker frameIds.
         NOT WYSIWYG: thumbnails are decoded from source media and exclude Fusion
         composition output (grade reflection is unreliable). Never present a
@@ -29452,7 +30336,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       create_fusion_clip(clip_ids) -> {success}
       import_into_timeline(path, options?) -> {success}
         UNSAFE. No path sandboxing. Prefer import_timeline_checked.
-      export(path, type, subtype?, background?) -> {success | job_id}  — type: AAF, EDL, FCPXML, etc.
+      export(path, type, subtype?, overwrite?, background?) -> {success | job_id}  — type: AAF, EDL, FCPXML, etc.
         UNSAFE. No path sandboxing. Prefer export_timeline_checked.
       get_setting(name?) -> {settings}
       set_setting(name, value) -> {success, known_limitation?}
@@ -29475,11 +30359,15 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
       propose_cuts(cues?, long_pause_frames?) -> {cuts, cut_count, basis_cue_count, pass, note}
         DRY-RUN. Mechanically detect candidate cuts (filler words, long pauses,
         repeated lines) from the subtitle transcript. Proposes only; applies nothing.
-      apply_cuts(cuts, dry_run?, confirm_token?, allow_partial_item_delete?) -> {applied, total, skipped, results}
+      apply_cuts(cuts, dry_run?, confirm_token?, allow_partial_item_delete?) -> {applied, total, skipped, results, refused?}
         skipped lists cuts that were not applicable, each with a reason.
         Apply a CutList (from propose_cuts) as lift/ripple deletes. DRY-RUN by
         default; applying is DESTRUCTIVE — confirm-token gated and a timeline
-        version is archived first. Cuts apply latest-first.
+        version is archived first. Cuts apply latest-first. The preview lists
+        would_remove (every item, by name, track and range) and refused (items a
+        cut only partly covers: that cut removes nothing). allow_partial_item_delete
+        defaults to false; true deletes such items WHOLE. The token is bound to the
+        list: if it differs at confirm time, CONFIRM_TOKEN_STATE_CHANGED, nothing changes.
       get_mark_in_out() -> {mark}
       set_mark_in_out(mark_in, mark_out, type?) -> {success}
       clear_mark_in_out(type?) -> {success}
@@ -29509,7 +30397,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         (unit-mixed) only when those readers or the rate are unavailable.
       detect_gaps_overlaps(track_types?, min_gap?) -> {gaps, overlaps}
       source_range_report(handles?, merge?) -> {ranges, occurrences}
-      export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, background?) -> {success, path, size | job_id}
+      export_timeline_checked(path, format?|type?, subtype?, require_temp_path?, overwrite?, background?) -> {success, path, size | job_id}
       import_timeline_checked(path, options?, timeline_name?, import_source_clips?, sanitize_media?, require_temp_path?, dry_run?, background?) -> {success, name, id, media, sanitize?, warning? | job_id}
         Imports an FCP7 xmeml / FCPXML / AAF timeline. AAF (.aaf) is read natively by
         Resolve — the XML sanitize pass is SKIPPED for it (media relinks via the media
@@ -30002,11 +30890,13 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         # Timeline.Export needs resolved resolve.EXPORT_* enum *values*, which a
         # JSON/MCP caller cannot pass — handing it a string silently fails. Resolve
         # friendly type/subtype names (or EXPORT_* constant names) the same way
-        # export_timeline_checked does. This raw action keeps no path sandbox.
+        # export_timeline_checked does.
         spec = _timeline_export_spec(p, get_resolve())
+        export_path = _confine_planned_file(p, "path")
+        overwrite = _coerce_bool(p.get("overwrite"), False)
 
         def _work():
-            success = bool(tl.Export(p["path"], spec["export_type"], spec["export_subtype"]))
+            success = _timeline_export_to(tl, export_path, spec, overwrite=overwrite)
             return {
                 "success": success,
                 "export_type": spec["export_type_name"],
@@ -30083,35 +30973,56 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
             else:
                 applicable.append(c)
         applicable.sort(key=lambda c: c["span"]["start"], reverse=True)
-        plan = [{"action": c["action"], "span": c["span"], "kind": c.get("kind")} for c in applicable]
+        # Off by default: the API has no razor, so a short cut inside a long clip
+        # can only remove the whole clip. The preview names every such item.
+        allow_partial = _coerce_bool(
+            p.get("allow_partial_item_delete", p.get("allowPartialItemDelete")), False)
+        plan = _apply_cuts_removal_plan(tl, applicable, allow_partial)
+        would_remove = [row for step in plan for row in step["would_remove"]]
+        refused = [row for step in plan for row in step["refused"]]
+        whole_beyond = [row for row in would_remove if row["whole_item_beyond_range"]]
+        summary = {
+            "would_apply": len(applicable),
+            "plan": plan,
+            "would_remove": would_remove,
+            "refused": refused,
+            "skipped": skipped,
+            "allow_partial_item_delete": allow_partial,
+        }
+        if refused:
+            summary["refused_note"] = (
+                f"{len(refused)} item(s) are only partly inside a cut: "
+                f"{_describe_removal_rows(refused)}. Resolve's API cannot split an item, so "
+                "those cuts remove nothing. Pass allow_partial_item_delete=true to delete "
+                "the whole items instead."
+            )
 
         if _coerce_bool(p.get("dry_run"), True):
             return {
                 "dry_run": True,
-                "would_apply": len(applicable),
-                "plan": plan,
-                "skipped": skipped,
+                **summary,
                 "note": "No edits made. Re-run with dry_run=false (and a confirm_token) to apply.",
             }
 
         if not _token_supplied(p) and _confirm_token_required():
+            warning = ("Applies lift/ripple deletes to the timeline; ripple closes "
+                       "gaps and cannot be selectively undone. A timeline version is "
+                       "archived first.")
+            if whole_beyond:
+                warning += (
+                    f" {len(whole_beyond)} item(s) extend beyond their cut and are deleted "
+                    f"WHOLE: {_describe_removal_rows(whole_beyond)}."
+                )
             return _issue_confirm_token(
                 action="timeline.apply_cuts", params=p, timeline=tl,
-                preview={
-                    "operation": "timeline.apply_cuts",
-                    "warning": "Applies lift/ripple deletes to the timeline; ripple closes "
-                               "gaps and cannot be selectively undone. A timeline version is "
-                               "archived first.",
-                    "would_apply": len(applicable),
-                    "plan": plan,
-                    "skipped": skipped,
-                },
+                preview={"operation": "timeline.apply_cuts", "warning": warning, **summary},
+                bound_state=plan,
             )
-        blocked = _consume_confirm_token(action="timeline.apply_cuts", params=p, timeline=tl)
+        blocked = _consume_confirm_token(
+            action="timeline.apply_cuts", params=p, timeline=tl, bound_state=plan)
         if blocked:
             return blocked
 
-        allow_partial = _coerce_bool(p.get("allow_partial_item_delete"), True)
         results = []
         resolve_obj = get_resolve()
         # Hold the Edit page once for the whole run. The per-delete guard nests
@@ -30119,19 +31030,24 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         # each cut would switch and restore on its own: from Fairlight, N cuts
         # cost 2N page flips instead of 2.
         with _edit_page_for_timeline_edits(resolve_obj):
-            for c in applicable:
+            for c, step in zip(applicable, plan):
                 sp = c["span"]
                 res = _timeline_lift_range_impl(tl, {
                     "start_frame": sp["start"],
                     "end_frame": sp["end"],
                     "ripple": c["action"] == "ripple_delete",
                     "allow_partial_item_delete": allow_partial,
-                }, resolve=resolve_obj)
+                }, resolve=resolve_obj,
+                    expected_ids=[row["timeline_item_id"] for row in step["would_remove"]])
                 results.append({"action": c["action"], "span": sp, "result": res})
         applied = sum(1 for r in results
                       if isinstance(r["result"], dict) and r["result"].get("success"))
-        return {"success": True, "applied": applied, "total": len(applicable),
-                "skipped": skipped, "results": results}
+        out = {"success": applied == len(applicable), "applied": applied, "total": len(applicable),
+               "skipped": skipped, "results": results}
+        if refused:
+            out["refused"] = refused
+            out["refused_note"] = summary["refused_note"]
+        return out
     elif action == "get_mark_in_out":
         return _ser(tl.GetMarkInOut())
     elif action == "set_mark_in_out":
@@ -30337,7 +31253,7 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
             return mp_err
         return _transcription_capabilities(mp, p)
     elif action == "subtitle_generation_probe":
-        return _subtitle_generation_probe(tl, p)
+        return _subtitle_generation_probe(tl, p, proj)
     elif action == "fairlight_boundary_report":
         _, _, mp, mp_err = _get_mp()
         if mp_err:
@@ -30806,9 +31722,7 @@ def timeline_ai(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         return err
 
     if action == "create_subtitles":
-        return _run_maybe_background(
-            "timeline_ai.create_subtitles", p, lambda: _safe_create_subtitles(tl, p)
-        )
+        return _run_create_subtitles("timeline_ai.create_subtitles", proj, tl, p)
     elif action == "set_subtitle_preset":
         # Match the safety decorator's boolean interpretation before any capture/import.
         return _set_live_subtitle_preset(get_resolve(), proj, tl,
@@ -30821,8 +31735,8 @@ def timeline_ai(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         return _write_live_captions(get_resolve(), proj, tl,
                                     {**p, "dry_run": _coerce_bool(p.get("dry_run", p.get("dryRun")))}, _resolve_safe_dir)
     elif action == "detect_scene_cuts":
-        return _run_maybe_background(
-            "timeline_ai.detect_scene_cuts", p, lambda: {"success": bool(tl.DetectSceneCuts())}
+        return _run_ai_job(
+            "timeline_ai.detect_scene_cuts", p, proj, "scene_cuts", lambda: {"success": bool(tl.DetectSceneCuts())}
         )
     elif action == "analyze_dolby_vision":
         clip_ids = p.get("clip_ids", [])
@@ -30884,7 +31798,9 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       get_right_offset(...) -> {offset}
       set_clip_enabled(enabled, ...) -> {success}
       get_clip_enabled(...) -> {enabled}
-      update_sidecar(...) -> {success}
+      update_sidecar(..., confirm_token?) -> {success, item}
+        Rewrites the RAW sidecar beside the camera original (outside the project,
+        no undo). Confirm-token gated; the preview names the item and its file.
       get_unique_id(...) -> {id}
       get_media_pool_item(...) -> {name, id}
       get_stereo_convergence(...) -> {values}
@@ -31053,7 +31969,26 @@ def timeline_item(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
     elif action == "get_clip_enabled":
         return {"enabled": bool(item.GetClipEnabled())}
     elif action == "update_sidecar":
-        return {"success": bool(item.UpdateSidecar())}
+        # Writes outside the project, beside the camera original (.braw sidecar,
+        # R3D .RMD): no Resolve undo reaches it, so the preview names the file.
+        target = _sidecar_target_summary(item)
+        if not _token_supplied(p) and _confirm_token_required():
+            return _issue_confirm_token(
+                action="timeline_item.update_sidecar", params=p, timeline=tl,
+                preview={
+                    "operation": "timeline_item.update_sidecar",
+                    "warning": "Rewrites the RAW sidecar file next to this camera original; "
+                               "other applications that read the file see the change, and "
+                               "no Resolve undo or timeline version restores it.",
+                    "item": target,
+                },
+                bound_state=target,
+            )
+        blocked = _consume_confirm_token(
+            action="timeline_item.update_sidecar", params=p, timeline=tl, bound_state=target)
+        if blocked:
+            return blocked
+        return {"success": bool(item.UpdateSidecar()), "item": target}
     elif action == "get_unique_id":
         return {"id": item.GetUniqueId()}
     elif action == "get_media_pool_item":
@@ -31332,8 +32267,12 @@ def timeline_item_fusion(action: str, params: Optional[Dict[str, Any]] = None) -
       get_comp_names(...) -> {names}
       get_comp_by_name(name, ...) -> {available}
       get_comp_by_index(index, ...) -> {available}
-      export_comp(path, index, ...) -> {success}
-      import_comp(path, ...) -> {success}
+      export_comp(path, index, overwrite?, ...) -> {success}
+      import_comp(path, ...) -> {success}  — the file must be plain data: no Lua
+        calls, text in script keys, Saver/uSaver/RunCommand/ExporterFBX tools,
+        or expressions outside fusion_comp's expression language
+        (FUSION_CALLER_CODE_REFUSED with line and column). Fuse.<name> and
+        ofx.<id> tools are fine
       delete_comp(name, ...) -> {success}
       load_comp(name, ...) -> {success}
       rename_comp(old_name, new_name, ...) -> {success}
@@ -31364,8 +32303,11 @@ def timeline_item_fusion(action: str, params: Optional[Dict[str, Any]] = None) -
         comp = item.GetFusionCompByIndex(p["index"])
         return {"available": comp is not None}
     elif action == "export_comp":
-        return {"success": bool(item.ExportFusionComp(p["path"], p["index"]))}
+        return {"success": _native_export(p, "path", lambda staged: item.ExportFusionComp(staged, p["index"]))}
     elif action == "import_comp":
+        refusal = _fusion_policy.settings_file_refusal(p["path"])
+        if refusal:
+            return _fusion_refused(refusal)
         comp = item.ImportFusionComp(p["path"])
         return _ok() if comp else _err("Failed to import comp")
     elif action == "delete_comp":
@@ -31488,41 +32430,7 @@ def _validate_cdl_payload(cdl):
             category="invalid_input",
             remediation="Pass cdl as a dict with NodeIndex, Slope, Offset, Power, Saturation.",
         )
-    cdl = canonicalize_cdl_keys(cdl)
-    errors = []
-    node_index = cdl.get("NodeIndex", 1)
-    if isinstance(node_index, bool):
-        errors.append("NodeIndex must be an integer")
-    else:
-        try:
-            node_index = int(node_index)
-            if node_index < 1:
-                errors.append("NodeIndex must be >= 1")
-        except (TypeError, ValueError):
-            errors.append("NodeIndex must be an integer")
-    normalized = dict(cdl)
-    normalized["NodeIndex"] = node_index
-    for key in ("Slope", "Offset", "Power"):
-        value = cdl.get(key, [1.0, 1.0, 1.0] if key != "Offset" else [0.0, 0.0, 0.0])
-        if isinstance(value, str):
-            parts = value.split()
-        elif isinstance(value, (list, tuple)):
-            parts = list(value)
-        else:
-            errors.append(f"{key} must be a 3-value list or space-separated string")
-            continue
-        if len(parts) != 3:
-            errors.append(f"{key} must contain exactly 3 values")
-            continue
-        try:
-            normalized[key] = [float(part) for part in parts]
-        except (TypeError, ValueError):
-            errors.append(f"{key} values must be numeric")
-    saturation = cdl.get("Saturation", 1.0)
-    try:
-        normalized["Saturation"] = float(saturation)
-    except (TypeError, ValueError):
-        errors.append("Saturation must be numeric")
+    errors, normalized = check_cdl_payload(cdl)
     return {"valid": not errors, "errors": errors, "cdl": normalized}, None
 
 
@@ -31596,14 +32504,16 @@ def _drx_track_grade_state(path) -> str:
     one and still returns True (issue #318).
     """
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
-    except OSError:
+        text = read_text_bounded(path, errors="replace")
+    except (OSError, LimitError):
         return "unreadable"
-    block = re.search(r"<pTrackVer>(.*?)</pTrackVer>", text, re.DOTALL)
-    if not block:
+    start = text.find("<pTrackVer>")
+    end = text.find("</pTrackVer>", start) if start >= 0 else -1
+    if end < 0:
         return "missing"
-    has = re.search(r"<HasCorrection>\s*(true|false)\s*</HasCorrection>", block.group(1), re.IGNORECASE)
+    has = re.search(
+        r"<HasCorrection>\s*(true|false)\s*</HasCorrection>", text[start:end], re.IGNORECASE
+    )
     return "present" if has and has.group(1).lower() == "true" else "empty"
 
 
@@ -31734,7 +32644,11 @@ def _apply_drx_with_readback(graph, source, path, grade_mode, candidates):
             state={"targeted": source, "changed_graphs": changed},
         )
         return {**result, **err, "success": False}
-    if native and not changed:
+    if native and not changed and source in unreadable:
+        result["warning"] = (
+            f"The {source} graph could not be read before and after the apply, so this check cannot "
+            "tell whether the grade landed; confirm with a rendered frame or the scopes.")
+    elif native and not changed:
         result["warning"] = (
             "No graph changed its node count, labels or LUTs. Either the grade has the same node "
             "structure as before (only parameters changed, which the API cannot read back) or "
@@ -31972,9 +32886,7 @@ def _safe_export_lut(item, p: Dict[str, Any]):
         return _err("path is required")
     if _coerce_bool(p.get("require_temp_path"), True) and not _grade_temp_path_ok(path):
         return _err("path must be under the system temp directory unless require_temp_path=False")
-    folder = os.path.dirname(os.path.abspath(path))
-    if folder:
-        os.makedirs(folder, exist_ok=True)
+    path = _confine_planned_file(p, "path")
     resolve_obj = get_resolve()
     export_type, type_err = _resolve_lut_export_type(p.get("type", "33ptcube"), resolve_obj)
     if type_err:
@@ -31982,7 +32894,7 @@ def _safe_export_lut(item, p: Dict[str, Any]):
     if _coerce_bool(p.get("dry_run")):
         return _ok(path=path, type=export_type, would_export=True)
     before_exists = os.path.exists(path)
-    success = bool(item.ExportLUT(export_type, path))
+    success = _native_export(p, "path", lambda staged: item.ExportLUT(export_type, staged))
     return {
         "success": success,
         "path": path,
@@ -32175,10 +33087,11 @@ def _temp_path_resolved_ok(path: Any) -> bool:
     return _render_temp_path_ok(path)
 
 
-def _trace_report_path_problem(report_path: Any) -> Optional[str]:
+def _trace_report_path_problem(p: Dict[str, Any]) -> Optional[str]:
     """A caller report_path is written on dry runs and before any confirm token,
     so it is always confined to the system temp directory, whatever
     require_temp_path says (GHSA-c3m4-m58c-4pc7)."""
+    report_path = p.get("report_path")
     if not isinstance(report_path, str) or not report_path.strip():
         return "report_path must be a non-empty string"
     if not report_path.lower().endswith(".json"):
@@ -32187,18 +33100,27 @@ def _trace_report_path_problem(report_path: Any) -> Optional[str]:
         return "report_path must not be a symlink"
     if not _temp_path_resolved_ok(report_path):
         return "report_path must be under the system temp directory"
+    plan_path = p.get("plan_path")
+    if isinstance(plan_path, str) and _same_file(plan_path, report_path):
+        return "report_path must not be the plan itself"
+    if os.path.lexists(report_path) and not _coerce_bool(p.get("overwrite"), False):
+        return "report_path already exists (pass overwrite=true to replace it)"
     return None
 
 
 def _trace_report_path(p: Dict[str, Any], kind: str) -> Optional[str]:
     report_path = p.get("report_path")
     if report_path:
-        return None if _trace_report_path_problem(report_path) else os.path.abspath(report_path)
+        # Checked before anything was read or applied; the temp rule holds again at the write.
+        if os.path.islink(report_path) or not _temp_path_resolved_ok(report_path):
+            return None
+        return os.path.abspath(report_path)
     plan_path = p.get("plan_path")
     base = os.path.dirname(os.path.abspath(plan_path)) if plan_path else tempfile.gettempdir()
     # The default sits next to the plan only when the plan is in the temp dir.
-    if not _temp_path_resolved_ok(base):
-        base = tempfile.gettempdir()
+    if not plan_path or not _temp_path_resolved_ok(base) or os.path.samefile(base, tempfile.gettempdir()):
+        # A fixed name straight in the shared temp folder is anyone's to take first.
+        base = tempfile.mkdtemp(prefix="resolve-trace-")
     return os.path.join(base, f"{kind}-report.json")
 
 
@@ -32211,9 +33133,9 @@ def _trace_report(p: Dict[str, Any], plan: Dict[str, Any], kind: str, payload: D
     if not report_path:
         return None
     try:
-        with open(report_path, "w", encoding="utf-8") as fh:
-            json.dump({"kind": f"color_trace.{kind}", "written_at": _time.time(),
-                       "plan_source": plan.get("source"), **payload}, fh, indent=1, default=str)
+        _write_text_atomically(report_path, json.dumps(
+            {"kind": f"color_trace.{kind}", "written_at": _time.time(),
+             "plan_source": plan.get("source"), **payload}, indent=1, default=str))
         return report_path
     except Exception as exc:
         logger.warning("apply_trace_plan: could not write %s report: %s", kind, exc)
@@ -32240,7 +33162,7 @@ def _trace_active_version_name(item: Any) -> Optional[str]:
 
 def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
     if p.get("report_path"):
-        problem = _trace_report_path_problem(p.get("report_path"))
+        problem = _trace_report_path_problem(p)
         if problem:
             return _err(f"{problem}.", code="REPORT_PATH_NOT_ALLOWED", category="invalid_input",
                         remediation="Pass a .json path under the system temp directory, or omit "
@@ -33392,7 +34314,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
       safe_apply_drx(path, source?, grade_mode?, require_temp_path?) -> {success, path, source, changed_graphs, graphs, verification, warning?}
         REPLACES the target graph. Captures a version snapshot first; require_temp_path defaults True.
         # example: action_help(name='<action_name>')
-      apply_trace_plan(plan_path|plan, dry_run?, min_confidence?=0.8, start_tolerance?=0, grade_mode?=0, version_name?, require_temp_path?=True, allow_timeline_mismatch?, max_rows?=40, verbose?, report_path?, confirm_token?) -> {success, applied, failed, skipped, attention, summary, report_path}
+      apply_trace_plan(plan_path|plan, dry_run?, min_confidence?=0.8, start_tolerance?=0, grade_mode?=0, version_name?, require_temp_path?=True, allow_timeline_mismatch?, max_rows?=40, verbose?, report_path?, overwrite?, confirm_token?) -> {success, applied, failed, skipped, attention, summary, report_path}
         The live half of the advanced server's color_trace (a ColorTrace that matches on media
         identity, cross-project, from the project DB). Resolves each plan entry to a clip on the
         CURRENT timeline by (name, record start, duration), then ApplyGradeFromDRX per clip —
@@ -33411,7 +34333,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
         UNSAFE. No validation; no dry_run. Prefer safe_set_cdl.
       copy_grades(target_ids, confirm_token?, ...) -> {success}
         UNSAFE. Replaces target grades and is confirm-token gated. Prefer safe_copy_grade.
-      export_lut(type, path, ...) -> {success}
+      export_lut(type, path, overwrite?, ...) -> {success}
         UNSAFE. No path sandboxing. Prefer safe_export_lut.
       reset_all_node_colors(...) -> {success}
         DESTRUCTIVE. Erases per-node color labels on the item's graph.
@@ -33546,7 +34468,7 @@ def timeline_item_color(action: str, params: Optional[Dict[str, Any]] = None) ->
     elif action == "remove_from_color_group":
         return {"success": bool(item.RemoveFromColorGroup())}
     elif action == "export_lut":
-        return {"success": bool(item.ExportLUT(p["type"], p["path"]))}
+        return {"success": _native_export(p, "path", lambda staged: item.ExportLUT(p["type"], staged))}
     elif action == "get_color_cache":
         return {"enabled": item.GetIsColorOutputCacheEnabled()}
     elif action == "set_color_cache":
@@ -33734,6 +34656,10 @@ def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, A
 # TOOL 24: gallery_stills
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# File bytes one grab_and_export reply carries. A UHD 10-bit DPX is 32 MiB, and base64 adds a third.
+MAX_INLINE_STILL_BYTES = 64 * 1024 * 1024
+
+
 @mcp.tool()
 @_guard_missing_params
 @_destructive_op("gallery_stills")
@@ -33745,7 +34671,7 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
       get_label(still_index, album_index?) -> {label}
       set_label(still_index, label, album_index?) -> {success}
       import_stills(paths, album_index?) -> {success}
-      export_stills(folder_path, prefix?, format?, album_index?) -> {success}
+      export_stills(folder_path, prefix?, format?, album_index?) -> {success, files}
       grab_and_export(folder_path, prefix?, format?, album_index?, delete_after?, cleanup?, allow_during_playback?) -> {files}
         — refuses with PLAYBACK_ACTIVE while playback runs.
       delete_stills(still_indices, album_index?) -> {success}
@@ -33755,7 +34681,8 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
     grab_and_export grabs a still from the current frame and exports it immediately,
     keeping the live GalleryStill reference (more reliable than separate grab + export).
     Requires Color page. Automatically produces a companion .drx grade file.
-    File data is inlined in the response (DRX as text, images as base64).
+    File data is inlined in the response (DRX as text, images as base64), up to 64 MiB a
+    call: past that a file carries data_omitted and stays on disk at its path.
     cleanup (default true) deletes the exported files after inlining. Only files
     this call produced are ever removed: the export goes to a private staging
     directory inside folder_path, so anything else written there meanwhile is
@@ -33814,13 +34741,18 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         stills = album.GetStills() or []
         if not stills:
             return _err("No stills to export")
-        return {"success": bool(album.ExportStills(stills, p["folder_path"], p.get("prefix", "still"), p.get("format", "dpx")))}
+        folder_path, prefix = _confine_stills_target(p)
+        from src.utils import output_paths as _output_paths
+
+        files = _output_paths.export_into_folder(
+            folder_path, lambda staging: album.ExportStills(stills, staging, prefix, p.get("format", "dpx")))
+        return {"success": bool(files), "files": files}
     elif action == "grab_and_export":
         import time, os, shutil, uuid
         folder_path = p.get("folder_path")
         if not folder_path:
             return _err("folder_path is required")
-        prefix = p.get("prefix", "still")
+        folder_path, prefix = _confine_stills_target(p)
         fmt = p.get("format", "dpx")
         delete_after = _coerce_bool(p.get("delete_after"), True)
         cleanup = _coerce_bool(p.get("cleanup"), True)
@@ -33895,11 +34827,21 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         except OSError:
             exported = []
         file_details = []
+        inlined = 0
         for f in exported:
             fpath = os.path.join(staging, f)
             if not os.path.isfile(fpath):
                 continue
             entry = {"name": f, "path": fpath, "size": os.path.getsize(fpath)}
+            if inlined + entry["size"] > MAX_INLINE_STILL_BYTES:
+                entry["data_omitted"] = (
+                    f"{entry['size']} bytes would take this reply over {MAX_INLINE_STILL_BYTES}; "
+                    "the file was kept at 'path' instead"
+                )
+                cleanup = False
+                file_details.append(entry)
+                continue
+            inlined += entry["size"]
             # Inline file data so cleanup can safely remove files
             try:
                 with open(fpath, "rb") as fh:
@@ -34182,6 +35124,27 @@ _FUSION_GROUP_KERNEL_ACTIONS = [
 ]
 
 
+def _fusion_refused(refusal: Dict[str, Any]) -> Dict[str, Any]:
+    """The error for a write _fusion_policy refused (caller text that would run as code)."""
+    state = {k: v for k, v in refusal.items() if k not in ("code", "reason")}
+    return _err(
+        _fusion_policy.describe(refusal),
+        code=_fusion_policy.REFUSAL_CODE, category="invalid_input", retryable=False,
+        reason="This server never runs caller-supplied code, and Fusion runs Lua from "
+               "expressions, script inputs and loaded settings, and writes files "
+               "from Savers.",
+        remediation="Use a plain value, or an expression that only computes a value: numbers, "
+                    "+ - * / % ^, parentheses, comparisons, and/or/not, iif(), Point(), the "
+                    "math functions listed in the error, bare input names, and reads like "
+                    "Tool1.Center.X.",
+        state=state or None,
+    )
+
+
+def _fusion_write_refusal(tool, input_name: Any, value: Any) -> Optional[Dict[str, Any]]:
+    return _fusion_policy.input_write_refusal(_fusion_policy.tool_reg_id(tool), input_name, value)
+
+
 def _find_fusion_group(comp, group_name: str):
     tool = comp.FindTool(group_name)
     if tool:
@@ -34213,6 +35176,17 @@ def _fusion_group_advisory(include: bool) -> Dict[str, Any]:
     }
 
 
+def _save_fusion_group(group, path: str, *, overwrite: bool = False) -> bool:
+    """SaveSettings to a confined path. Its return is not reliable; a new file there is."""
+    from src.utils import output_paths as _output_paths
+
+    def save(staged):
+        group.SaveSettings(staged)
+        return True
+
+    return _output_paths.export_through(path, save, overwrite=overwrite)
+
+
 def _fusion_group_settings_export(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     group_name = p.get("group_name")
     if not group_name:
@@ -34223,12 +35197,12 @@ def _fusion_group_settings_export(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     group = _find_fusion_group(comp, str(group_name))
     if not group:
         return _err(f"GroupOperator {group_name!r} not found in comp")
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    path = _confine_planned_file({**p, "path": path}, "path")
     try:
-        group.SaveSettings(path)
+        saved = _save_fusion_group(group, path, overwrite=_coerce_bool(p.get("overwrite"), False))
     except Exception as exc:
         return _err(f"SaveSettings failed: {exc}")
-    if not os.path.isfile(path):
+    if not saved:
         return _err(f"SaveSettings did not create file at {path!r}")
     try:
         parsed = parse_setting_file(path, group_name=str(group_name))
@@ -34261,18 +35235,15 @@ def _fusion_group_settings_splice_inputs(p: Dict[str, Any]) -> Dict[str, Any]:
         return tpl_err
     if not os.path.isfile(template_path):
         return _err(f"template_path not found: {template_path}")
-    dest_path = p.get("dest_path")
-    if dest_path:
-        from src.utils import output_paths as _output_paths
+    from src.utils import output_paths as _output_paths
 
-        try:
-            dest_path = _output_paths.confine_output_path(
-                str(dest_path), field="dest_path", overwrite=_coerce_bool(p.get("overwrite"), False))
-        except _output_paths.OutputPathRefused as exc:
-            return _output_path_refused(exc)
-    else:
-        root, ext = os.path.splitext(source_path)
-        dest_path = f"{root}.patched{ext or '.setting'}"
+    root, ext = os.path.splitext(source_path)
+    try:
+        dest_path = _output_paths.confine_output_path(
+            str(p.get("dest_path") or f"{root}.patched{ext or '.setting'}"), field="dest_path",
+            overwrite=_coerce_bool(p.get("overwrite"), False), inputs=(source_path, template_path))
+    except _output_paths.OutputPathRefused as exc:
+        return _output_path_refused(exc)
     try:
         summary = splice_inputs_block(
             source_path,
@@ -34329,24 +35300,33 @@ def _fusion_group_settings_load(comp, p: Dict[str, Any]) -> Dict[str, Any]:
         return path_err
     if not os.path.isfile(settings_path):
         return _err(f"settings_path not found: {settings_path}")
+    refusal = _fusion_policy.settings_file_refusal(settings_path)
+    if refusal:
+        return _fusion_refused(refusal)
     group = _find_fusion_group(comp, str(group_name))
     if not group:
         return _err(f"GroupOperator {group_name!r} not found in comp")
+    from src.utils import output_paths as _output_paths
+
     backup_path = p.get("backup_path")
     if backup_path:
-        backup_path = os.path.abspath(str(backup_path))
+        backup_path = _output_paths.confine_output_path(os.path.abspath(str(backup_path)), field="backup_path")
     else:
         backup_path = default_backup_path(settings_path)
+        try:
+            backup_path = _output_paths.confine_output_path(backup_path)
+        except _OutputPathRefused:
+            # Settings often sit in Fusion's own folders, where tools do not write.
+            backup_path = os.path.join(_output_paths.server_output_dir(), os.path.basename(backup_path))
     try:
-        os.makedirs(os.path.dirname(backup_path) or ".", exist_ok=True)
-        group.SaveSettings(backup_path)
+        saved = _save_fusion_group(group, backup_path)
     except Exception as exc:
         return _err(f"backup SaveSettings failed: {exc}")
     # SaveSettings reports through the Lua bridge and its return is not
     # reliable, but the file it was asked to write is. This backup is the only
     # way back from the LoadSettings below, so loading without it would be an
     # irreversible replacement of the group's graph presented as a reversible one.
-    if not os.path.isfile(backup_path):
+    if not saved:
         return _err(
             f"backup SaveSettings did not create a file at {backup_path!r}",
             code="FUSION_BACKUP_NOT_WRITTEN", category="api_error", retryable=False,
@@ -34420,6 +35400,11 @@ def _fusion_comp_bulk_set_expressions(p: Dict[str, Any]) -> Dict[str, Any]:
         if missing:
             results.append({"index": index, "error": f"missing required field(s): {', '.join(missing)}"})
             continue
+        refusal = _fusion_policy.expression_refusal(op["expression"]) or _fusion_policy.code_name_refusal(op["input_name"])
+        if refusal:
+            results.append({"index": index, "error": _fusion_policy.describe(refusal),
+                             "code": _fusion_policy.REFUSAL_CODE})
+            continue
         comp, comp_err = _resolve_fusion_comp(op, require_timeline_scope=True)
         if comp_err:
             results.append({"index": index, "error": comp_err.get("error", str(comp_err))})
@@ -34427,6 +35412,11 @@ def _fusion_comp_bulk_set_expressions(p: Dict[str, Any]) -> Dict[str, Any]:
         tool = comp.FindTool(op["tool_name"])
         if not tool:
             results.append({"index": index, "error": f"Tool {op['tool_name']!r} not found"})
+            continue
+        refusal = _fusion_policy.tool_type_refusal(_fusion_policy.tool_reg_id(tool))
+        if refusal:
+            results.append({"index": index, "error": _fusion_policy.describe(refusal),
+                             "code": _fusion_policy.REFUSAL_CODE})
             continue
         undo_name = op.get("undo_name", f"MCP bulk_set_expressions #{index}")
         undo_started = False
@@ -34443,7 +35433,7 @@ def _fusion_comp_bulk_set_expressions(p: Dict[str, Any]) -> Dict[str, Any]:
             inp = tool[op["input_name"]]
             if not inp:
                 raise ValueError(f"Input {op['input_name']!r} not found on {op['tool_name']!r}")
-            inp.SetExpression(str(op["expression"]), time)
+            inp.SetExpression(op["expression"], time)
             keep_undo = True
         except Exception as exc:
             error_message = str(exc)
@@ -34551,6 +35541,11 @@ def _fusion_comp_bulk_set_inputs(p: Dict[str, Any]) -> Dict[str, Any]:
         tool = comp.FindTool(op["tool_name"])
         if not tool:
             results.append({"index": index, "error": f"Tool {op['tool_name']!r} not found"})
+            continue
+        refusal = _fusion_write_refusal(tool, op["input_name"], op["value"])
+        if refusal:
+            results.append({"index": index, "error": _fusion_policy.describe(refusal),
+                             "code": _fusion_policy.REFUSAL_CODE})
             continue
 
         undo_name = op.get("undo_name", f"MCP bulk_set_inputs #{index}")
@@ -34704,6 +35699,9 @@ def _safe_add_fusion_tool(comp, p: Dict[str, Any]):
     tool_type = p.get("tool_type")
     if not tool_type:
         return _err("tool_type is required")
+    refusal = _fusion_policy.tool_type_refusal(tool_type)
+    if refusal:
+        return _fusion_refused(refusal)
     if _coerce_bool(p.get("dry_run")):
         return _ok(tool_type=tool_type, name=p.get("name"), would_add=True)
     comp.Lock()
@@ -34738,6 +35736,10 @@ def _safe_set_fusion_inputs(comp, p: Dict[str, Any]):
     tool = comp.FindTool(tool_name)
     if not tool:
         return _err(f"Tool '{tool_name}' not found")
+    for input_name, value in inputs.items():
+        refusal = _fusion_write_refusal(tool, input_name, value)
+        if refusal:
+            return _fusion_refused(refusal)
     if _coerce_bool(p.get("dry_run")):
         return _ok(tool_name=tool_name, inputs=inputs, would_set=True)
     results = {}
@@ -34917,6 +35919,13 @@ def _fusion_add_mask(comp, p: Dict[str, Any]) -> Dict[str, Any]:
             f"(got {p.get('mask_type')!r})"
         )
 
+    raw_inputs = p.get("inputs")
+    if isinstance(raw_inputs, dict):
+        for k, v in raw_inputs.items():
+            refusal = _fusion_policy.input_write_refusal(tool_type, k, v)
+            if refusal:
+                return _fusion_refused(refusal)
+
     x = p.get("x", -1)
     y = p.get("y", -1)
     readback = _coerce_bool(p.get("readback"), True)
@@ -34967,7 +35976,6 @@ def _fusion_add_mask(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     for friendly, fusion_id in _MASK_INPUT_ALIASES.items():
         if friendly in p:
             to_set.append((fusion_id, p[friendly]))
-    raw_inputs = p.get("inputs")
     if isinstance(raw_inputs, dict):
         for k, v in raw_inputs.items():
             to_set.append((str(k), v))
@@ -35071,6 +36079,9 @@ def _fusion_set_text_plus(comp, p: Dict[str, Any]) -> Dict[str, Any]:
     if err:
         return err
     input_id = p.get("input_name", "StyledText")
+    refusal = _fusion_write_refusal(tool, input_id, text)
+    if refusal:
+        return _fusion_refused(refusal)
     readback = _coerce_bool(p.get("readback"), True)
     # No comp.Lock() around a value write — see _FUSION_VALUE_WRITE_NOTE.
     try:
@@ -35389,7 +36400,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       end_undo(keep?) -> {success}
       bulk_set_inputs(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, value
       bulk_set_expressions(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, expression
-      group_settings_export(group_name, path, include_advisory?) -> {path, published_inputs, input_count}
+      group_settings_export(group_name, path, overwrite?, include_advisory?) -> {path, published_inputs, input_count}
       group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?) -> {dest_path, summary}
         Replace a source .setting's `Inputs = ordered() { ... }` block with the matching block from template_path.
         Both files are read; neither GroupOperator is loaded into Resolve. Inner tools and outer structure are preserved.
@@ -35417,7 +36428,24 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
 
     Common tool_type values: Merge, Background, TextPlus, Transform, Blur,
       ColorCorrector, RectangleMask, EllipseMask, Tracker, MediaIn, MediaOut,
-      Loader, Saver, Glow, FilmGrain, CornerPositioner, DeltaKeyer, UltraKeyer
+      Loader, Glow, FilmGrain, CornerPositioner, DeltaKeyer, UltraKeyer
+
+    Caller text may compute a value, never run code (FUSION_CALLER_CODE_REFUSED):
+      - expressions (bulk_set_expressions) use numbers, + - * / % ^,
+        parentheses, comparisons, and/or/not, iif(c, a, b), Point(x, y), the
+        math functions abs acos asin atan atan2 ceil cos cosh deg dist dist3d
+        exp floor log log10 max min pow rad sin sinh sqrt tan tanh, bare names
+        (same-tool inputs, time, pi) and reads like Tool1.Center.X. No Lua
+        library as a read's first name, no '__' names, no strings, indexing,
+        other calls, ':' or assignment; at most 4096 chars / 40 levels deep;
+      - Custom Tool / Expression modifier text: the same plus if(c, a, b) and
+        get[rgbaz][1-3][bdw]?(x, y) pixel reads;
+      - Saver, uSaver, RunCommand, ExporterFBX cannot be added, copied, given
+        as a modifier, or have inputs written. Installed Fuse.<name> tools are
+        allowed;
+      - inputs/attrs named *Script* or *Execute* cannot be written;
+      - group_settings_load only loads a plain-data .setting: script keys may
+        hold only empty toggles, expressions must pass the rules above.
     """
     p = _params(params)
 
@@ -35465,6 +36493,9 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tool_type = p.get("tool_type")
         if not tool_type:
             return _err("tool_type is required (e.g. 'Merge', 'Transform', 'TextPlus', 'Background')")
+        refusal = _fusion_policy.tool_type_refusal(tool_type)
+        if refusal:
+            return _fusion_refused(refusal)
         x = p.get("x", -1)
         y = p.get("y", -1)
         comp.Lock()
@@ -35587,6 +36618,9 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tool = comp.FindTool(p["tool_name"])
         if not tool:
             return _err(f"Tool '{p['tool_name']}' not found")
+        refusal = _fusion_write_refusal(tool, p["input_name"], p["value"])
+        if refusal:
+            return _fusion_refused(refusal)
         # No comp.Lock() around a value write — see _FUSION_VALUE_WRITE_NOTE.
         if "time" in p:
             tool.SetInput(p["input_name"], p["value"], p["time"])
@@ -35608,6 +36642,9 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tool = comp.FindTool(p["tool_name"])
         if not tool:
             return _err(f"Tool '{p['tool_name']}' not found")
+        refusal = _fusion_policy.attrs_refusal(p["attrs"])
+        if refusal:
+            return _fusion_refused(refusal)
         tool.SetAttrs(p["attrs"])
         return _ok()
 
@@ -35622,6 +36659,10 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         tool = comp.FindTool(p["tool_name"])
         if not tool:
             return _err(f"Tool '{p['tool_name']}' not found")
+        refusal = (_fusion_write_refusal(tool, p["input_name"], p.get("value"))
+                   or _fusion_policy.tool_type_refusal(p.get("modifier")))
+        if refusal:
+            return _fusion_refused(refusal)
         # No comp.Lock() here — see _FUSION_VALUE_WRITE_NOTE. The keyframe
         # assignment below is a value write, and under a lock it reads back
         # (GetKeyFrames lists both keys) while the RENDER ignores it: measured
@@ -35704,6 +36745,10 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         if not input_name or not requested:
             return _err("add_modifier requires input_name and modifier",
                         category="invalid_input")
+        refusal = (_fusion_policy.tool_type_refusal(_fusion_modifier_id(requested))
+                   or _fusion_write_refusal(tool, input_name, None))
+        if refusal:
+            return _fusion_refused(refusal)
         inp = tool[input_name]
         if not inp:
             return _err(f"Input '{input_name}' not found on tool '{p['tool_name']}'")
@@ -35878,6 +36923,9 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         regid = src.GetAttrs().get("TOOLS_RegID")
         if not regid:
             return _err(f"Could not determine the tool type of '{p['tool_name']}'")
+        refusal = _fusion_policy.tool_type_refusal(regid)
+        if refusal:
+            return _fusion_refused(refusal)
         # Duplicate by adding a same-type tool and loading the source's settings
         # through a temp .setting FILE. Passing SaveSettings()'s in-memory table
         # back into Paste/LoadSettings fails across the Python bridge; a file path
@@ -35976,7 +37024,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
 
 # Fusion's naming rule (Fuse SDK p. 40): identifiers must match this pattern,
 # else the resulting comp will save but fail to reopen.
-_FUSE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_FUSE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _FUSE_MARKER = "@mcp-fuse"
 
 
@@ -36045,6 +37093,46 @@ def _validate_glsl_minimal(source: str) -> Dict[str, Any]:
     return {"valid": True, "errors": None, "checker": "minimal"}
 
 
+#: True while a call that already passed the install confirmation runs the
+#: installs it is made of, so one preview covers the whole call. Only set in
+#: process by _plugin_installs_confirmed; no tool parameter reaches it.
+_PLUGIN_INSTALL_CONFIRMED = contextvars.ContextVar("resolve_mcp_plugin_install_confirmed", default=False)
+
+
+@contextlib.contextmanager
+def _plugin_installs_confirmed():
+    token = _PLUGIN_INSTALL_CONFIRMED.set(True)
+    try:
+        yield
+    finally:
+        _PLUGIN_INSTALL_CONFIRMED.reset(token)
+
+
+def _plugin_install_gate(action: str, p: Dict[str, Any], *, path: str, source: Any) -> Optional[Dict[str, Any]]:
+    """Confirm-token gate for writing code Resolve or Fusion will load and run.
+
+    The token is bound to the params, so it covers this name, path and source.
+    """
+    if _PLUGIN_INSTALL_CONFIRMED.get():
+        return None
+    if not _token_supplied(p) and _confirm_token_required():
+        text = source if isinstance(source, str) else ""
+        return _issue_confirm_token(action=action, params=p, preview={
+            "operation": action,
+            "warning": "Installs code that DaVinci Resolve or Fusion loads and runs.",
+            "path": path,
+            "replaces_existing_file": os.path.exists(path),
+            "source_bytes": len(text.encode("utf-8")),
+            "source_sha256": _hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        })
+    return _consume_confirm_token(action=action, params=p)
+
+
+def _risky_override(p: Dict[str, Any]) -> Dict[str, Any]:
+    """The caller's own allow_risky_operation, passed on to the calls a call is made of."""
+    return {"allow_risky_operation": True} if p.get("allow_risky_operation") is True else {}
+
+
 @mcp.tool()
 @_guard_missing_params
 @_destructive_op("fuse_plugin")
@@ -36060,7 +37148,9 @@ def fuse_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       path() -> {fuses_dir}
       list() -> {fuses}  — Fuses with the @mcp-fuse marker comment.
       list(all=true) -> {fuses}  — All .fuse files in the directory.
-      install(name, source, overwrite?) -> {success, path}
+      install(name, source, overwrite?, confirm_token?) -> {success, path}
+        — HIGH risk: safe mode blocks it; the first call returns a preview and a
+          confirm_token, the second (same params + token) installs.
         — name: [A-Za-z_][A-Za-z0-9_]*
         — source: full Fuse source (Lua, or Lua+GLSL for view LUTs)
         — overwrite: bool (default false)
@@ -36116,9 +37206,11 @@ def fuse_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         if os.path.exists(path) and not _coerce_bool(p.get("overwrite")):
             return _err(f"Fuse '{name}' already exists at {path}. "
                         "Pass overwrite=true to replace it.")
+        gate = _plugin_install_gate("fuse_plugin.install", p, path=path, source=source)
+        if gate:
+            return gate
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(source)
+            _write_text_atomically(path, source)
         except OSError as e:
             return _err(f"Failed to write Fuse: {e}")
         return _ok(path=path,
@@ -36188,7 +37280,7 @@ def fuse_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
 
 # Fuse identifier rules don't apply to DCTL filenames, but we still want safe
 # filesystem names. Disallow path separators and shell-hostile characters.
-_DCTL_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ \-]{0,127}$")
+_DCTL_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ \-]{0,127}\Z")
 _DCTL_MARKER = "@mcp-dctl"
 _DCTL_VALID_EXT = (".dctl", ".dctle")
 
@@ -36236,7 +37328,7 @@ def _resolve_dctl_subdir(subdir: Optional[str]) -> Optional[str]:
     if not parts:
         return None
     for p in parts:
-        if p in (".", "..") or "/" in p or "\\" in p:
+        if p in (".", "..") or ":" in p:  # "C:" would leave the folder on Windows
             raise ValueError(f"Unsafe subdir segment: '{p}'")
         if p.startswith("."):
             raise ValueError(f"Hidden subdir not allowed: '{p}'")
@@ -36318,7 +37410,8 @@ def lut(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
       read(name) -> {size, title, domain_min, domain_max, entries, ...}
         — 3D .cube only; reports shape and header, never the whole table.
       install(name, source | source_path, overwrite?) -> {success, set_lut_path}
-        — source: .cube text. source_path: a file to copy in. Exactly one.
+        — source: .cube text. source_path: a LUT file to copy in (.cube, .3dl, .dat,
+          .lut, .olut; anything else is refused). Exactly one.
       remove(name) -> {success, removed}
         — MCP/ only.
       attenuate(source, strength, name) -> {success, set_lut_path, ...}
@@ -36408,7 +37501,9 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
         — category: 'lut' (default) | 'aces_idt' | 'aces_odt'
       list(category?, subdir?, all?) -> {files}
         — Default: only files with @mcp-dctl marker. Pass all=true for everything.
-      install(name, source, category?, subdir?, ext?, overwrite?) -> {success, path}
+      install(name, source, category?, subdir?, ext?, overwrite?, confirm_token?) -> {success, path}
+        — HIGH risk: safe mode blocks it; the first call returns a preview and a
+          confirm_token, the second (same params + token) installs.
         — name: filesystem-safe identifier
         — source: DCTL source as a string
         — category: 'lut' (default) | 'aces_idt' | 'aces_odt'
@@ -36509,9 +37604,11 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
         if os.path.exists(path) and not _coerce_bool(p.get("overwrite")):
             return _err(f"DCTL '{name}{ext}' already exists at {path}. "
                         "Pass overwrite=true to replace it.")
+        gate = _plugin_install_gate("dctl.install", p, path=path, source=source)
+        if gate:
+            return gate
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(source)
+            _write_text_atomically(path, source)
         except OSError as e:
             return _err(f"Failed to write DCTL: {e}")
         if cat == "lut":
@@ -36591,7 +37688,11 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
         missing = _requires_method(r, "EncryptDCTL", "21.1")
         if missing:
             return missing
-        return encrypt_dctl(r, p.get("input_path"), p.get("output_path"), p.get("expiry"), _resolve_safe_dir)
+        from src.utils import output_paths as _output_paths
+
+        return encrypt_dctl(r, p.get("input_path"),
+                            _output_paths.confine_output_path(p.get("output_path"), field="output_path"),
+                            p.get("expiry"), _resolve_safe_dir)
 
     if action == "validate":
         source = p.get("source")
@@ -36627,7 +37728,7 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # Resolve-page Lua/Python scripts must be filesystem-safe identifiers.
-_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ \-]{0,127}$")
+_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ \-]{0,127}\Z")
 _SCRIPT_MARKER = "@mcp-script"
 _SCRIPT_VALID_LANG = ("lua", "py")
 _SCRIPT_LANG_ALIASES = {"python": "py", "python3": "py"}
@@ -36869,8 +37970,7 @@ def _script_install_source(name: str, source: str, category: str, language: str,
     if os.path.exists(path) and not overwrite:
         return _err(f"Script '{name}{_SCRIPT_LANG_EXT[language]}' already exists at {path}. Pass overwrite=true to replace it.")
     try:
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(source)
+        _write_text_atomically(path, source)
     except OSError as exc:
         return _err(f"Failed to write script: {exc}")
     return _ok(
@@ -36926,17 +38026,33 @@ def _safe_install_extension(p: Dict[str, Any]) -> Dict[str, Any]:
             }),
         )
     if extension_type == "fuse":
-        return fuse_plugin("install", {"name": name, "source": source, "overwrite": _coerce_bool(p.get("overwrite"), False)})
+        gate = _plugin_install_gate("script_plugin.safe_install_extension", p,
+                                    path=_fuse_path(name), source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            return fuse_plugin("install", {"name": name, "source": source,
+                                           "overwrite": _coerce_bool(p.get("overwrite"), False),
+                                           **_risky_override(p)})
     if extension_type == "dctl":
         category = p.get("category") or dctl_templates.KIND_CATEGORY.get(kind, "lut")
-        return dctl("install", {
-            "name": name,
-            "source": source,
-            "category": category,
-            "subdir": p.get("subdir"),
-            "ext": p.get("ext", ".dctl"),
-            "overwrite": _coerce_bool(p.get("overwrite"), False),
-        })
+        try:
+            target = _dctl_path(name, p.get("subdir"), p.get("ext", ".dctl"), category)
+        except ValueError as exc:
+            return _err(str(exc))
+        gate = _plugin_install_gate("script_plugin.safe_install_extension", p, path=target, source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            return dctl("install", {
+                "name": name,
+                "source": source,
+                "category": category,
+                "subdir": p.get("subdir"),
+                "ext": p.get("ext", ".dctl"),
+                "overwrite": _coerce_bool(p.get("overwrite"), False),
+                **_risky_override(p),
+            })
     language = _normalize_script_language(p.get("language", options.get("language", "lua")))
     category = p.get("script_category", p.get("category", "Utility"))
     invalid = _validate_script_language(language)
@@ -36945,6 +38061,13 @@ def _safe_install_extension(p: Dict[str, Any]) -> Dict[str, Any]:
     validation = _validate_script_source(source, language)
     if validation.get("valid") is False:
         return _err(f"Script validation failed: {validation.get('errors')}")
+    try:
+        target = _script_path(name, category, language)
+    except ValueError as exc:
+        return _err(str(exc))
+    gate = _plugin_install_gate("script_plugin.safe_install_extension", p, path=target, source=source)
+    if gate:
+        return gate
     return _script_install_source(name, source, category, language, _coerce_bool(p.get("overwrite")))
 
 
@@ -37004,6 +38127,12 @@ def _safe_remove_extension(p: Dict[str, Any]) -> Dict[str, Any]:
     return _ok(path=path, extension_type=extension_type, name=name)
 
 
+def _probe_may_remove(p: Dict[str, Any], install: Any, existed: bool) -> bool:
+    """Clean up only a file this probe created, never one that was there before."""
+    return (_coerce_bool(p.get("cleanup"), True) and not existed
+            and isinstance(install, dict) and bool(install.get("success")))
+
+
 def _probe_fuse_lifecycle(p: Dict[str, Any]) -> Dict[str, Any]:
     name = p.get("name", "_mcp_fuse_lifecycle_probe")
     kind = p.get("kind", "color_matrix")
@@ -37023,17 +38152,25 @@ def _probe_fuse_lifecycle(p: Dict[str, Any]) -> Dict[str, Any]:
     if _coerce_bool(p.get("include_template_matrix")):
         out["template_matrix"] = _extension_template_matrix()["fuse"]
     if _coerce_bool(p.get("install")):
-        install = script_plugin("safe_install_extension", {
-            "extension_type": "fuse",
-            "name": name,
-            "source": source,
-            "overwrite": _coerce_bool(p.get("overwrite"), True),
-        })
+        existed = os.path.exists(out["path"])
+        gate = _plugin_install_gate("script_plugin.probe_fuse_lifecycle", p, path=out["path"], source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            install = script_plugin("safe_install_extension", {
+                "extension_type": "fuse",
+                "name": name,
+                "source": source,
+                "overwrite": _coerce_bool(p.get("overwrite"), False),
+                **_risky_override(p),
+            })
         out["install"] = install
         out["read"] = fuse_plugin("read", {"name": name}) if install.get("success") else None
         out["list"] = fuse_plugin("list")
-        if _coerce_bool(p.get("cleanup"), True):
-            out["remove"] = script_plugin("safe_remove_extension", {"extension_type": "fuse", "name": name})
+        out["remove"] = None
+        if _probe_may_remove(p, install, existed):
+            out["remove"] = script_plugin("safe_remove_extension", {
+                "extension_type": "fuse", "name": name, **_risky_override(p)})
     return out
 
 
@@ -37060,21 +38197,30 @@ def _probe_dctl_lifecycle(p: Dict[str, Any]) -> Dict[str, Any]:
     if _coerce_bool(p.get("include_template_matrix")):
         out["template_matrix"] = _extension_template_matrix()["dctl"]
     if _coerce_bool(p.get("install")):
-        install = script_plugin("safe_install_extension", {
-            "extension_type": "dctl",
-            "name": name,
-            "source": source,
-            "category": category,
-            "subdir": subdir,
-            "overwrite": _coerce_bool(p.get("overwrite"), True),
-        })
+        existed = os.path.exists(out["path"])
+        gate = _plugin_install_gate("script_plugin.probe_dctl_lifecycle", p, path=out["path"], source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            install = script_plugin("safe_install_extension", {
+                "extension_type": "dctl",
+                "name": name,
+                "source": source,
+                "category": category,
+                "subdir": subdir,
+                "overwrite": _coerce_bool(p.get("overwrite"), False),
+                **_risky_override(p),
+            })
         out["install"] = install
         out["read"] = dctl("read", {"name": name, "category": category, "subdir": subdir}) if install.get("success") else None
         out["list"] = dctl("list", {"category": category, "subdir": subdir})
         if _coerce_bool(p.get("refresh_luts")) and category == "lut":
             out["refresh_luts"] = project_settings("refresh_luts")
-        if _coerce_bool(p.get("cleanup"), True):
-            out["remove"] = script_plugin("safe_remove_extension", {"extension_type": "dctl", "name": name, "category": category, "subdir": subdir})
+        out["remove"] = None
+        if _probe_may_remove(p, install, existed):
+            out["remove"] = script_plugin("safe_remove_extension", {
+                "extension_type": "dctl", "name": name, "category": category, "subdir": subdir,
+                **_risky_override(p)})
     return out
 
 
@@ -37112,23 +38258,31 @@ def _probe_script_lifecycle(p: Dict[str, Any]) -> Dict[str, Any]:
     if _coerce_bool(p.get("include_template_matrix")):
         out["template_matrix"] = _extension_template_matrix()["script"]
     if _coerce_bool(p.get("install")):
-        install = script_plugin("safe_install_extension", {
-            "extension_type": "script",
-            "name": name,
-            "source": source,
-            "category": category,
-            "language": language,
-            "overwrite": _coerce_bool(p.get("overwrite"), True),
-        })
+        existed = os.path.exists(out["path"])
+        gate = _plugin_install_gate("script_plugin.probe_script_lifecycle", p, path=out["path"], source=source)
+        if gate:
+            return gate
+        with _plugin_installs_confirmed():
+            install = script_plugin("safe_install_extension", {
+                "extension_type": "script",
+                "name": name,
+                "source": source,
+                "category": category,
+                "language": language,
+                "overwrite": _coerce_bool(p.get("overwrite"), False),
+                **_risky_override(p),
+            })
         out["install"] = install
         out["read"] = script_plugin("read", {"name": name, "category": category, "language": language}) if install.get("success") else None
         out["list"] = script_plugin("list", {"category": category, "language": language})
-        if _coerce_bool(p.get("cleanup"), True):
+        out["remove"] = None
+        if _probe_may_remove(p, install, existed):
             out["remove"] = script_plugin("safe_remove_extension", {
                 "extension_type": "script",
                 "name": name,
                 "category": category,
                 "language": language,
+                **_risky_override(p),
             })
     return out
 
@@ -37195,13 +38349,16 @@ def script_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       path(category) -> {scripts_dir}
       categories() -> {categories}
       list(category?, all?, language?) -> {scripts}
-      install(name, source, category, language?, overwrite?) -> {success, path}
+      install(name, source, category, language?, overwrite?, confirm_token?) -> {success, path}
+        — HIGH risk and confirm-token gated, like every plugin install.
       remove(name, category, language) -> {success}
       read(name, category, language) -> {source}
       validate(source, language?) -> {valid, errors, checker}
       template(kind, name, options?) -> {source, kind, name, language}
         — kind: 'scaffold' | 'media_rules'
-        — options: {language: 'lua'|'py', ...kind-specific}
+        — options: {language: 'lua'|'py'}; media_rules also takes rules, variables,
+          external_data, dry_run. Without rules it writes an example that changes
+          clips when run. Unsupported rules are refused, not replaced.
       list_templates() -> {kinds}
       execute / run_inline — REMOVED in v3.0.0. This server does not execute
         caller-supplied code; install a script and run it from Workspace > Scripts.
@@ -37209,7 +38366,11 @@ def script_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
       probe_fuse_lifecycle(name?, kind?, install?, cleanup?) -> {template, validation, install?, remove?}
       probe_dctl_lifecycle(name?, kind?, category?, install?, refresh_luts?, cleanup?) -> {template, validation, install?, remove?}
       probe_script_lifecycle(name?, language?, category?, install?, cleanup?) -> {template, validation, install?, remove?}
-      safe_install_extension(extension_type, name, source?|kind?, dry_run?) -> {success}
+        — install=true makes a probe HIGH and confirm-token gated (one token for
+          the whole probe). overwrite defaults to false, and cleanup removes only
+          a file the probe created, never one that was already there.
+      safe_install_extension(extension_type, name, source?|kind?, dry_run?, confirm_token?) -> {success}
+        — HIGH and confirm-token gated; dry_run=true previews without a token.
       safe_remove_extension(extension_type, name, dry_run?) -> {success}
       refresh_or_restart_required(extension_type, category?) -> {refresh_luts, restart_required}
       extension_boundary_report(include_template_matrix?) -> {capabilities, template_matrix, dry_run_probes}
@@ -37319,9 +38480,11 @@ def script_plugin(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         if os.path.exists(path) and not _coerce_bool(p.get("overwrite")):
             return _err(f"Script '{name}{_SCRIPT_LANG_EXT[language]}' already "
                         f"exists at {path}. Pass overwrite=true to replace it.")
+        gate = _plugin_install_gate("script_plugin.install", p, path=path, source=source)
+        if gate:
+            return gate
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(source)
+            _write_text_atomically(path, source)
         except OSError as e:
             return _err(f"Failed to write script: {e}")
         return _ok(path=path, category=category, language=language,
@@ -37748,8 +38911,10 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     until it returns. Wrapping each sync tool as an async function that offloads
     to a worker thread keeps the event loop servicing the transport. Bodies are
     serialized on the Resolve gate (resolve_gate.hold) so the single-threaded
-    Resolve bridge is never entered concurrently, by this process or another. A body that outlives a client cancellation runs to
-    completion (the bridge is never left half-mutated) still holding the lock,
+    Resolve bridge is never entered concurrently, by this process or another. A
+    call that waits longer than the gate allows is answered RESOLVE_BUSY, and one
+    cancelled while it waits never runs. A body that outlives a client cancellation
+    runs to completion (the bridge is never left half-mutated) still holding the lock,
     and its result is then discarded rather than sent.
 
     Couples to mcp SDK private attrs (ToolManager._tools, Tool.fn /
@@ -37780,18 +38945,30 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             "loop, so a slow Resolve call blocks the connection until it returns.")
         return 0
 
-    def _offloaded(fn, tool_name):
+    def _fits(tool, answer):
+        """The answer, or a tool error carrying it when the tool declares another type.
+
+        The SDK checks a result against the tool's return type. A granular tool
+        declared to return text would report a schema mismatch, not "busy".
+        """
+        convert = getattr(getattr(tool, "fn_metadata", None), "convert_result", None)
+        if convert is not None:
+            try:
+                convert(answer)
+            except Exception:
+                raise RuntimeError(json.dumps(answer)) from None
+        return answer
+
+    def _offloaded(fn, tool_name, tool):
         @functools.wraps(fn)
         async def run_off_thread(**kwargs):
             label = _client_gate_label(
                 f"{tool_name}.{kwargs.get('action')}" if kwargs.get("action") else tool_name)
 
             def call():
-                try:
-                    with resolve_gate.hold(label):
-                        return fn(**kwargs)
-                except resolve_gate.ResolveGateBusy as exc:
-                    return _gate_busy_error(exc)
+                if _execution_lifecycle.is_connection_free(tool_name, kwargs.get("action")):
+                    return fn(**kwargs)
+                return _call_under_gate(label, lambda: fn(**kwargs), lambda answer: _fits(tool, answer))
             try:
                 return await anyio.to_thread.run_sync(call)
             finally:
@@ -37812,7 +38989,7 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             continue
         original = getattr(tool, "fn", None)
         try:
-            tool.fn = _offloaded(original, getattr(tool, "name", None) or getattr(original, "__name__", "tool"))
+            tool.fn = _offloaded(original, getattr(tool, "name", None) or getattr(original, "__name__", "tool"), tool)
             tool.is_async = True
         except Exception as exc:  # unexpected SDK shape — keep the original tool
             # Both or neither: an async function the SDK still believes is sync
@@ -37832,6 +39009,57 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
             f"Threaded tool dispatch left {len(left_inline)} tool(s) running inline on MCP SDK "
             f"{_mcp_sdk_version()}: {', '.join(left_inline)}")
     logger.info(f"Threaded tool dispatch installed for {wrapped} tools")
+    return wrapped
+
+
+# Resources that never call Resolve, so reading one takes no turn at its gate.
+_CONNECTION_FREE_RESOURCES = frozenset({
+    "status://mcp_version",
+    "status://caps_preset",
+    "knowledge://topics",
+    "analysis://recent_reports",
+    "capabilities://installed_tools",
+    "capabilities://install_guidance",
+})
+
+
+def _install_threaded_resource_dispatch(fastmcp) -> int:
+    """Read resources in a worker thread under the Resolve gate, never launching Resolve.
+
+    The SDK calls a resource function on the event loop, and a host may read one
+    whenever it likes: without this the read would run beside a tool call, freeze
+    the transport for as long as Resolve takes, and open Resolve when it is closed.
+    A read that cannot get its turn answers RESOLVE_BUSY.
+
+    Uses the SDK's `ResourceManager._resources` / `_templates` and their `fn`
+    (verified on mcp 1.30). A shape that no longer fits is reported, as for tools.
+    """
+    manager = getattr(fastmcp, "_resource_manager", None)
+    registered = [getattr(manager, name, None) for name in ("_resources", "_templates")]
+
+    def _offloaded(fn, uri):
+        def read(**kwargs):
+            with _resolve_acquire.never_launch():
+                return fn(**kwargs)
+
+        @functools.wraps(fn)
+        async def read_off_thread(**kwargs):
+            return await _run_gated_off_loop(
+                f"resource {uri}", lambda: read(**kwargs), connection_free=uri in _CONNECTION_FREE_RESOURCES)
+        return read_off_thread
+
+    wrapped, left_inline = 0, []
+    for entries in registered:
+        for uri, entry in (entries if isinstance(entries, dict) else {}).items():
+            try:
+                entry.fn = _offloaded(entry.fn, uri)
+                wrapped += 1
+            except Exception as exc:  # unexpected SDK shape: the original stays in place
+                left_inline.append(f"{uri} ({exc})")
+    if left_inline or not all(isinstance(entries, dict) for entries in registered):
+        _report_dispatch_problem(
+            f"Resource reads NOT moved off the event loop on MCP SDK {_mcp_sdk_version()}: "
+            f"{', '.join(left_inline) or 'its resources are not where this server expects them'}")
     return wrapped
 
 
@@ -37889,11 +39117,19 @@ _advertise_tool_actions(mcp)
 
 
 if __name__ == "__main__":
+    # Covers the compound server, --full and the networked transports alike.
+    try:
+        _destructive_hook.require_safety_providers()
+    except _destructive_hook.SafetyNotInstalled as exc:
+        logger.error(str(exc))
+        print(f"davinci-resolve-mcp: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
     # Before any tool can answer: a saved result_envelope default has to be in
     # force on the first call, not the second.
     logger.info(f"Result envelope mode: {_apply_persisted_envelope_mode()}")
     start_background_update_check(VERSION, project_dir, logger, env=_setup_update_env())
     _install_threaded_tool_dispatch(mcp)
+    _install_threaded_resource_dispatch(mcp)
 
     # --transport stdio (default) | sse | streamable-http, plus --host/--port for
     # the networked modes. Networked modes bind loopback by default and require a
@@ -37918,6 +39154,7 @@ if __name__ == "__main__":
 
         connect_at_startup()
         _install_threaded_tool_dispatch(granular_mcp)
+        _install_threaded_resource_dispatch(granular_mcp)
         if transport != "stdio":
             from src.utils.mcp_transport import run_networked
             logger.info(f"Starting granular server ({transport} transport)")

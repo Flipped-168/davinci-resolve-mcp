@@ -21,9 +21,11 @@ import logging
 import math
 import shutil
 import subprocess
+from bisect import bisect_left
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from src.utils import strata, timeline_brain_db
+from src.utils.local_media import MediaInputRefused, ffmpeg_input
 from src.utils.proc import safe_run
 
 logger = logging.getLogger("resolve-mcp.strata-analyzers")
@@ -51,6 +53,10 @@ AUDIO_SAMPLE_RATE = 16000
 FRAME_SECONDS = 0.040   # analysis window
 HOP_SECONDS = 0.010     # 100 Hz curve rate
 CURVE_RATE = 1.0 / HOP_SECONDS
+# Decoded audio is held whole: 230 MB an hour. Longer than any feature or single recording day clip.
+MAX_AUDIO_SECONDS = 4 * 3600
+# Frames turned into 64-bit arrays at once, about 20 MB.
+BLOCK_FRAMES = 4096
 
 # Word-gap thresholds (seconds). A gap shorter than PAUSE_MIN is articulation,
 # not a pause; longer than PAUSE_MAX it is silence/room, not a beat the editor
@@ -62,6 +68,7 @@ PITCH_MIN_HZ = 60.0
 PITCH_MAX_HZ = 400.0
 
 MOTION_CURVE_RATE = 10.0  # Hz
+MAX_MOTION_SECONDS = 24 * 3600
 
 
 def _ensure_tool_path() -> None:
@@ -141,18 +148,22 @@ def decode_audio(path: str, sample_rate: int = AUDIO_SAMPLE_RATE, timeout: int =
     """Decode a media file's audio to mono float32 PCM via ffmpeg."""
     cmd = [
         shutil.which("ffmpeg") or "ffmpeg",
-        "-v", "error",
-        "-i", path,
+        "-nostdin", "-v", "error",
+        *ffmpeg_input(path),
         "-map", "0:a:0",
         "-ac", "1",
         "-ar", str(sample_rate),
+        "-t", str(MAX_AUDIO_SECONDS + 1),
         "-f", "f32le",
         "-",
     ]
     proc = safe_run(cmd, capture_output=True, timeout=timeout, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg audio decode failed: {proc.stderr.decode('utf-8', 'replace')[:500]}")
-    return _np.frombuffer(proc.stdout, dtype=_np.float32)
+    samples = _np.frombuffer(proc.stdout, dtype=_np.float32)
+    if samples.size > MAX_AUDIO_SECONDS * sample_rate:
+        raise RuntimeError(f"the audio runs longer than {MAX_AUDIO_SECONDS} seconds, which is the limit for this analysis")
+    return samples
 
 
 def _audio_context(
@@ -175,10 +186,16 @@ def _audio_context(
         clip, err = _clip_row(project_root, clip_ref)
         if err:
             return None, None, err
+    if (clip["duration_seconds"] or 0) > MAX_AUDIO_SECONDS:
+        return None, None, {
+            "success": False,
+            "error": f"the clip runs {clip['duration_seconds']} seconds; the limit for this analysis is {MAX_AUDIO_SECONDS}",
+            "clip_uuid": clip["clip_uuid"],
+        }
     if samples is None:
         try:
             samples = decode_audio(clip["file_path"])
-        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        except (RuntimeError, MediaInputRefused, subprocess.TimeoutExpired) as exc:
             return None, None, {"success": False, "error": str(exc), "clip_uuid": clip["clip_uuid"]}
     if samples.size == 0:
         return None, None, {
@@ -197,9 +214,8 @@ def _frame_signal(samples: "Any", sample_rate: int) -> Tuple["Any", int, int]:
     hop_len = int(sample_rate * HOP_SECONDS)
     if len(samples) < frame_len:
         return _np.empty((0, frame_len), dtype=_np.float32), frame_len, hop_len
-    n_frames = 1 + (len(samples) - frame_len) // hop_len
-    idx = _np.arange(frame_len)[None, :] + hop_len * _np.arange(n_frames)[:, None]
-    return samples[idx], frame_len, hop_len
+    # A view, not a copy: the frames overlap, so writing them out takes four times the audio.
+    return _np.lib.stride_tricks.sliding_window_view(samples, frame_len)[::hop_len], frame_len, hop_len
 
 
 def compute_energy_curve(samples: "Any", sample_rate: int = AUDIO_SAMPLE_RATE) -> List[float]:
@@ -207,7 +223,10 @@ def compute_energy_curve(samples: "Any", sample_rate: int = AUDIO_SAMPLE_RATE) -
     frames, _, _ = _frame_signal(samples, sample_rate)
     if frames.shape[0] == 0:
         return []
-    rms = _np.sqrt(_np.mean(frames.astype(_np.float64) ** 2, axis=1))
+    rms = _np.concatenate([
+        _np.sqrt(_np.mean(frames[at:at + BLOCK_FRAMES].astype(_np.float64) ** 2, axis=1))
+        for at in range(0, frames.shape[0], BLOCK_FRAMES)
+    ])
     scale = float(_np.percentile(rms, 95)) or 1.0
     if scale <= 0:
         scale = 1.0
@@ -268,13 +287,13 @@ def compute_speech_rate_curve(
 ) -> List[float]:
     """Words/second in a centered sliding window, sampled at rate_hz."""
     n = max(1, int(math.ceil(duration_seconds * rate_hz)))
-    starts = [w.get("start_seconds") for w in words if isinstance(w.get("start_seconds"), (int, float))]
+    starts = sorted(w["start_seconds"] for w in words if isinstance(w.get("start_seconds"), (int, float)))
     out = []
     half = window_seconds / 2.0
     for i in range(n):
         t = i / rate_hz
         lo, hi = t - half, t + half
-        count = sum(1 for s in starts if lo <= s < hi)
+        count = bisect_left(starts, hi) - bisect_left(starts, lo)
         out.append(count / window_seconds)
     return out
 
@@ -461,17 +480,23 @@ def compute_beat_grid(
     if frames.shape[0] < 16:
         return {"tempo_bpm": None, "beats": [], "downbeats": [], "confidence": 0.0}
     hann = _np.hanning(win)
-    mags = _np.abs(_np.fft.rfft(frames * hann, axis=1))
-    flux = _np.diff(mags, axis=0)
-    flux[flux < 0] = 0.0
-    onset = flux.sum(axis=1)
+    parts = []
+    for at in range(0, frames.shape[0] - 1, BLOCK_FRAMES):
+        # One frame more than the block: each difference needs its neighbour.
+        mags = _np.abs(_np.fft.rfft(frames[at:at + BLOCK_FRAMES + 1] * hann, axis=1))
+        flux = _np.diff(mags, axis=0)
+        flux[flux < 0] = 0.0
+        parts.append(flux.sum(axis=1))
+    onset = _np.concatenate(parts)
     if onset.max() <= 0:
         return {"tempo_bpm": None, "beats": [], "downbeats": [], "confidence": 0.0}
     onset = onset / onset.max()
     onset = onset - onset.mean()
 
     # Tempo: autocorrelation peak in the plausible lag range.
-    ac = _np.correlate(onset, onset, mode="full")[len(onset) - 1:]
+    # By FFT: comparing every frame with every other takes hours on an hour of audio.
+    spectrum = _np.fft.rfft(onset, n=2 * len(onset))
+    ac = _np.fft.irfft(spectrum * _np.conj(spectrum))[:len(onset)]
     if ac[0] <= 0:
         return {"tempo_bpm": None, "beats": [], "downbeats": [], "confidence": 0.0}
     ac = ac / ac[0]
@@ -569,10 +594,14 @@ def run_motion_energy(project_root: str, clip_ref: Any, timeout: int = 1800) -> 
     if err:
         return err
 
+    try:
+        source = ffmpeg_input(clip["file_path"])
+    except MediaInputRefused as exc:
+        return {"success": False, "error": str(exc), "code": exc.code, "clip_uuid": clip["clip_uuid"]}
     cmd = [
         shutil.which("ffmpeg") or "ffmpeg",
-        "-v", "error",
-        "-i", clip["file_path"],
+        "-nostdin", "-v", "error",
+        *source,
         "-map", "0:v:0",
         "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YDIF:file=-",
         "-f", "null", "-",
@@ -601,6 +630,8 @@ def run_motion_energy(project_root: str, clip_ref: Any, timeout: int = 1800) -> 
                         pending_time = float(token.split(":", 1)[1])
                     except ValueError:
                         pending_time = None
+                    if pending_time is not None and not math.isfinite(pending_time):
+                        pending_time = None
         elif line.startswith("lavfi.signalstats.YDIF=") and pending_time is not None:
             try:
                 ydifs.append(float(line.split("=", 1)[1]))
@@ -612,11 +643,18 @@ def run_motion_energy(project_root: str, clip_ref: Any, timeout: int = 1800) -> 
     if not ydifs:
         return {"success": False, "error": "no video frames analyzed", "clip_uuid": clip["clip_uuid"]}
 
-    duration = times[-1] if times else (clip["duration_seconds"] or 0.0)
+    # The file's own timestamps size the curve, so one wild value could ask for any amount of it.
+    duration = max(times)
+    if duration > MAX_MOTION_SECONDS:
+        return {
+            "success": False,
+            "error": f"the video's timestamps reach {duration:.0f} seconds; the limit for this analysis is {MAX_MOTION_SECONDS}",
+            "clip_uuid": clip["clip_uuid"],
+        }
     n_out = max(1, int(math.ceil((duration or 1.0) * MOTION_CURVE_RATE)))
     buckets: List[List[float]] = [[] for _ in range(n_out)]
     for t, v in zip(times, ydifs):
-        idx = min(int(t * MOTION_CURVE_RATE), n_out - 1)
+        idx = min(max(0, int(t * MOTION_CURVE_RATE)), n_out - 1)
         buckets[idx].append(v)
     pooled = [sum(b) / len(b) if b else float("nan") for b in buckets]
     finite = sorted(v for v in pooled if not math.isnan(v))

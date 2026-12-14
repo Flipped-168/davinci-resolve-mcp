@@ -39,7 +39,7 @@ All actions are exposed through `fusion_comp`.
 | `safe_set_inputs` | Batch write inputs on one tool with optional readback classification. |
 | `safe_connect_tools` | Validate source/target tools before connecting a source output to a target input. |
 | `fusion_boundary_report` | Return graph capabilities plus a composition snapshot for the selected comp scope. |
-| `bulk_set_expressions` | Batch `SetExpression` across scoped timeline-item Fusion comps. Each op needs `tool_name`, `input_name`, `expression`, plus a timeline scope. Wraps each op in `StartUndo`/`EndUndo` + `comp.Lock`. |
+| `bulk_set_expressions` | Batch `SetExpression` across scoped timeline-item Fusion comps. Each op needs `tool_name`, `input_name`, `expression`, plus a timeline scope. Wraps each op in `StartUndo`/`EndUndo` + `comp.Lock`. Expressions are parsed first and may only compute a value: arithmetic, comparisons, `and`/`or`/`not`, `iif()`, `Point()`, listed math functions, bare names and reads like `Tool1.Center.X`; anything else (strings, Lua libraries, other calls, a leading `:`) is refused with `FUSION_CALLER_CODE_REFUSED` and its position — see `docs/SKILL.md` Fusion. |
 | `group_settings_export` | Save a named `GroupOperator`'s settings to a `.setting` file via `SaveSettings`, returning a parsed published-input summary. |
 | `group_settings_splice_inputs` | Replace the `Inputs = ordered() { ... }` block of `source_path` with the matching block from `template_path` and write `dest_path`. A caller-named `dest_path` must be inside an output root, and an existing file is replaced only with `overwrite=true`. Read-only against Resolve; pure file operation. |
 | `group_settings_load` | Backup the current group state, then `LoadSettings` from a `.setting` file. Wrapped in `StartUndo`/`EndUndo` + `comp.Lock` so Fusion's Ctrl+Z can reverse it. Backup path is returned alongside any error. |
@@ -123,7 +123,16 @@ running**, via the `fusion` tool:
 - `generate` / `generate_from_template` — write a `.comp` from a declarative spec
   or a named template (`list_templates`).
 - `to_api_calls` — compile a spec into the ordered tool-creation / input /
-  connection calls the live server then replays.
+  connection calls the live server then replays. The plan is for a clip's comp,
+  which already holds `MediaIn1` and `MediaOut1`: it wires those without adding
+  them.
+
+A spec is `{ nodes: [{ type, name, inputs, connections, effectMask }], keyframes:
+[{ tool, input, time, value }] }`. Text under `inputs` is always text, even
+`"Vol. 2"` or `"Blur1.Output"`; tools are wired only by `connections:
+{ Background: "Blur1.Output" }` and `effectMask: "Mask1.Mask"`. Number inputs can
+be keyframed; each becomes a `BezierSpline` with linear keys. Generated files are
+checked offline only, so confirm a rendered frame after importing one.
 
 Rule of thumb: author and verify the comp offline, then apply it live with
 `fusion_comp` `safe_add_tool` → `safe_set_inputs` → `safe_connect_tools` (the

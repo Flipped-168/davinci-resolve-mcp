@@ -14,6 +14,8 @@ const os = require('os');
 const { parseSilenceStarts } = require('./split');
 
 const ff = require('../ffmpeg-filter.js');
+const { writeThrough } = require('../atomic-write.js');
+const { ffmpegInput, ffprobeInput } = require('../local-media.js');
 
 const execFileAsync = promisify(execFile);
 
@@ -46,7 +48,7 @@ async function detectPops(inputPath, options = {}) {
 
   // Bandpass around 1kHz, then detect tone bursts
   const { stderr } = await execFileAsync(ffmpegPath, [
-    '-i', inputPath,
+    '-nostdin', ...ffmpegInput(inputPath, 'input'),
     '-af', ff.chain([
       ff.filter('bandpass', { f: freq, width_type: ff.text('h'), w: 200 }),
       ff.filter('silencedetect', { noise: ff.text(`${threshold}dB`), d: minDur }),
@@ -61,8 +63,8 @@ async function detectPops(inputPath, options = {}) {
   // Get file duration
   const { stdout: probeOut } = await execFileAsync(ffprobePath, [
     '-v', 'quiet', '-show_entries', 'format=duration',
-    '-of', 'csv=p=0', inputPath,
-  ]);
+    '-of', 'csv=p=0', ...ffprobeInput(inputPath, 'input'),
+  ], { timeout: 30000 });
   const totalDuration = parseFloat(probeOut.trim());
 
   // Build pop list from non-silent regions
@@ -131,7 +133,7 @@ async function trim(inputPath, outputPath, options = {}) {
   onProgress(40);
 
   // Build FFmpeg args
-  const args = ['-y', '-i', inputPath];
+  const args = ['-nostdin', '-y', ...ffmpegInput(inputPath, 'input')];
 
   if (startTime > 0) {
     args.push('-ss', String(startTime));
@@ -159,19 +161,19 @@ async function trim(inputPath, outputPath, options = {}) {
     args.push('-af', ff.chain(filters));
   }
 
-  args.push('-c:a', 'pcm_s24le', outputPath);
+  args.push('-c:a', 'pcm_s24le');
 
   onProgress(50);
 
-  await execFileAsync(ffmpegPath, args, { timeout: 300000, maxBuffer: 10 * 1024 * 1024 });
+  await writeThrough(outputPath, (staging) => execFileAsync(ffmpegPath, [...args, staging], { timeout: 300000, maxBuffer: 10 * 1024 * 1024 }));
 
   onProgress(90);
 
   // Get output duration
   const { stdout: durOut } = await execFileAsync(ffprobePath, [
     '-v', 'quiet', '-show_entries', 'format=duration',
-    '-of', 'csv=p=0', outputPath,
-  ]);
+    '-of', 'csv=p=0', ...ffprobeInput(outputPath, 'output'),
+  ], { timeout: 30000 });
   const outputDuration = parseFloat(durOut.trim());
 
   onProgress(100);

@@ -2,15 +2,16 @@
 import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import JSZip from 'jszip';
 import { subtitleSchemas, planCaptionEdit } from './subtitle-db.mjs';
 const require = createRequire(import.meta.url);
+const { openArchive } = require('../vendor/bounded-read.js');
+const { writeFileAtomic } = require('../vendor/atomic-write.js');
 const { decodePreset, setPresetInputs } = require('../vendor/drp-format/subtitle-preset.js');
 const { decodeCaption, checkCaptions } = require('../vendor/drp-format/subtitle-captions.js');
 const REFERENCES = { 'Word Highlight': 'word-highlight-track.xml', Lollipop: 'lollipop-track.xml' };
 
 async function readTimeline(path) {
-  const zip = await JSZip.loadAsync(await fs.readFile(path));
+  const zip = await openArchive(path);
   const entries = Object.keys(zip.files).filter(n => /^SeqContainer\/[^/]+\.xml$/.test(n));
   if (entries.length !== 1 || !zip.file('project.xml')) throw new Error('Expected a native single-timeline DRT export');
   const entry = entries[0], xml = await zip.file(entry).async('string');
@@ -76,7 +77,7 @@ export async function editSubtitleTimeline({ source, output, track = 1, inputs =
   // references intact; remapping only SeqContainer loses subtitle tracks.
   exported.zip.file(exported.entry, xml);
   const buffer = await exported.zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-  await fs.writeFile(output, buffer, { flag: 'wx' });
+  await writeFileAtomic(output, buffer, { overwrite: false });
   const decoded = decodePreset(patched);
   return { output, templateId: chosen.decoded.templateId, before: before?.decoded.inputs ?? null, after: decoded.inputs,
     editableInputs: decoded.editableInputs,
@@ -157,7 +158,7 @@ export async function editCaptionTimeline({ source, output, track = 1, add = [],
   const trackText = target.text.slice(0, field.index) + `<Items>${separator}${elements.join(separator)}${separator}</Items>`
     + target.text.slice(field.index + field[0].length);
   exported.zip.file(exported.entry, exported.xml.slice(0, target.offset) + trackText + exported.xml.slice(target.offset + target.text.length));
-  await fs.writeFile(output, await exported.zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), { flag: 'wx' });
+  await writeFileAtomic(output, await exported.zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), { overwrite: false });
   return { output, track, fps, added: staged.filter((s) => s.fresh).map((s) => String(s.caption.start)), replaced: p.replace.map((c) => c.id),
     deleted: p.delete, captions: final.map((c) => ({ ...c, id: String(c.start) })),
     verification: 'exported_caption_readback', restart_required: false };

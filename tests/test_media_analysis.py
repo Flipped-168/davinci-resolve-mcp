@@ -88,6 +88,7 @@ from src.utils.media_analysis import (
     _load_http_transcription_providers,
     _transcribe_with_http_provider,
     update_analysis_registry,
+    use_session_root,
     vision_is_pending_host_analysis,
 )
 from src.utils.media_analysis_jobs import (
@@ -101,6 +102,7 @@ from src.utils.media_analysis_jobs import (
     run_batch_job_slice,
     start_batch_job_runner,
 )
+from tests._analysis_folder import analysis_folder
 
 
 class ClipStub:
@@ -3361,6 +3363,13 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             self.assertTrue(cleanup["success"])
             self.assertEqual(sorted(os.listdir(source_dir)), ["synthetic_motion.mp4"])
 
+    def _use_session_root(self, tmp, params):
+        """Make the session root the way the server's entry points do, under this test's tmp."""
+        patcher = mock.patch.object(tempfile, "tempdir", os.path.realpath(tmp))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        use_session_root(params)
+
     def test_execute_session_pipeline_returns_reports_and_cleans_artifacts(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not installed")
@@ -3391,6 +3400,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                 },
                 "vision": {"enabled": True, "provider": "mock"},
             }
+            self._use_session_root(tmp, params)
             caps = detect_capabilities(env={"DAVINCI_RESOLVE_MCP_VISION_PROVIDER": "mock"})
             plan = build_plan(
                 project_name="Example Project",
@@ -3442,6 +3452,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                 "transcription": {"enabled": False},
                 "vision": {"enabled": True, "provider": HOST_CHAT_PATHS_PROVIDER},
             }
+            self._use_session_root(tmp, params)
             caps = detect_capabilities(env={})
             plan = build_plan(
                 project_name="Example Project",
@@ -3497,6 +3508,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                 "transcription": {"enabled": False},
                 "vision": {"enabled": True, "provider": HOST_CHAT_PATHS_PROVIDER},
             }
+            self._use_session_root(tmp, params)
             caps = detect_capabilities(env={})
             plan = build_plan(
                 project_name="Example Project",
@@ -4461,16 +4473,17 @@ class CleanupArtifactsTests(unittest.TestCase):
         # After the rmtree registration, so it runs first (LIFO): the test
         # reopens the DB after cleanup, and Windows cannot remove an open file.
         self.addCleanup(timeline_brain_db.close_all)
-        output_root = os.path.join(tmp, "davinci-resolve-mcp-analysis-session-abc")
-        os.makedirs(output_root)
-        db_path = timeline_brain_db.db_path_for_project(output_root)
-        self._log_one_edit(output_root, "run-before-cleanup")
-        self.assertTrue(os.path.isfile(db_path))
+        with mock.patch.object(tempfile, "tempdir", os.path.realpath(tmp)):
+            output_root = _media_analysis_module.create_session_root()
+            token, _ = _media_analysis_module._session_root_token(output_root, output_root)
+            db_path = timeline_brain_db.db_path_for_project(output_root)
+            self._log_one_edit(output_root, "run-before-cleanup")
+            self.assertTrue(os.path.isfile(db_path))
 
-        manifest = {"clips": [], "artifacts_cleaned_up": False}
-        removed = _media_analysis_module._release_session_root(
-            manifest, output_root, output_root
-        )
+            manifest = {"clips": [], "artifacts_cleaned_up": False}
+            removed = _media_analysis_module._release_session_root(
+                manifest, output_root, output_root, token
+            )
 
         self.assertTrue(removed, manifest)
         self.assertFalse(
@@ -4552,7 +4565,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
         }
 
     def test_coverage_report_empty_target_returns_zero_summary(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             coverage = build_coverage_report(
                 project_name="Empty Project",
                 project_id="v1",
@@ -4568,7 +4581,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
         self.assertIn("evidence base: no clips in target", coverage["evidence_base"])
 
     def test_coverage_report_all_current_reports_100_percent(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4610,7 +4623,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
         self.assertIn("evidence base: 1/1 clips analyzed (100%)", coverage["evidence_base"])
 
     def test_coverage_report_flags_missing_transcription_layer(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4652,7 +4665,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
         self.assertIn("transcription", clip["recommended_action"])
 
     def test_coverage_report_marks_signature_drift_as_stale(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4691,7 +4704,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
         self.assertEqual(coverage["summary"]["clips_stale"], 1)
 
     def test_coverage_report_surfaces_reuse_blocked_from_provenance_orphan(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4726,7 +4739,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
         self.assertIn("force_refresh=true", clip["recommended_action"])
 
     def test_coverage_report_min_source_trust_filters_below_threshold(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4765,7 +4778,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
         self.assertEqual(coverage["summary"]["clips_analyzed"], 0)
 
     def test_mark_registry_stale_flags_matching_entry(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4806,7 +4819,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
 
     def test_mark_registry_stale_survives_registry_rebuild(self):
         """update_analysis_registry must preserve superseded_by_relink across rebuilds."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4843,7 +4856,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
             self.assertEqual(superseded["superseded_reason"], "replace_clip")
 
     def test_coverage_report_surfaces_superseded_by_relink(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4887,7 +4900,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
 
     def test_coverage_report_fires_reuse_blocked_on_signature_drifted_provenance(self):
         """Provenance points to a report that exists but is signature-drifted → reuse_blocked, not silent stale."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4931,7 +4944,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
 
     def test_coverage_report_does_not_fire_reuse_blocked_without_provenance(self):
         """Plain stale report without Resolve-side provenance must NOT escalate to reuse_blocked."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -4970,7 +4983,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
 
     def test_analysis_root_coverage_summarizes_disk(self):
         """Standalone coverage helper powers the control panel Readiness card."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -5034,7 +5047,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
 
     def test_coverage_report_persists_source_trust_via_analysis_profile(self):
         """source_trust persisted by _build_clip_analysis_report flows through to coverage."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with analysis_folder() as tmp:
             source = os.path.join(tmp, "source", "A001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -5514,7 +5527,7 @@ class ReadthroughSinglePassTests(unittest.TestCase):
             return 0, "", ""
 
         with unittest.mock.patch.object(_media_analysis_module, "_run_command", fake_run):
-            result = _media_analysis_module._readthrough_analysis("/media/a.mov")
+            result = _media_analysis_module._readthrough_analysis(__file__)
 
         whole_file = [(args, timeout) for args, timeout in calls if "-frames:v" not in args]
         self.assertEqual(len(whole_file), 1, calls)

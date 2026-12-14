@@ -3,6 +3,7 @@
 from src.granular.common import *  # noqa: F401,F403
 from src.utils.property_values import coerce_property_value
 from src.utils.clip_colors import clip_color_refusal
+from src.utils import fusion_input_policy
 
 
 def _keyframe_api_missing(timeline_item, method_name):
@@ -1715,10 +1716,20 @@ def ti_add_fusion_comp(item_index: int = 0, track_type: str = "video", track_ind
 def ti_import_fusion_comp(file_path: str, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Import a Fusion composition from file.
 
+    The file must be plain data: a comp carrying Lua calls, render or button
+    script text, Saver/uSaver/RunCommand/ExporterFBX tools, or expressions
+    outside fusion_comp's expression language is refused
+    (FUSION_CALLER_CODE_REFUSED). Fuse.<name> and ofx.<id> tools are fine.
+
     Args:
         file_path: Path to the .comp file.
         item_index: 0-based item index. Default: 0.
     """
+    refusal = fusion_input_policy.settings_file_refusal(file_path)
+    if refusal:
+        return {"success": False, "error": {
+            "message": fusion_input_policy.describe(refusal), "code": fusion_input_policy.REFUSAL_CODE,
+            "category": "invalid_input", "retryable": False}}
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
@@ -1726,13 +1737,14 @@ def ti_import_fusion_comp(file_path: str, item_index: int = 0, track_type: str =
 
 
 @mcp.tool()
-def ti_export_fusion_comp(file_path: str, comp_index: int = 1, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
+def ti_export_fusion_comp(file_path: str, comp_index: int = 1, item_index: int = 0, track_type: str = "video", track_index: int = 1, overwrite: bool = False) -> Dict[str, Any]:
     """Export a Fusion composition to file.
 
     Args:
         file_path: Output path for the .comp file.
         comp_index: 1-based Fusion comp index. Default: 1.
         item_index: 0-based item index. Default: 0.
+        overwrite: Replace an existing file. Default: False.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
@@ -1740,7 +1752,9 @@ def ti_export_fusion_comp(file_path: str, comp_index: int = 1, item_index: int =
     comp = item.GetFusionCompByIndex(comp_index)
     if not comp:
         return {"error": f"No Fusion comp at index {comp_index}"}
-    return {"success": bool(item.ExportFusionComp(file_path, comp_index))}
+    result, refused = native_export(
+        file_path, lambda staged: item.ExportFusionComp(staged, comp_index), field="file_path", overwrite=overwrite)
+    return refused or {"success": result}
 
 
 @mcp.tool()
@@ -1901,11 +1915,15 @@ def ti_set_cdl(cdl: Dict[str, Any], item_index: int = 0, track_type: str = "vide
 
     Args:
         cdl: Dict with CDL values: {'NodeIndex': str, 'Slope': str, 'Offset': str, 'Power': str, 'Saturation': str}.
+            A null or a value that is not a finite number is refused; leave a key out to keep it neutral.
         item_index: 0-based item index. Default: 0.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
+    errors, _ = check_cdl_payload(cdl)
+    if errors:
+        return {"error": "Invalid CDL: " + "; ".join(errors)}
     return {"success": bool(item.SetCDL(_normalize_cdl(cdl)))}
 
 
@@ -2113,17 +2131,58 @@ def ti_set_clip_enabled(enabled: bool, item_index: int = 0, track_type: str = "v
     return {"success": bool(item.SetClipEnabled(enabled))}
 
 
-@mcp.tool()
-def ti_update_sidecar(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
-    """Update sidecar file for a timeline item.
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
+def ti_update_sidecar(
+    item_index: int = 0,
+    track_type: str = "video",
+    track_index: int = 1,
+    confirm_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Rewrite the RAW sidecar file (.braw sidecar, R3D .RMD) for a timeline item. Gated.
+
+    The write lands next to the camera original, outside the project: no Resolve
+    undo restores it. The first call returns a preview naming the item and its
+    media file plus a `confirm_token`; call again with that token to write.
 
     Args:
         item_index: 0-based item index. Default: 0.
+        track_type: 'video' or 'audio'. Default: 'video'.
+        track_index: 1-based track index. Default: 1.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
+    _, tl, err = _get_timeline()
+    if err:
+        return err
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    return {"success": bool(item.UpdateSidecar())}
+    from src.utils.confirm_tokens import sidecar_target, timeline_ref as _timeline_ref
+    target = sidecar_target(item)
+    gate_params = {"item_index": item_index, "track_type": track_type, "track_index": track_index}
+    tl_ref = _timeline_ref(tl)
+    if confirm_token is None and CONFIRM_TOKENS.required():
+        return CONFIRM_TOKENS.issue(
+            action="ti_update_sidecar",
+            params=gate_params,
+            target_timeline=tl_ref,
+            bound_state=target,
+            preview={
+                "operation": "ti_update_sidecar",
+                "warning": "Rewrites the RAW sidecar file next to this camera original; "
+                           "no Resolve undo restores it.",
+                "item": target,
+            },
+        )
+    blocked = CONFIRM_TOKENS.consume(
+        action="ti_update_sidecar",
+        params={**gate_params, "confirm_token": confirm_token},
+        target_timeline=tl_ref,
+        bound_state=target,
+    )
+    if blocked:
+        return blocked
+    return {"success": bool(item.UpdateSidecar()), "item": target}
 
 
 @mcp.tool()
@@ -2314,7 +2373,10 @@ def ti_assign_to_color_group(group_name: str, item_index: int = 0, track_type: s
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
         return err
-    project = resolve.GetProjectManager().GetCurrentProject()
+    pm = resolve.GetProjectManager()
+    project = pm.GetCurrentProject() if pm else None
+    if not project:
+        return {"error": "No project currently open"}
     groups = project.GetColorGroupsList()
     target = None
     if groups:
@@ -2342,13 +2404,14 @@ def ti_remove_from_color_group(item_index: int = 0, track_type: str = "video", t
 
 
 @mcp.tool()
-def ti_export_lut(export_type: str, path: str, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
+def ti_export_lut(export_type: str, path: str, item_index: int = 0, track_type: str = "video", track_index: int = 1, overwrite: bool = False) -> Dict[str, Any]:
     """Export LUT from a timeline item.
 
     Args:
         export_type: LUT type ('EXPORT_LUT_17PTCUBE', 'EXPORT_LUT_33PTCUBE', 'EXPORT_LUT_65PTCUBE', 'EXPORT_LUT_PANASONICVLUT').
         path: Output file path.
         item_index: 0-based item index. Default: 0.
+        overwrite: Replace an existing file. Default: False.
     """
     item, err = _get_timeline_item(track_type, track_index, item_index)
     if err:
@@ -2357,7 +2420,9 @@ def ti_export_lut(export_type: str, path: str, item_index: int = 0, track_type: 
         etype = _api_constant(resolve, export_type, export_type)
     except Exception:
         etype = export_type
-    return {"success": bool(item.ExportLUT(etype, path))}
+    result, refused = native_export(
+        path, lambda staged: item.ExportLUT(etype, staged), field="path", overwrite=overwrite)
+    return refused or {"success": result}
 
 
 @mcp.tool()

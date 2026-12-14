@@ -162,6 +162,7 @@ CASES = {
     ("timeline_item_color", "safe_copy_grade"): ({}, []),
     ("timeline_item_color", "copy_grades"): ({}, []),
     ("timeline_item_color", "safe_apply_drx"): ({}, []),
+    ("timeline_item", "update_sidecar"): ({}, []),
     ("timeline_item_color", "propose_grade"): ({
         "target_id": "item-1", "evidence_base": "evidence base: test",
         "frame_paths": ["/a.png", "/b.png"], "operation_class": "opaque",
@@ -435,6 +436,7 @@ class NoHandRolledTokenTestGuard(unittest.TestCase):
         ("src/cli.py", 'if isinstance(result, dict) and result.get("confirm_token"):'),
         ("src/cli.py", 'token = result["confirm_token"]'),
         ("src/utils/color_grade_live_probe.py", 'token = result.get("confirm_token")'),
+        ("src/utils/extension_authoring_live_probe.py", 'token = first.get("confirm_token")'),
         # media_analysis deepen: a cost estimate confirmed by an equality check
         # against a token derived from the shots; a blank value just re-previews.
         ("src/server.py", 'confirm_token=p.get("confirm_token") or p.get("confirmToken"),'),

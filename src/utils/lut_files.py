@@ -30,12 +30,19 @@ provided `.cube` and attenuating an existing one toward identity.
 """
 
 import os
-from typing import Any, Dict, List, Optional, Tuple
+import re
+from typing import Any, Dict, List, Optional, Tuple, Union
 
-from src.utils.lut_paths import MASTER_LUT_RELOCATE_SUBDIR, master_lut_dir
+from src.utils.lut_paths import (
+    LUT_EXTENSIONS,
+    MASTER_LUT_RELOCATE_SUBDIR,
+    has_extension,
+    master_lut_dir,
+)
+from src.utils.output_paths import write_atomically
 
-# The extensions Resolve's LUT browser picks up, matching the official MCP's list.
-LUT_EXTENSIONS = (".3dl", ".cube", ".dat", ".lut", ".olut")
+# A 129-point .cube is under 80 MB; nothing near this size is a LUT.
+MAX_LUT_BYTES = 256 * 1024 * 1024
 
 # Writes and deletes are confined to this subfolder of the master root.
 WRITABLE_SUBDIR = MASTER_LUT_RELOCATE_SUBDIR
@@ -73,13 +80,13 @@ def normalize_relative(name: str, *, default_ext: Optional[str] = None) -> str:
     if not isinstance(name, str) or not name.strip():
         raise LutPathError("name is required")
     candidate = name.strip().replace("\\", "/")
-    if candidate.startswith("/") or (len(candidate) > 1 and candidate[1] == ":"):
+    if candidate.startswith("/") or ":" in candidate:
         raise LutPathError(f"name must be relative, not an absolute path: {name!r}")
     parts = [segment.strip() for segment in candidate.split("/") if segment.strip()]
     if not parts:
         raise LutPathError("name is required")
     for segment in parts:
-        if segment in (".", ".."):
+        if segment.strip(" .") == "":
             raise LutPathError(f"unsafe path segment in {name!r}: {segment!r}")
     relative = "/".join(parts)
     if default_ext and not os.path.splitext(relative)[1]:
@@ -118,7 +125,8 @@ def list_luts(subdir: Optional[str] = None) -> Dict[str, Any]:
     if subdir:
         relative_parts = [s for s in subdir.replace("\\", "/").split("/") if s.strip()]
         for segment in relative_parts:
-            if segment in (".", ".."):
+            # "C:" would leave the folder on Windows, which also reads ".. " as "..".
+            if segment.strip(" .") == "" or ":" in segment:
                 raise LutPathError(f"unsafe subdir segment: {segment!r}")
         base = os.path.join(root, *relative_parts)
     if not os.path.isdir(base):
@@ -163,43 +171,65 @@ def list_luts(subdir: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
+def _read_lut_file(source_path: str) -> bytes:
+    """The bytes of a LUT file named by the caller. Refuses anything else."""
+    if not os.path.isfile(source_path):
+        raise LutPathError(f"source_path not found: {source_path}")
+    if not has_extension(source_path, LUT_EXTENSIONS):
+        raise LutPathError(
+            f"source_path is not a LUT file: {source_path}. Expected one of: "
+            + ", ".join(LUT_EXTENSIONS)
+        )
+    # A copy has to be byte-exact. Two of the extensions this server
+    # advertises -- .dat and .olut -- are binary, and a .cube carries its
+    # TITLE in whatever encoding the vendor wrote it in, so decoding the
+    # source as UTF-8 turned "install the LUT I already have on disk" into
+    # a UnicodeDecodeError surfacing as LUT_ERROR.
+    with open(source_path, "rb") as handle:
+        payload = handle.read(MAX_LUT_BYTES + 1)
+    if len(payload) > MAX_LUT_BYTES:
+        raise LutPathError(f"source_path is larger than {MAX_LUT_BYTES} bytes, so it is not a LUT")
+    return payload
+
+
+def _has_cube_size(payload: Union[str, bytes]) -> bool:
+    """Whether .cube content states its size, the one line the format requires."""
+    data = payload.encode("utf-8") if isinstance(payload, str) else payload
+    return re.search(rb"(?im)(?:^|\r)(?:\xef\xbb\xbf)?[ \t]*LUT_[13]D_SIZE[ \t]", data) is not None
+
+
 def install_lut(name: str, *, source: Optional[str] = None,
                 source_path: Optional[str] = None,
                 overwrite: bool = False) -> Dict[str, Any]:
     """Write a LUT into the writable subdir from text or by copying a file.
 
     Refuses an existing destination unless `overwrite` is set, so an install
-    never silently replaces something already in use.
+    never silently replaces something already in use. `source_path` must itself
+    be a LUT file: the destination is readable by every account on the machine.
     """
     if (source is None) == (source_path is None):
         raise LutPathError("provide exactly one of source (text) or source_path (a file to copy)")
     absolute, set_lut_path = resolve_writable(name)
-    existed = os.path.exists(absolute)
+    existed = os.path.lexists(absolute)  # a dangling link counts: Windows creates the file it points at
     if existed and not overwrite:
         raise LutPathError(
             f"{set_lut_path} already exists. Pass overwrite=true to replace it."
         )
     if source_path is not None:
-        if not os.path.isfile(source_path):
-            raise LutPathError(f"source_path not found: {source_path}")
-        # A copy has to be byte-exact. Two of the extensions this server
-        # advertises -- .dat and .olut -- are binary, and a .cube carries its
-        # TITLE in whatever encoding the vendor wrote it in, so decoding the
-        # source as UTF-8 turned "install the LUT I already have on disk" into
-        # a UnicodeDecodeError surfacing as LUT_ERROR.
-        with open(source_path, "rb") as handle:
-            payload = handle.read()
+        payload = _read_lut_file(source_path)
     else:
         payload = source
     if not payload.strip():
         raise LutPathError("refusing to install an empty LUT")
+    if absolute.lower().endswith(".cube") and not _has_cube_size(payload):
+        raise LutPathError("not a .cube LUT: it has no LUT_3D_SIZE or LUT_1D_SIZE line")
     os.makedirs(os.path.dirname(absolute), exist_ok=True)
-    if isinstance(payload, bytes):
-        with open(absolute, "wb") as handle:
-            handle.write(payload)
-    else:
-        with open(absolute, "w", encoding="utf-8") as handle:
-            handle.write(payload)
+    data = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+    try:
+        with write_atomically(absolute, overwrite=overwrite) as staging, open(staging, "wb") as handle:
+            handle.write(data)
+    except FileExistsError:
+        raise LutPathError(f"{set_lut_path} already exists. Pass overwrite=true to replace it.")
     return {
         "success": True,
         "path": absolute,
@@ -289,11 +319,14 @@ def attenuate_lut(source: str, strength: float, name: str) -> Dict[str, Any]:
     if not os.path.isfile(source_absolute):
         raise LutPathError(f"source LUT not found under the master LUT dir: {source_relative}")
     absolute, set_lut_path = resolve_writable(name)
-    if os.path.exists(absolute):
+    if os.path.lexists(absolute):
         raise LutPathError(f"{set_lut_path} already exists. Choose another name.")
     os.makedirs(os.path.dirname(absolute), exist_ok=True)
-    summary = cube_lut.attenuate_file(source_absolute, value, absolute,
-                                      title_suffix=f"@{value:g}")
+    try:
+        summary = cube_lut.attenuate_file(source_absolute, value, absolute,
+                                          title_suffix=f"@{value:g}", overwrite=False)
+    except FileExistsError:
+        raise LutPathError(f"{set_lut_path} already exists. Choose another name.")
     summary.update({
         "success": True,
         "source": source_relative,

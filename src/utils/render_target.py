@@ -45,3 +45,43 @@ def missing_target_dir_error(settings: Any) -> Optional[Dict[str, Any]]:
         "remediation": "Create the directory first, or pass an existing TargetDir.",
         "state": {"TargetDir": target},
     }
+
+
+def confine_render_output(settings: Any) -> Any:
+    """`settings` with a TargetDir the caller named checked as an output folder.
+
+    Raises OutputPathRefused for a folder outside the output roots, or for a
+    CustomName that is a path. Settings that name no folder are left alone, so a
+    project whose folder was chosen in Resolve keeps rendering there.
+    """
+    if not isinstance(settings, dict):
+        return settings
+    from src.utils import output_paths
+
+    settings = dict(settings)
+    target = settings.get("TargetDir")
+    if target is not None:
+        settings["TargetDir"] = output_paths.confine_output_path(target, field="TargetDir", kind="dir")
+    if settings.get("CustomName"):
+        output_paths.confine_file_prefix(settings["CustomName"], field="CustomName")
+    return settings
+
+
+def quick_export_upload_preview(preset: Any, target_dir: Any = None) -> Dict[str, Any]:
+    """What a confirm token for a Quick Export with EnableUpload agrees to.
+
+    The scripting API names no upload service: the Quick Export preset decides
+    it (YouTube, Vimeo, Frame.io, ...), with the account Resolve is signed in
+    to. So the preview names the preset as the destination, and the token is
+    bound to it.
+    """
+    return {
+        "operation": "quick_export with EnableUpload",
+        "warning": "Renders the current timeline and uploads it to an internet service.",
+        "preset": preset,
+        "upload_destination": (
+            f"the service the Quick Export preset {preset!r} uploads to, "
+            "with the account DaVinci Resolve is signed in to"
+        ),
+        "target_dir": target_dir,
+    }

@@ -133,7 +133,7 @@ The command starts a loopback-only server and opens the control panel in your br
 | Mode | Entry point | Tools | Best for |
 |------|-------------|-------|----------|
 | Compound | `src/server.py` | 37 | Default mode for most assistants. Related Resolve operations are grouped behind action parameters to keep context usage low. |
-| Full / granular | `src/server.py --full` or `src/resolve_mcp_server.py` | 390 | Power users who want one MCP tool per Resolve API method. |
+| Full / granular | `src/server.py --full` | 390 | Power users who want one MCP tool per Resolve API method. |
 
 The compound server is recommended unless you specifically need the granular one-tool-per-method surface.
 
@@ -420,7 +420,7 @@ The default server is a local stdio process launched by your MCP client; it does
 |--------|-------|
 | MCP Tools | **37** compound / **390** granular (live server) |
 | Advanced (offline) tools | **18** — .drp/.drt/.drx + DB authoring, no Resolve running |
-| Kernel Actions | **136** guarded workflow actions across 9 compound tools |
+| Kernel Actions | **137** guarded workflow actions across 9 compound tools |
 | API Methods Covered | **361/361** (100%) |
 | Methods Live Tested | **349/361** (96.7%) |
 | Live Test Pass Rate | **349/349** (100%) |

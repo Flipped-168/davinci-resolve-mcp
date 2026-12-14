@@ -32,6 +32,9 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
+from .input_limits import read_text
+from src.utils.output_paths import write_text_atomically
+
 # NOTE: the fuzzy media matcher (formerly src.utils.media_conform) + the conform
 # oracle/verify helpers moved to the Node davinci-resolve-advanced MCP, where the
 # whole conform/relink/frame-verify surface lives (editorial.match_references +
@@ -251,8 +254,7 @@ def analyze_timeline_xml(path: str) -> Dict[str, Any]:
     Returns a report dict describing how many clipitems would be kept vs. removed
     (missing media / generators). Pure parsing — does not touch Resolve.
     """
-    with open(path, "r", encoding="utf-8-sig") as fh:
-        raw = fh.read()
+    raw = read_text(path, encoding="utf-8-sig")
     root = ET.fromstring(raw)
     seq = root.find("sequence")
     if seq is None:
@@ -326,8 +328,7 @@ def sanitize_timeline_xml(path: str, out_dir: Optional[str] = None,
     never silently applied. Clips that still cannot be resolved (and generators) are
     removed. ``scan_caps`` overrides the candidate-scan bounds.
     """
-    with open(path, "r", encoding="utf-8-sig") as fh:
-        raw = fh.read()
+    raw = read_text(path, encoding="utf-8-sig")
     root = ET.fromstring(raw)
     seq = root.find("sequence")
     if seq is None:
@@ -382,10 +383,7 @@ def sanitize_timeline_xml(path: str, out_dir: Optional[str] = None,
     base = os.path.splitext(os.path.basename(path))[0]
     out_path = os.path.join(out_dir, f"{base}.sanitized.xml")
     body = ET.tostring(root, encoding="unicode")
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n')
-        fh.write(body)
-        fh.write("\n")
+    write_text_atomically(out_path, f'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n{body}\n')
 
     def _clean(entries):
         return [{k: v for k, v in e.items() if not k.startswith("_")} for e in entries]

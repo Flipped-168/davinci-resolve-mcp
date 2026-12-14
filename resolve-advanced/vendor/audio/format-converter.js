@@ -14,6 +14,9 @@ const fs = require('fs').promises;
 const path = require('path');
 const os = require('os');
 
+const { writeThrough } = require('../atomic-write.js');
+const { ffmpegInput, ffprobeInput } = require('../local-media.js');
+
 const execFileAsync = promisify(execFile);
 
 // ── Conversion Presets ────────────────────────────────────────────────────
@@ -152,8 +155,8 @@ async function probeAudio(inputPath) {
     '-print_format', 'json',
     '-show_streams',
     '-show_format',
-    inputPath,
-  ]);
+    ...ffprobeInput(inputPath, 'input'),
+  ], { timeout: 30000 });
 
   const info = JSON.parse(stdout);
   const stream = info.streams?.find(s => s.codec_type === 'audio');
@@ -219,7 +222,7 @@ async function convert(inputPath, outputPath, options = {}) {
   onProgress(10);
 
   // Build FFmpeg args
-  const args = ['-y', '-i', inputPath];
+  const args = ['-nostdin', '-y', ...ffmpegInput(inputPath, 'input')];
 
   // Codec
   args.push('-acodec', codec);
@@ -256,15 +259,13 @@ async function convert(inputPath, outputPath, options = {}) {
     args.push('-map_metadata', '-1');
   }
 
-  args.push(outputPath);
-
   onProgress(20);
 
   // Run conversion
-  await execFileAsync('ffmpeg', args, {
+  await writeThrough(outputPath, (staging) => execFileAsync('ffmpeg', [...args, staging], {
     timeout: 300000, // 5 min
     maxBuffer: 10 * 1024 * 1024,
-  });
+  }));
 
   onProgress(90);
 

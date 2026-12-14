@@ -1,12 +1,30 @@
 """Project, render, cache, cloud, and project-property tools."""
 
 from src.granular.common import *  # noqa: F401,F403
-from src.utils.bool_params import recognised_bool
 from src.utils.page_lock import restoring_page
+from src.utils import project_switch
 from src.utils.project_cleanup import stop_render_before_close
-from src.utils.render_target import missing_target_dir, missing_target_dir_message
+from src.utils.bool_params import coerce_bool
+from src.utils.output_paths import OutputPathRefused
+from src.utils.quick_export import run_quick_export
+from src.utils.render_settings import coerce_bools
+from src.utils.render_start import StartRefused, start_render
+from src.utils.render_target import (
+    confine_render_output,
+    missing_target_dir,
+    missing_target_dir_message,
+    quick_export_upload_preview,
+)
 
 resolve = ResolveProxy()
+
+
+def _added(result, **kept) -> Dict[str, Any]:
+    """Reply for a project import, restore or database switch."""
+    if not result.ok:
+        return {"success": False, "error": result.text, **kept}
+    return {"success": True, **kept, **result.note()}
+
 
 @mcp.resource("resolve://projects")
 def list_projects() -> List[str]:
@@ -115,7 +133,10 @@ def set_project_setting(setting_name: str, setting_value: Any) -> str:
 @mcp.tool()
 def open_project(name: str) -> str:
     """Open a project by name.
-    
+
+    Saves the open project first. Refuses, changing nothing, when it cannot be saved, is
+    rendering, or is a never-saved "Untitled Project" that is not empty.
+
     Args:
         name: The name of the project to open
     """
@@ -132,20 +153,23 @@ def open_project(name: str) -> str:
     
     # Check if project exists
     projects = project_manager.GetProjectListInCurrentFolder()
+    if projects is None:
+        return "Error: Resolve did not list its projects"
     if name not in projects:
         return f"Error: Project '{name}' not found. Available projects: {', '.join(projects)}"
     
-    result = project_manager.LoadProject(name)
-    if result:
-        return f"Successfully opened project '{name}'"
-    else:
-        return f"Failed to open project '{name}'"
+    result = project_switch.switch_project(
+        project_manager, lambda: project_manager.LoadProject(name), f"open {name!r}", name=name)
+    return f"Successfully opened project '{name}'" if result.ok else f"Error: {result.text}"
 
 
 @mcp.tool()
 def create_project(name: str, media_location_path: Optional[str] = None) -> str:
-    """Create a new project with the given name.
-    
+    """Create a new project with the given name, and open it.
+
+    Saves the open project first. Refuses, changing nothing, when it cannot be saved, is
+    rendering, or is a never-saved "Untitled Project" that is not empty.
+
     Args:
         name: The name for the new project
         media_location_path: Optional project media location path (Resolve 20.2.2+).
@@ -163,6 +187,8 @@ def create_project(name: str, media_location_path: Optional[str] = None) -> str:
     
     # Check if project already exists
     projects = project_manager.GetProjectListInCurrentFolder()
+    if projects is None:
+        return "Error: Resolve did not list its projects"
     if name in projects:
         return f"Error: Project '{name}' already exists"
     
@@ -170,13 +196,10 @@ def create_project(name: str, media_location_path: Optional[str] = None) -> str:
         version = resolve.GetVersion() or [0]
         if version[0] < 20 or (version[0] == 20 and len(version) > 2 and (version[1], version[2]) < (2, 2)):
             return "Error: ProjectManager.CreateProject media_location_path requires DaVinci Resolve 20.2.2+"
-        result = project_manager.CreateProject(name, media_location_path)
-    else:
-        result = project_manager.CreateProject(name)
-    if result:
-        return f"Successfully created project '{name}'"
-    else:
-        return f"Failed to create project '{name}'"
+    args = (name, media_location_path) if media_location_path else (name,)
+    result = project_switch.switch_project(
+        project_manager, lambda: project_manager.CreateProject(*args), f"create {name!r}", name=name)
+    return f"Successfully created project '{name}'" if result.ok else f"Error: {result.text}"
 
 
 @mcp.tool()
@@ -209,28 +232,19 @@ def save_project() -> str:
 @mcp.tool()
 @granular_destructive_op()
 def close_project() -> str:
-    """Close the current project.
-    
-    This closes the current project without saving. If you need to save, use the save_project function first.
+    """Save and close the current project.
+
+    Saves the open project first. Refuses, changing nothing, when it cannot be saved, is
+    rendering, or is a never-saved "Untitled Project" that is not empty.
     """
-    pm, current_project = get_current_project()
-    if not current_project:
-        return "Error: No project currently open"
-    
-    project_name = current_project.GetName()
-    
-    # Close the project
-    try:
-        result = project_manager.CloseProject(current_project)
-        if result:
-            logger.info(f"Project '{project_name}' closed successfully")
-            return f"Successfully closed project '{project_name}'"
-        else:
-            logger.error(f"Failed to close project '{project_name}'")
-            return f"Failed to close project '{project_name}'"
-    except Exception as e:
-        logger.error(f"Error closing project: {str(e)}")
-        return f"Error closing project: {str(e)}"
+    resolve = get_resolve()
+    if resolve is None:
+        return "Error: Not connected to DaVinci Resolve"
+    pm = resolve.GetProjectManager()
+    result = project_switch.close_open_project(pm)
+    if not result.ok:
+        return f"Error: {result.text}"
+    return f"Successfully closed project '{result.name}'"
 
 
 @mcp.resource("resolve://cache/settings")
@@ -729,7 +743,7 @@ def get_project_info_endpoint() -> Dict[str, Any]:
 @granular_destructive_op()
 def archive_project(project_name: str, archive_path: str, archive_src_media: bool = False,
                     archive_render_cache: bool = False, archive_proxy_media: bool = False,
-                    acknowledge_trap: bool = False) -> Dict[str, Any]:
+                    acknowledge_trap: bool = False, overwrite: bool = False) -> Dict[str, Any]:
     """Archive a project to a file. On Resolve 21.1.0.14 this never produces an archive.
 
     Measured: with source media and proxies off, ArchiveProject returns False and
@@ -745,6 +759,7 @@ def archive_project(project_name: str, archive_path: str, archive_src_media: boo
         archive_render_cache: Include render cache. Default: False.
         archive_proxy_media: Include proxy media. Crashes Resolve 21.1.0.14. Default: False.
         acknowledge_trap: Must be true to send either crashing flag.
+        overwrite: Replace an existing file. Default: False.
     """
     from src.utils import archive_guard
     flags, flag_err = archive_guard.read_flags({
@@ -760,6 +775,10 @@ def archive_project(project_name: str, archive_path: str, archive_src_media: boo
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
+    archive_path, refused = confined_output(archive_path, field="archive_path", overwrite=overwrite)
+    if refused:
+        return refused
+    os.makedirs(os.path.dirname(archive_path), exist_ok=True)
     native = pm.ArchiveProject(project_name, archive_path, flags["src_media"],
                                flags["render_cache"], flags["proxy_media"])
     return archive_guard.outcome(native, flags, project_name=project_name,
@@ -768,11 +787,13 @@ def archive_project(project_name: str, archive_path: str, archive_src_media: boo
 
 @mcp.tool()
 @granular_destructive_op()
-def delete_project(project_name: str) -> Dict[str, Any]:
+def delete_project(project_name: str, close_current: bool = False) -> Dict[str, Any]:
     """Delete a project from the current database. WARNING: This is irreversible.
 
     Args:
         project_name: Name of the project to delete.
+        close_current: The open project is refused unless this is true, which saves
+            it, closes it and then deletes it.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -781,8 +802,10 @@ def delete_project(project_name: str) -> Dict[str, Any]:
     # DeleteProject is flaky (silently returns False when the target is/was
     # current, transient first-attempt failures); route through the retry+switch
     # guard (#19).
-    from src.utils.project_cleanup import delete_project_safely
-    deleted = delete_project_safely(pm, project_name)
+    deleted = project_switch.delete_project(pm, project_name, close_current=coerce_bool(close_current))
+    refused = deleted.get("refused")
+    if refused:
+        return {"success": False, "project_name": project_name, "error": refused.text}
     return {"success": bool(deleted.get("success")), "project_name": project_name, "delete_detail": deleted}
 
 
@@ -835,8 +858,7 @@ def goto_root_project_folder() -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
-    result = pm.GotoRootFolder()
-    return {"success": bool(result)}
+    return _added(project_switch.change_folder(pm, lambda: pm.GotoRootFolder()))
 
 
 @mcp.tool()
@@ -846,8 +868,7 @@ def goto_parent_project_folder() -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
-    result = pm.GotoParentFolder()
-    return {"success": bool(result)}
+    return _added(project_switch.change_folder(pm, lambda: pm.GotoParentFolder()))
 
 
 @mcp.tool()
@@ -872,13 +893,15 @@ def open_project_folder(folder_name: str) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
-    result = pm.OpenFolder(folder_name)
-    return {"success": bool(result), "folder_name": folder_name}
+    return _added(project_switch.change_folder(pm, lambda: pm.OpenFolder(folder_name)), folder_name=folder_name)
 
 
 @mcp.tool()
 def import_project_from_file(file_path: str) -> Dict[str, Any]:
     """Import a project from a .drp file.
+
+    Saves the open project first. Refuses, changing nothing, when it cannot be saved, is
+    rendering, or is a never-saved "Untitled Project" that is not empty.
 
     Args:
         file_path: Absolute path to the .drp project file.
@@ -887,30 +910,37 @@ def import_project_from_file(file_path: str) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
-    result = pm.ImportProject(file_path)
-    return {"success": bool(result), "file_path": file_path}
+    result = project_switch.add_project(pm, lambda: pm.ImportProject(file_path), f"import {file_path!r}")
+    return _added(result, file_path=file_path, open_project=result.name)
 
 
 @mcp.tool()
-def export_project_to_file(project_name: str, file_path: str, with_stills_and_luts: bool = True) -> Dict[str, Any]:
+def export_project_to_file(project_name: str, file_path: str, with_stills_and_luts: bool = True,
+                           overwrite: bool = False) -> Dict[str, Any]:
     """Export a project to a .drp file.
 
     Args:
         project_name: Name of the project to export.
         file_path: Absolute path for the exported .drp file.
         with_stills_and_luts: Include stills and LUTs in export. Default: True.
+        overwrite: Replace an existing file. Default: False.
     """
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
-    result = pm.ExportProject(project_name, file_path, with_stills_and_luts)
-    return {"success": bool(result), "project_name": project_name, "file_path": file_path}
+    result, refused = native_export(
+        file_path, lambda staged: pm.ExportProject(project_name, staged, with_stills_and_luts),
+        field="file_path", overwrite=overwrite)
+    return refused or {"success": result, "project_name": project_name, "file_path": file_path}
 
 
 @mcp.tool()
 def restore_project(file_path: str) -> Dict[str, Any]:
     """Restore a project from an archive (.dra) file.
+
+    Saves the open project first. Refuses, changing nothing, when it cannot be saved, is
+    rendering, or is a never-saved "Untitled Project" that is not empty.
 
     Args:
         file_path: Absolute path to the .dra archive file.
@@ -919,8 +949,8 @@ def restore_project(file_path: str) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
-    result = pm.RestoreProject(file_path)
-    return {"success": bool(result), "file_path": file_path}
+    result = project_switch.add_project(pm, lambda: pm.RestoreProject(file_path), f"restore {file_path!r}")
+    return _added(result, file_path=file_path, open_project=result.name)
 
 
 @mcp.tool()
@@ -948,7 +978,10 @@ def get_database_list() -> Dict[str, Any]:
 @mcp.tool()
 @granular_destructive_op()
 def set_current_database(db_info: Dict[str, str]) -> Dict[str, Any]:
-    """Switch to a different database.
+    """Switch to a different database, which closes the open project.
+
+    Saves the open project first. Refuses, changing nothing, when it cannot be saved, is
+    rendering, or is a never-saved "Untitled Project" that is not empty.
 
     Args:
         db_info: Database info dict with keys 'DbType' and 'DbName'. Example: {"DbType": "Disk", "DbName": "Local Database"}
@@ -957,8 +990,7 @@ def set_current_database(db_info: Dict[str, str]) -> Dict[str, Any]:
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
-    result = pm.SetCurrentDatabase(db_info)
-    return {"success": bool(result), "database": db_info}
+    return _added(project_switch.switch_database(pm, db_info), database=db_info)
 
 
 @mcp.tool()
@@ -1061,8 +1093,11 @@ def get_render_job_list() -> Dict[str, Any]:
 
 
 @mcp.tool()
-def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mode: bool = False) -> Dict[str, Any]:
-    """Start rendering jobs. If no job IDs specified, renders all queued jobs.
+def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mode: bool = False,
+                         all: bool = False) -> Dict[str, Any]:
+    """Start rendering the named jobs, or with all=True the whole queue.
+
+    Without either, nothing starts and the refusal lists the queued jobs.
 
     StartRendering is state-dependent on Resolve 21.1 (api_truth
     'Project.StartRendering'): a freshly configured job can return False and
@@ -1070,8 +1105,9 @@ def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mod
     output file afterwards; this tool does not retry.
 
     Args:
-        job_ids: Optional list of job IDs to render. If None, renders all.
+        job_ids: The job IDs to render.
         is_interactive_mode: If True, enables interactive rendering mode.
+        all: True to render every job in the queue. Not together with job_ids.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -1079,11 +1115,10 @@ def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mod
     project = resolve.GetProjectManager().GetCurrentProject()
     if not project:
         return {"error": "No project currently open"}
-    if job_ids:
-        result = project.StartRendering(job_ids, is_interactive_mode)
-    else:
-        result = project.StartRendering(is_interactive_mode)
-    return {"success": bool(result)}
+    try:
+        return {"success": start_render(project, job_ids, coerce_bool(all), coerce_bool(is_interactive_mode))}
+    except StartRefused as exc:
+        return {"success": False, "error": str(exc), "queued_jobs": exc.jobs}
 
 
 @mcp.tool()
@@ -1179,8 +1214,9 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     Args:
         settings: Dict of render settings. All documented keys are forwarded:
             SelectAllFrames (bool), MarkIn (int), MarkOut (int),
-            TargetDir (str; must be an existing directory, refused before the
-            call otherwise), CustomName (str), UniqueFilenameStyle (0=Prefix/1=Suffix),
+            TargetDir (str; must be an existing directory inside the output
+            folders, refused before the call otherwise), CustomName (str; a name,
+            not a path), UniqueFilenameStyle (0=Prefix/1=Suffix),
             ExportVideo (bool), ExportAudio (bool), FormatWidth (int),
             FormatHeight (int), FrameRate (float), PixelAspectRatio (float),
             VideoQuality (int/str), AudioCodec (str), AudioBitDepth (int),
@@ -1189,21 +1225,23 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
             AlphaMode (int), NetworkOptimization (bool), ClipStartFrame (int),
             TimelineStartTimecode (str), ReplaceExistingFilesInPlace (bool),
             ExportSubtitle (bool), SubtitleFormat ("BurnIn", "EmbeddedCaptions", "SeparateFile"),
-            and the Resolve 21.1 typed keys UseUniqueFilenames (bool; "true"/"false"
-            strings are coerced, anything else is refused before the call) and
+            and the Resolve 21.1 typed keys UseUniqueFilenames (bool) and
             AudioFormat (audio file extension, e.g. "wav"; documented for
-            ExportVideo false). A True return means the settings were taken, not
+            ExportVideo false). For every bool key "true"/"false" strings are
+            coerced and anything else is refused before the call. A True return means the settings were taken, not
             that a render will succeed: verify job status and the output file
             after starting (see api_truth 'Project.StartRendering').
     """
-    if isinstance(settings, dict) and "UseUniqueFilenames" in settings:
-        coerced = recognised_bool(settings["UseUniqueFilenames"])
-        if coerced is None:
-            return {"error": "UseUniqueFilenames must be a boolean (true/false)"}
-        settings = dict(settings, UseUniqueFilenames=coerced)
+    settings, bool_errors = coerce_bools(settings)
+    if bool_errors:
+        return {"error": "; ".join(bool_errors)}
     missing_target = missing_target_dir(settings)
     if missing_target is not None:
         return {"error": missing_target_dir_message(missing_target)}
+    try:
+        settings = confine_render_output(settings)
+    except OutputPathRefused as exc:
+        return {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
@@ -1347,8 +1385,8 @@ def get_render_resolutions(format_name: str, codec_name: str) -> Dict[str, Any]:
     """Get available render resolutions for a format/codec combination.
 
     Args:
-        format_name: Render format (e.g. 'mp4').
-        codec_name: Codec name (e.g. 'H264').
+        format_name: Render format id or display name (e.g. 'mp4', 'QuickTime').
+        codec_name: Codec id or display name (e.g. 'H264', 'H.264').
     """
     resolve = get_resolve()
     if resolve is None:
@@ -1356,7 +1394,10 @@ def get_render_resolutions(format_name: str, codec_name: str) -> Dict[str, Any]:
     project = resolve.GetProjectManager().GetCurrentProject()
     if not project:
         return {"error": "No project currently open"}
-    resolutions = project.GetRenderResolutions(format_name, codec_name)
+    # Ids, not the names Resolve shows; see set_current_render_format_and_codec.
+    format_id = render_format_id_from_formats(project.GetRenderFormats() or {}, format_name)
+    codec_id = render_codec_id_from_codecs(project.GetRenderCodecs(format_id) or {}, codec_name)
+    resolutions = project.GetRenderResolutions(format_id, codec_id)
     return {"format": format_name, "codec": codec_name, "resolutions": resolutions if resolutions else []}
 
 
@@ -1422,11 +1463,12 @@ def load_burn_in_preset(preset_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def export_current_frame_as_still(file_path: str) -> Dict[str, Any]:
+def export_current_frame_as_still(file_path: str, overwrite: bool = False) -> Dict[str, Any]:
     """Export the current frame as a still image.
 
     Args:
         file_path: Absolute path for the exported still image.
+        overwrite: Replace an existing file. Default: False.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -1434,8 +1476,9 @@ def export_current_frame_as_still(file_path: str) -> Dict[str, Any]:
     project = resolve.GetProjectManager().GetCurrentProject()
     if not project:
         return {"error": "No project currently open"}
-    result = project.ExportCurrentFrameAsStill(file_path)
-    return {"success": bool(result), "file_path": file_path}
+    result, refused = native_export(
+        file_path, project.ExportCurrentFrameAsStill, field="file_path", overwrite=overwrite)
+    return refused or {"success": result, "file_path": file_path}
 
 
 @mcp.tool()
@@ -1554,25 +1597,56 @@ def get_quick_export_render_presets() -> Dict[str, Any]:
     return {"presets": presets if presets else []}
 
 
-@mcp.tool()
+def _quick_export_risk(params: Dict[str, Any]) -> Optional[str]:
+    """An upload goes to an internet service: HIGH, like the compound quick_export."""
+    return "high" if coerce_bool(params.get("enable_upload")) else None
+
+
+# Destructive and open-world: a render replaces an existing output file of the
+# same name, and EnableUpload sends the result to an internet service.
+@mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
+@granular_destructive_op(risk_for=_quick_export_risk)
 def render_with_quick_export(
     preset_name: str,
     target_dir: Optional[str] = None,
     custom_name: Optional[str] = None,
     video_quality: Optional[Any] = None,
     enable_upload: Optional[bool] = None,
+    confirm_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Render the current timeline using a Quick Export preset.
 
     Mirrors Project.RenderWithQuickExport(preset_name, {param_dict}) per docs line 179.
+    success is False when Resolve reports a failure or no playable file landed in
+    target_dir. finished is None when Resolve did not say and there is no
+    target_dir to look in.
 
     Args:
         preset_name: Name of the Quick Export preset (from get_quick_export_render_presets).
-        target_dir: Output directory; maps to TargetDir in param_dict.
+        target_dir: Output directory inside the output folders; maps to TargetDir in param_dict.
         custom_name: Output filename; maps to CustomName.
         video_quality: Video quality setting (int or string per render-settings spec); maps to VideoQuality.
         enable_upload: Enable direct upload for supported web presets; maps to EnableUpload.
+            An upload is HIGH risk: safe mode blocks it, and the first call returns a
+            preview naming the preset and a confirm_token to send back.
+        confirm_token: The token from that preview.
     """
+    try:
+        target_dir = confine_render_output({"TargetDir": target_dir, "CustomName": custom_name})["TargetDir"]
+    except OutputPathRefused as exc:
+        return {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
+    if coerce_bool(enable_upload):
+        gate_params = {"preset_name": preset_name, "target_dir": target_dir,
+                       "custom_name": custom_name, "video_quality": video_quality,
+                       "enable_upload": True}
+        if confirm_token is None and CONFIRM_TOKENS.required():
+            return CONFIRM_TOKENS.issue(
+                action="render_with_quick_export", params=gate_params,
+                preview=quick_export_upload_preview(preset_name, target_dir))
+        blocked = CONFIRM_TOKENS.consume(action="render_with_quick_export",
+                                         params={**gate_params, "confirm_token": confirm_token})
+        if blocked:
+            return blocked
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
@@ -1588,15 +1662,7 @@ def render_with_quick_export(
         param_dict["VideoQuality"] = video_quality
     if enable_upload is not None:
         param_dict["EnableUpload"] = bool(enable_upload)
-    if param_dict:
-        result = project.RenderWithQuickExport(preset_name, param_dict)
-    else:
-        result = project.RenderWithQuickExport(preset_name)
-    if not result:
-        return {"success": False, "preset_name": preset_name, "error": "RenderWithQuickExport returned no status"}
-    if isinstance(result, str):
-        return {"success": False, "preset_name": preset_name, "error": result}
-    return {"success": True, "preset_name": preset_name, "status": result}
+    return {**run_quick_export(project, preset_name, param_dict), "preset_name": preset_name}
 
 
 @mcp.tool()
@@ -1623,6 +1689,9 @@ def add_render_job() -> Dict[str, Any]:
 def load_cloud_project(project_name: str, project_media_path: str, sync_mode: str = "proxy") -> Dict[str, Any]:
     """Load a cloud project from DaVinci Resolve cloud.
 
+    Saves the open project first. Refuses, changing nothing, when it cannot be saved, is
+    rendering, or is a never-saved "Untitled Project" that is not empty.
+
     Args:
         project_name: Name of the cloud project to load.
         project_media_path: Local path for project media cache.
@@ -1639,10 +1708,12 @@ def load_cloud_project(project_name: str, project_media_path: str, sync_mode: st
         resolve.CLOUD_SETTING_PROJECT_MEDIA_PATH: project_media_path,
         resolve.CLOUD_SETTING_SYNC_MODE: sync_mode,
     }
-    project = pm.LoadCloudProject(cloud_settings)
-    if project:
-        return {"success": True, "project_name": project.GetName()}
-    return {"success": False, "error": "Failed to load cloud project. Check cloud settings and connectivity."}
+    result = project_switch.switch_project(
+        pm, lambda: pm.LoadCloudProject(cloud_settings), "load the cloud project")
+    if result.ok:
+        return {"success": True, "project_name": result.name, **result.note()}
+    return {"success": False, "error": f"{result.text} Check cloud settings and connectivity."
+            if result.code == "PROJECT_SWITCH_FAILED" else result.text}
 
 
 @mcp.tool()

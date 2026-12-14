@@ -136,6 +136,10 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "remove",
         "safe_install_extension",
         "safe_remove_extension",
+        # With install=true these install a plugin and remove it again.
+        "probe_fuse_lifecycle",
+        "probe_dctl_lifecycle",
+        "probe_script_lifecycle",
     }),
     # Deletes the classifier already rated HIGH (CRITICAL for the raw project
     # delete) on tools that carried no @_destructive_op, so safe mode never saw
@@ -248,6 +252,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         # copied onto clips, a scratch-project media capture.
         "copy_metadata",
         "normalize_metadata",
+        "apply_clip_data",
         "organize_clips",
         "copy_clip_annotations",
         "capture_media_template",
@@ -683,6 +688,7 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("timeline", "import_timeline_checked"),
     ("timeline", "safe_auto_sync_audio"),
     ("timeline", "safe_set_audio_properties"),
+    ("media_pool", "apply_clip_data"),
     ("media_pool", "copy_clip_annotations"),
     ("media_pool", "copy_metadata"),
     ("media_pool", "normalize_metadata"),
@@ -951,11 +957,52 @@ GRANULAR_TIMELINE_MODULES: FrozenSet[str] = frozenset({
     "src.granular.timeline", "src.granular.timeline_item", "src.granular.graph",
 })
 
-#: Granular writes in those modules that only navigate. A lock must never stop
-#: another client switching away from a locked timeline or moving the playhead.
+#: Granular writes in those modules that leave the timeline alone. A lock must
+#: never stop another client switching away from a locked timeline or moving the
+#: playhead, and a LUT file on disk is not part of any timeline.
 GRANULAR_LOCK_EXEMPT: FrozenSet[str] = frozenset({
-    "set_current_timeline", "timeline_set_current_timecode",
+    "set_current_timeline", "timeline_set_current_timecode", "remove_lut_file",
 })
+
+#: Granular writes in other modules that change the current timeline.
+GRANULAR_TIMELINE_WRITES_ELSEWHERE: FrozenSet[str] = frozenset({
+    "add_timeline_item_transition",
+    "flatten_timeline_item_multicam",
+    "set_timeline_output_blanking",
+    "set_timeline_item_output_blanking",
+    "set_timeline_item_use_timeline_for_output_blanking",
+    "normalize_timeline_audio_level",
+    "auto_align_timeline_clips",
+})
+
+#: Granular writes that name the timelines they change: tool -> id-list param.
+GRANULAR_TIMELINE_TARGETS_FROM_PARAMS: Dict[str, str] = {
+    "delete_timelines_by_id": "timeline_ids",
+}
+
+
+def _granular_lock_block(fn: Callable[..., Any], action: str,
+                         params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The lock check's refusal for this granular write, or None."""
+    if _TIMELINE_LOCK_CHECK is None:
+        return None
+    ids_key = GRANULAR_TIMELINE_TARGETS_FROM_PARAMS.get(action)
+    in_scope = (ids_key is not None
+                or action in GRANULAR_TIMELINE_WRITES_ELSEWHERE
+                or (getattr(fn, "__module__", "") in GRANULAR_TIMELINE_MODULES
+                    and action not in GRANULAR_LOCK_EXEMPT))
+    if not in_scope:
+        return None
+    try:
+        if ids_key is not None:
+            raw = params.get(ids_key)
+            ids = [str(t) for t in raw] if isinstance(raw, (list, tuple)) else (
+                [str(raw)] if raw else [])
+            return _TIMELINE_LOCK_CHECK("granular", action, params, timeline_ids=ids)
+        return _TIMELINE_LOCK_CHECK("granular", action, params)
+    except Exception as exc:  # the check must never break the write it guards
+        logger.warning("timeline lock check raised: %s", exc)
+        return None
 
 
 def register_timeline_lock_check(fn: Optional[_TimelineLockCheck]) -> None:
@@ -1056,8 +1103,52 @@ def _coerce_bool(value: Any, default: bool = False) -> bool:
     return coerce_bool(value, default)
 
 
+def safe_mode_state() -> Tuple[bool, Optional[str]]:
+    """(on, reason). A provider that cannot read the preferences turns safe mode
+    ON: a corrupt or unreadable file must not silently switch the guard off.
+    A missing file is not unreadable; the provider answers None and the default
+    stands."""
+    if _PREFERENCE_PROVIDER is None:
+        return False, None
+    try:
+        value = _PREFERENCE_PROVIDER("destructive.safe_mode")
+    except Exception as exc:
+        logger.warning("safe mode forced on: preferences unreadable: %s", exc)
+        return True, (f"the preferences file could not be read ({exc}), so safe mode "
+                      "is on until it can be")
+    return _coerce_bool(value, False), None
+
+
 def _safe_mode_enabled() -> bool:
-    return _coerce_bool(_read_preference("destructive.safe_mode", False), False)
+    return safe_mode_state()[0]
+
+
+#: Providers `src/server.py` registers at import. A server started without them
+#: runs every tool with safe mode off and no lock check.
+_REQUIRED_PROVIDERS = (
+    ("preference", "_PREFERENCE_PROVIDER"),
+    ("project_root", "_PROVIDER"),
+    ("pending_confirm", "_PENDING_CONFIRM_CHECK"),
+    ("timeline_lock", "_TIMELINE_LOCK_CHECK"),
+)
+
+
+def missing_safety_providers() -> list:
+    """Names of the safety providers nobody has registered."""
+    return [name for name, attr in _REQUIRED_PROVIDERS if globals().get(attr) is None]
+
+
+class SafetyNotInstalled(RuntimeError):
+    """A safety provider is missing; the caller must not serve tools."""
+
+
+def require_safety_providers() -> None:
+    """Raise rather than serve when any safety provider is missing."""
+    missing = missing_safety_providers()
+    if missing:
+        raise SafetyNotInstalled(
+            "refusing to start: safety providers not registered: " + ", ".join(missing)
+            + ". Start the server with src/server.py (or src/server.py --full).")
 
 
 def _audit_enabled() -> bool:
@@ -1137,22 +1228,27 @@ def _security_block_response(
 ) -> Dict[str, Any]:
     what = (f"{risk_level}-risk action" if recognised
             else "action with no established risk rating")
+    _on, why = safe_mode_state()
+    security = {
+        "risk_level": risk_level,
+        "risk_established": recognised,
+        "safe_mode": True,
+        "blocked": True,
+        "policy": "destructive.safe_mode",
+    }
+    if why:
+        security["safe_mode_reason"] = why
     return {
         "success": False,
         "status": "blocked_by_security_policy",
         "operation_id": operation_id,
-        "security": {
-            "risk_level": risk_level,
-            "risk_established": recognised,
-            "safe_mode": True,
-            "blocked": True,
-            "policy": "destructive.safe_mode",
-        },
+        "security": security,
         "error": {
             "message": (
                 f"Safe mode blocked {what} "
                 f"'{tool_name}.{action}'. "
-                f"Re-call with {override_hint}, or disable "
+                + (f"Safe mode is on because {why}. Repair the file, or " if why else "")
+                + f"{'r' if why else 'R'}e-call with {override_hint}, or disable "
                 "destructive.safe_mode in setup defaults."
             ),
             "code": "SAFE_MODE_BLOCKED",
@@ -1400,7 +1496,7 @@ GRANULAR_RISK_BY_VERB: Dict[str, str] = {
     "set": RiskLevel.MEDIUM.value,
     "load": RiskLevel.MEDIUM.value,
     "switch": RiskLevel.MEDIUM.value,
-    "close": RiskLevel.MEDIUM.value,
+    "close": RiskLevel.HIGH.value,
     "stop": RiskLevel.MEDIUM.value,
     "lift": RiskLevel.MEDIUM.value,
 }
@@ -1579,6 +1675,7 @@ def granular_destructive_op(
     tool_name: Optional[str] = None,
     *,
     risk_level: Optional[str] = None,
+    risk_for: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Apply safe-mode policy and audit logging to one granular tool.
 
@@ -1589,11 +1686,14 @@ def granular_destructive_op(
     the compound server reads from `params`.
 
     No archive is taken. A granular write cannot be recovered after it runs.
+
+    `risk_for(params)` may raise the rating of one call (an upload flag, say);
+    it returns None to keep the tool's own rating.
     """
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         action = tool_name or getattr(fn, "__name__", "unknown")
-        level = risk_level or granular_risk_level(action, fn)
+        tool_level = risk_level or granular_risk_level(action, fn)
         signature, added_override = _with_override_param(fn)
 
         @functools.wraps(fn)
@@ -1616,6 +1716,7 @@ def granular_destructive_op(
                 params[GRANULAR_OVERRIDE_PARAM] = _coerce_bool(
                     params[GRANULAR_OVERRIDE_PARAM], False)
 
+            level = (risk_for(params) if risk_for else None) or tool_level
             operation_id = f"op_{uuid.uuid4().hex[:12]}"
             if not _safe_mode_allows(level, params, True):
                 _audit_security_event(
@@ -1635,25 +1736,18 @@ def granular_destructive_op(
                     override_hint=f"{GRANULAR_OVERRIDE_PARAM}=true",
                 ))
 
-            if (_TIMELINE_LOCK_CHECK is not None
-                    and getattr(fn, "__module__", "") in GRANULAR_TIMELINE_MODULES
-                    and action not in GRANULAR_LOCK_EXEMPT):
-                try:
-                    locked = _TIMELINE_LOCK_CHECK("granular", action, params)
-                except Exception as exc:
-                    logger.warning("timeline lock check raised: %s", exc)
-                    locked = None
-                if locked is not None:
-                    _audit_security_event(
-                        operation_id=operation_id,
-                        tool_name="granular",
-                        action=action,
-                        risk_level=level,
-                        status="blocked",
-                        params=params,
-                        reason="timeline_locked",
-                    )
-                    return _block_for(fn, locked)
+            locked = _granular_lock_block(fn, action, params)
+            if locked is not None:
+                _audit_security_event(
+                    operation_id=operation_id,
+                    tool_name="granular",
+                    action=action,
+                    risk_level=level,
+                    status="blocked",
+                    params=params,
+                    reason="timeline_locked",
+                )
+                return _block_for(fn, locked)
 
             try:
                 result = fn(*args, **kwargs)
@@ -1694,7 +1788,7 @@ def granular_destructive_op(
             return _annotate_security(result, operation_id=operation_id, risk_level=level)
 
         _inner.__signature__ = signature  # type: ignore[attr-defined]
-        _inner.__granular_destructive__ = (action, level)  # type: ignore[attr-defined]
+        _inner.__granular_destructive__ = (action, tool_level)  # type: ignore[attr-defined]
         return _inner
 
     return decorator

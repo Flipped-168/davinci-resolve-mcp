@@ -20,11 +20,13 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { requireFfmpeg } from './capabilities.mjs';
-import { assertNotOption } from './spawn-guard.mjs';
 import { fileInside, isSafeFileComponent } from './safe-path.mjs';
 import { createRequire } from 'node:module';
 
-const { selectFrame } = createRequire(import.meta.url)('../vendor/ffmpeg-filter.js');
+const require = createRequire(import.meta.url);
+const { sameFile, writeThrough } = require('../vendor/atomic-write.js');
+const { selectFrame } = require('../vendor/ffmpeg-filter.js');
+const { ffmpegInput, ffprobeInput } = require('../vendor/local-media.js');
 
 // color_transfer values that are DISPLAY-referred (SDR + HDR display). Camera log
 // (SLog3/LogC/RedLog) is NOT in ffmpeg's enum — it shows as 'unknown' → we refuse unless asserted.
@@ -51,7 +53,6 @@ const DISPLAY_MATRICES = new Set(['bt709', 'smpte170m', 'bt470bg', 'fcc', 'smpte
 
 /** Probe a media file's video stream: colorspace tags + frame count + fps. */
 export function probeStream(source, { ffprobe = 'ffprobe' } = {}) {
-  assertNotOption(source, 'source'); // ffprobe reads its input positionally
   const r = spawnSync(
     ffprobe,
     [
@@ -63,7 +64,7 @@ export function probeStream(source, { ffprobe = 'ffprobe' } = {}) {
       'stream=color_transfer,color_space,color_primaries,nb_frames,r_frame_rate,duration:stream_tags=color_transfer',
       '-of',
       'json',
-      source,
+      ...ffprobeInput(source, 'source'),
     ],
     { encoding: 'utf8', timeout: 15000 },
   );
@@ -189,9 +190,18 @@ export async function extractFrames(clips, opts = {}) {
       skipped.push({ id: c.id, reason: 'id is not a safe file name: use letters, digits, spaces, ".", "_" or "-" only' });
       continue;
     }
+    const there = fs.lstatSync(outPng, { throwIfNoEntry: false });
+    if (there?.isSymbolicLink()) {
+      skipped.push({ id: c.id, reason: `output ${outPng} is a symbolic link` });
+      continue;
+    }
+    if (there && (opts.overwrite === false || sameFile(outPng, src))) {
+      skipped.push({ id: c.id, reason: sameFile(outPng, src) ? `output ${outPng} is the source itself` : `output ${outPng} already exists (pass overwrite: true to replace it)` });
+      continue;
+    }
     try {
-      const args = ['-v', 'error', '-i', src, '-vf', selectFrame(frameIdx), '-vframes', '1', '-y', outPng];
-      await runFfmpegToFile(args, ffmpeg);
+      const args = ['-nostdin', '-v', 'error', ...ffmpegInput(src, 'source'), '-vf', selectFrame(frameIdx), '-vframes', '1', '-y'];
+      await writeThrough(outPng, (staging) => runFfmpegToFile([...args, staging], ffmpeg));
     } catch (e) {
       skipped.push({ id: c.id, reason: `extract failed: ${e.message}` });
       continue;

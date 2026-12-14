@@ -195,8 +195,8 @@ equivalent, blocking full automation.
 ### Installed AI Extras packs are not discoverable from scripting
 
 - **Object:** `Resolve`
-- **Behavior:** AnalyzeForIntellisearch, AnalyzeForSlate, GenerateSpeech and RemoveMotionBlur each require a separately-downloaded Extras pack, but nothing in the scripting API reports which packs are installed. A caller cannot distinguish 'the Extra is missing' from 'the analysis ran and found nothing' ahead of time; on 21.0.2.4 two of the four leak the reason only as free text in the return value, and AnalyzeForSlate's bare False carries no reason at all.
-- **Workaround / current handling:** Until an API exists, treat a string return as the reason and read the pack names out of the Extras directory (Blackmagic Design/DaVinci Resolve/Extras/*/log.dpl1) for diagnostics only — that path is undocumented and may change.
+- **Behavior:** AnalyzeForIntellisearch, AnalyzeForSlate, GenerateSpeech and RemoveMotionBlur each require a separately-downloaded Extras pack, but nothing in the scripting API reports which packs are installed. A caller cannot distinguish 'the Extra is missing' from 'the analysis ran and found nothing' ahead of time; on 21.0.2.4 two of the four leak the reason only as free text in the return value, and AnalyzeForSlate's bare False carries no reason at all. On Studio 21.2.1.7, Resolve.GetExtrasPackages() was reported to return each package's name and status (issue #445); not measured here.
+- **Workaround / current handling:** On 21.2+, call Resolve.GetExtrasPackages(). Before that, treat a string return as the reason and read the pack names out of the Extras directory (Blackmagic Design/DaVinci Resolve/Extras/*/log.dpl1) for diagnostics only — that path is undocumented and may change.
 - **Tags:** ai, extras, introspection, resolve-21
 
 ### Resolve.DisableBackgroundTasksForCurrentResolveSession
@@ -350,7 +350,7 @@ equivalent, blocking full automation.
 - **Object:** `ProjectManager`
 - **Signature:** `(projectName) -> Project`
 - **Behavior:** CreateProject replaces the CURRENT project with the new one. If the current project was never saved it is simply gone — no dialog headless, no error, and a later LoadProject of its name fails because the name existed only in memory (measured on Studio 19.1.3.7, E108: a project created via CreateProject with two imported timelines vanished when a media-template capture created its scratch project; the restore landed on a transient "Untitled Project" that is not in the project list either).
-- **Workaround / current handling:** SaveProject() before any CreateProject/LoadProject switch when the current project may be unsaved; the MCP's capture_media_template now does and refuses on a failed save.
+- **Workaround / current handling:** SaveProject() before any CreateProject/LoadProject switch when the current project may be unsaved, and stop unless it returns True. Every server action that leaves the open project does this.
 - **Tags:** project, lifecycle, silent-failure, headless
 
 ### Timeline.Export EXPORT_FCP_7_XML (no pproTicksIn, -1 edges under transitions)
@@ -473,7 +473,7 @@ values, or automation-hostile modal prompts.
 - **Object:** `Fusion Tool / Composition`
 - **Signature:** `dir(tool) -> incomplete list`
 - **Behavior:** `dir()` on a live Fusion Tool returns 38 names — with 'Composition' listed TWICE — and omits GetAttrs and SetAttrs, which are documented Fusion Tool methods that work perfectly when called. Measured on free 21.0.3.7 over the in-app bridge: invoking GetAttrs directly returned {TOOLS_Name: 'Blur1', TOOLS_RegID: 'Blur'} and SetAttrs renamed the tool. This matters because Resolve fabricates a callable for ANY attribute name, so `dir()` is the only evidence of absence that exists — which makes an omitted name unrecoverable by probing. Any capability detection built on dir()/hasattr will therefore report a real Fusion method as missing. Resolve's own API objects enumerate correctly — Timeline (60), TimelineItem (88) and Composition (92) — so the INCOMPLETE ENUMERATION is Fusion's alone. The fabrication is not: measured on Studio 19.1.3.7, `hasattr(timeline_item, 'TotallyMadeUpName')` returns True, and so does hasattr for a method that genuinely does not exist (ApplyGradeFromStill), while dir() on the same object lists 84 real names and neither of those. So hasattr/getattr is worthless for absence on EVERY Resolve object, Fusion or not; what is special about Fusion Tools is that dir() is wrong there too, leaving no reliable probe at all.
-- **Workaround / current handling:** Never use hasattr/getattr to test whether ANY Resolve object has a method — it always says yes. Use dir() membership, and sanity-check the enumeration with a method you know exists before trusting an absence. For Fusion Tool objects not even dir() is authoritative: keep a curated set of documented Fusion methods that the enumeration omits, and identify a Fusion object positively (ConnectInput / FindMainInput / GetControlPageNames on a Tool, AddTool / FindTool / GetToolList on a Composition) rather than relaxing the check globally, which would silently re-open capability detection on Resolve API objects.
+- **Workaround / current handling:** Never use hasattr/getattr to test whether ANY Resolve object has a method — it always says yes. Use dir() membership, and sanity-check the enumeration with a method you know exists before trusting an absence. For Fusion Tool objects not even dir() is authoritative: keep a curated set of documented Fusion methods that the enumeration omits, and identify a Fusion object positively (ConnectInput / FindMainInput / GetControlPageNames on a Tool, AddTool / FindTool / GetToolList on a Composition, ConnectTo / GetConnectedOutput / GetKeyFrames on an Input, GetConnectedInputs on an Output) rather than relaxing the check globally, which would silently re-open capability detection on Resolve API objects.
 - **Tags:** fusion, introspection, bridge, free-edition
 
 ### Composition.Lock (suppresses render invalidation for value writes)
@@ -532,7 +532,7 @@ values, or automation-hostile modal prompts.
 
 - **Object:** `ProjectManager`
 - **Behavior:** Returns None and pops a modal 'Save Current Project' dialog when the current unsaved/Untitled project blocks the switch. SaveProject() on an Untitled project re-triggers the same modal. BROADER THAN 'UNTITLED', measured on Studio 21.0.4.5 (2026-08-12): with a NAMED project current (a conform project left open on the Deliver page), CreateProject returned None for a brand-new name and SaveProject returned False — with NO modal on screen, confirmed by screenshot, so the dialog is not the only mechanism. The connection was healthy throughout: OpenPage('edit') returned True in the same session, and moving to the Edit page did not help. Loading ANY clean project immediately unblocked it — CreateProject succeeded on the very next call. So the trigger is the current project, not the 'Untitled' name, and a bare False/None is the only signal.
-- **Workaround / current handling:** LoadProject(any clean project) first, then CreateProject; restore the caller's project afterward. PREFER THAT OVER CloseProject, which this entry used to recommend: CloseProject DISCARDS unsaved changes, which is fine for a throwaway Untitled project but destroys work when the current project is a named one belonging to someone else's session — and the failure is NOT limited to Untitled projects, so that is a live risk. Never assume a bare None here means the name is taken; check GetProjectListInCurrentFolder().
+- **Workaround / current handling:** Get the current project saved before anything else: ProjectManager.SaveProject() must return True. When it returns False, or the project is an 'Untitled Project' with content, stop and have it saved in Resolve by hand. Loading another project does unblock CreateProject, but LoadProject and CloseProject both DISCARD whatever could not be saved, so use that way out only for a project known to be empty or disposable. project_manager create and load do these checks. Never assume a bare None here means the name is taken; check GetProjectListInCurrentFolder().
 - **Tags:** project, modal, silent-failure
 
 ### TimelineItem.GetSourceStartFrame
@@ -610,9 +610,10 @@ values, or automation-hostile modal prompts.
 
 - **Object:** `MediaPoolItem / Folder`
 - **Signature:** `(markerColor) -> Bool`
-- **Behavior:** The shipped 21.0.2 scripting README says markerColor must be one of the resolve.MARKER_* constants (resolve.MARKER_BLUE etc.). Those constants do not exist: on Studio 21.0.2.4, [c for c in dir(resolve) if c.startswith('MARKER_')] is empty. There is therefore no documented-correct way to call this method. The plain colour string the server passes is the only option available, and it returns False here — though with AI Slate ID absent, a string-rejection bug cannot be distinguished from the missing pack on this machine.
-- **Workaround / current handling:** Keep passing the plain colour name (server._MARKER_COLORS) — the documented constants are unavailable. Re-test on a machine with the AI Slate ID Extra installed before concluding the string form is rejected.
-- **Tags:** ai, extras, missing-constant, documentation, resolve-21
+- **Behavior:** markerColor must be a resolve.MARKER_* constant, not a colour name. Reported in issue #445 from Studio 21.2.1.7 on macOS: AnalyzeForSlate('Blue') returned False with no reason and started nothing, while resolve.MARKER_BLUE (1.0) returned True and marked the slate on the same clip. Not re-measured here. On Studio 21.0.2.4 no MARKER_* name was listed by dir(resolve), and the name returned False with AI Slate ID not installed.
+- **Workaround / current handling:** Pass the constant, as server._run_slate_analysis does; it sends the name only when the build has no constant. The README is also reported to require AI IntelliSearch - Faster as well as AI Slate ID.
+- **Reference:** [issue #445](https://github.com/samuelgursky/davinci-resolve-mcp/issues/445)
+- **Tags:** ai, extras, enum, silent-failure, resolve-21, reported
 
 ### MediaPoolItem.SetClipProperty('Reel Name', ...)
 

@@ -48,6 +48,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, List, Optional
 
 from src.utils import timeline_brain_db
+from src.utils.output_paths import write_atomically
 
 logger = logging.getLogger("resolve-mcp.analysis-caps")
 
@@ -454,12 +455,12 @@ def get_caps_events(
             SELECT * FROM caps_events WHERE event_type = ?
             ORDER BY id DESC LIMIT ?
             """,
-            (event_type, int(limit)),
+            (event_type, max(1, int(limit))),
         ).fetchall()
     else:
         rows = conn.execute(
             "SELECT * FROM caps_events ORDER BY id DESC LIMIT ?",
-            (int(limit),),
+            (max(1, int(limit)),),
         ).fetchall()
     out: List[Dict[str, Any]] = []
     for r in rows:
@@ -491,7 +492,7 @@ def get_usage_history(
         ORDER BY day_bucket DESC
         LIMIT ?
         """,
-        (int(days),),
+        (max(1, int(days)),),
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -670,8 +671,12 @@ def downscale_frame_if_needed(image_path: str, max_dim: Optional[int]) -> str:
             w, h = img.size
             if w <= max_dim and h <= max_dim:
                 return image_path
+            image_format = img.format
             img.thumbnail((max_dim, max_dim), PILImage.LANCZOS)
-            img.save(image_path)
+            small = img.copy()
+        # Saved after the source is closed: Windows will not replace an open file.
+        with write_atomically(image_path) as staging:
+            small.save(staging, format=image_format)
         logger.debug("downscaled %s from %dx%d to fit %dpx", image_path, w, h, max_dim)
     except Exception as exc:
         logger.debug("frame downscale failed for %s: %s", image_path, exc)

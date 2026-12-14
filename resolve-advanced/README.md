@@ -72,26 +72,35 @@ await call('readback', {
 
 Every tool argument that names an output (`outputPath`, `outPath`, `output`, and the
 `outDir`/`emitDir` of the batch emitters) must resolve inside an **output root**. By default
-that is the system temp directory. To allow other directories, set
-`RESOLVE_ADVANCED_OUTPUT_DIR` in the server's environment to one or more absolute paths,
-separated by `:` (`;` on Windows):
+those are your Documents, Movies, Videos, Desktop and Downloads, the system temp directory,
+`/tmp` and the `outputs` folder of the analysis root. To change the list, set
+`DAVINCI_RESOLVE_MCP_OUTPUT_DIR` in the server's environment to one or more absolute paths,
+separated by `:` (`;` on Windows). The Python server reads the same variable. It **replaces** the
+folders above; the word `default` keeps them:
 
 ```bash
-RESOLVE_ADVANCED_OUTPUT_DIR="$HOME/Projects/conform:$TMPDIR"
+DAVINCI_RESOLVE_MCP_OUTPUT_DIR="default:/Volumes/Renders"   # the folders above and this one
+DAVINCI_RESOLVE_MCP_OUTPUT_DIR="$HOME/Projects/conform"     # only this one
 ```
+
+`RESOLVE_ADVANCED_OUTPUT_DIR` does the same for this server only, and wins when it is set.
 
 Inside the root:
 
-- An existing file is not replaced unless the call passes `overwrite: true`. Batch emitters
-  (`outDir`, `emitDir`) name their own files and replace them on a re-run.
+- Hidden (dot) names, PowerShell profile folders and per-user application folders such as
+  `~/Library` are refused.
+- An existing file is not replaced unless the call passes `overwrite: true`, and never when
+  another argument of the call names it. Batch emitters (`outDir`, `emitDir`, `audio.split`)
+  name their own files; a re-run into the same folder needs `overwrite: true` too.
 - A symlink at the destination is refused, and so is a symlinked directory that leads out of
   the root. On macOS and Linux, a directory between the root and the destination must belong to
   the user running the server.
 - `offline_ref` `set`/`clear` take a required `outputPath`. To rewrite the source in place,
   pass its own path with `overwrite: true`; the source is first copied to a new
   `<file>.bak` (or `.bak.1`, `.bak.2`, ...), never over an older backup.
-- `pipeline` `dbPath` names the pipeline's own SQLite database, which every action creates or
-  reuses. It must be inside the root. An existing file is opened only if it already holds the
+- `pipeline` `dbPath` names the pipeline's own SQLite database. `compile` and the other writing
+  actions create or reuse it; the reading actions (`list_entities`, `get_entity`, `ancestry`,
+  `drift`, `get_run`, `list_runs`, `provenance`) open it read-only and refuse a missing file. It must be inside the root. An existing file is opened only if it already holds the
   pipeline's tables, so a Resolve `Project.db` or any other SQLite file is refused unchanged.
 
 The rule applies to calls arriving through MCP, where the arguments may have been steered by
@@ -121,6 +130,8 @@ Each dispatches on an `action`. Highlights:
 - **`conform`** — offline conform/relink QC engine (frame-oracle math, not filename matching),
   reverse-clip DB repair, sequence lineage store + diff, per-cut frame QC (sampled clear of
   transition windows; ingests Resolve's own FCP7 export — `-1` edges → junctions, no ticks needed).
+  Reading the lineage store opens it read-only and creates nothing; ingest refuses a SQLite file
+  that is not a lineage store.
 - **`color_trace`** — a ColorTrace that works: matches a graded SOURCE timeline against a TARGET
   timeline (any two projects, from `Project.db`, read-only, no Resolve) on **media identity** —
   pool item id / file path / reel / file name plus source-range overlap, so a stringout cut into
@@ -133,11 +144,14 @@ Each dispatches on an `action`. Highlights:
   confirm_token for the batch, timeline archived first, full per-clip report to a file).
   Live-validated 2026-09-08: 878-clip conform, 254 grades carried, 0 failures.
 - **`project_read` / `project_db`** — read/patch the Resolve project DB (SQLite or Postgres).
-  Every SQLite write (`project_db`, `offline_ref` on a disk database, and the `fairlight`
-  writes) needs Resolve fully quit, which is checked in the process list, plus
+  Every SQLite write (`project_db`, `offline_ref` on a disk database, `conform`
+  `fix_reverse_clip`, and the `fairlight` writes) needs Resolve fully quit, which is checked in the process list, plus
   `iConfirmProjectClosed: true`. A file without the expected Resolve table is refused
   untouched. Each write first takes its own snapshot,
   `Project.db.<action>-<time>-<uuid>.bak`, through SQLite's backup API, WAL included.
+  The write is one transaction, with the process check repeated after the snapshot: if anything
+  fails, or the process is killed part-way, the database is unchanged. Targets are exact: an id,
+  or a name only one row has. A name that fits several is refused.
   For routine live subtitle preset changes use the Python server's
   `timeline_ai.set_subtitle_preset` instead: Resolve stays open and the original
   timeline is retained beside the selected revision. The full-quit requirement
@@ -201,10 +215,10 @@ a silent no-op.
 | `grade_transfer` | lossless Body copy — a `.drp` group / `.drx` look → an apply-ready `.drx` |
 | `relayout` | programmatic "Cleanup Node Graph" (the UI command has no API) — rewrite node x/y to Resolve's clean row, grade byte-preserved. Live recipe: grab → `relayout` → reset grade → apply (same-structure applies keep the old layout). Bulk whole-project sweep: `project_db` `relayout_node_graphs` |
 | `author_look` / `carry_look` | version an approved season/host look + plan carrying it across episodes |
-| `lut_apply` | attach a named `.cube` LUT to a node (Body-LUT write path, round-trip asserted). Refused on a node that already has corrections |
+| `lut_apply` | attach a named `.cube` LUT to a node (Body-LUT write path, round-trip asserted). The corrections already on the node are kept; a node whose primary corrections are keyframed or switched off is refused |
 | `scope_read` | frame readouts: parade balance, vectorscope skin-line, black-balance, %clip/%crush + intent signals |
 | `intent_tags` | derive L1 shot-intent tags (low_key, monochromatic, motivated_warm) to exclude from neutralize |
-| `verify_grade` | intended vs applied `.drx` → landed/drifted/missing/unverifiable |
+| `verify_grade` | intended vs applied `.drx` → landed/drifted/missing/unverifiable (= cannot tell: nothing compared, or a node it could not judge) |
 | `extract_frames` | ffmpeg display-referred frame extraction (hard log-refuse) |
 | `gamut_legal` | broadcast-legal + hard-clip QC (measurement only, no grade emitted) |
 
@@ -261,6 +275,15 @@ logs a one-line "needs setup" summary to stderr at startup.
 > from PATH or `RESOLVE_ADVANCED_PG_DUMP` (the old `postgres.pgDumpPath` argument is gone), and each
 > backup is written to a fresh private directory under the system temp folder. A media path starting
 > with `-` is refused wherever ffprobe or ffmpeg would read it as an option (`OPTION_LIKE_PATH_REFUSED`).
+
+> **`PGPASSWORD` goes with `PGHOST`.** A tool call names the Postgres host, so the server's own
+> `PGPASSWORD` is used only for the host in `PGHOST`, or this machine when `PGHOST` is not set (and the port in `PGPORT`, default 5432). Any other
+> host needs `postgres.password` in the call; without one it is refused (`PG_PASSWORD_HOST_MISMATCH`).
+> For a library on another machine, set `PGHOST` next to `PGPASSWORD`, spelled the way calls name the host.
+
+> **Media inputs are local files.** ffmpeg and ffprobe open only an existing regular file: a URL or an
+> ffmpeg protocol is refused (`MEDIA_INPUT_REFUSED`), and so is a missing file, a device, or a playlist
+> that points at other files (`MEDIA_FILE_UNUSABLE`). Names with spaces or colons work.
 
 > **Pinning the AAF interpreter.** `aaf_probe.py` runs under `AAF_PROBE_PYTHON`, falling back to
 > `PYTHON` and then plain `python3` on PATH. `install.py` sets that pin **only inside the `mcpServers`

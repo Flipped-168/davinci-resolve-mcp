@@ -188,7 +188,8 @@ def graph_set_node_enabled(node_index: int, is_enabled: bool, item_index: int = 
     return {"success": bool(result)}
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def graph_apply_grade_from_drx(drx_path: str, grade_mode: int = 0, item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Apply a grade from a .drx file to a timeline item's graph.
 
@@ -209,7 +210,8 @@ def graph_apply_grade_from_drx(drx_path: str, grade_mode: int = 0, item_index: i
     return {"success": bool(result)}
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def graph_apply_arri_cdl_lut(item_index: int = 0, track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Apply ARRI CDL and LUT to a timeline item's graph.
 
@@ -389,7 +391,8 @@ def install_lut_file(name: str, source: Optional[str] = None,
     Args:
         name: File name, e.g. "warm.cube". Relative only; .cube if no extension.
         source: LUT file text. Provide this or source_path, not both.
-        source_path: A LUT file on disk to copy in.
+        source_path: A LUT file on disk to copy in (.cube, .3dl, .dat, .lut or
+            .olut; anything else is refused).
         overwrite: Replace an existing file of the same name.
     """
     try:
@@ -400,6 +403,7 @@ def install_lut_file(name: str, source: Optional[str] = None,
 
 
 @mcp.tool(annotations=EXTERNAL_DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def remove_lut_file(name: str) -> Dict[str, Any]:
     """Delete a LUT from the writable MCP folder only.
 

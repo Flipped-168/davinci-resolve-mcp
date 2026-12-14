@@ -631,7 +631,8 @@ def timeline_duplicate() -> Dict[str, Any]:
     return {"success": False, "error": "Failed to duplicate timeline"}
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def timeline_create_compound_clip(
     clip_ids: List[str],
     track_type: str = "video",
@@ -675,7 +676,8 @@ def timeline_create_compound_clip(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def timeline_create_fusion_clip(clip_ids: List[str], track_type: str = "video", track_index: int = 1) -> Dict[str, Any]:
     """Create a Fusion clip from selected items.
 
@@ -716,13 +718,15 @@ def timeline_import_into(file_path: str, import_options: Optional[Dict[str, Any]
 
 
 @mcp.tool()
-def timeline_export(file_path: str, export_type: str, export_subtype: str = "EXPORT_NONE") -> Dict[str, Any]:
+def timeline_export(file_path: str, export_type: str, export_subtype: str = "EXPORT_NONE",
+                    overwrite: bool = False) -> Dict[str, Any]:
     """Export the current timeline to a file.
 
     Args:
         file_path: Output file path.
         export_type: Export type (e.g. 'EXPORT_AAF', 'EXPORT_EDL', 'EXPORT_FCP_7_XML', 'EXPORT_FCPXML_1_10', 'EXPORT_DRT', 'EXPORT_TEXT_CSV', 'EXPORT_TEXT_TAB', 'EXPORT_OTIO', 'EXPORT_ALE').
         export_subtype: Export subtype for AAF/EDL. Default: 'EXPORT_NONE'.
+        overwrite: Replace an existing file. Default: False.
     """
     _, tl, err = _get_timeline()
     if err:
@@ -738,8 +742,17 @@ def timeline_export(file_path: str, export_type: str, export_subtype: str = "EXP
         logger.debug("Could not resolve timeline export constants", exc_info=True)
         etype = export_type
         esub = export_subtype
-    result = tl.Export(file_path, etype, esub)
-    return {"success": bool(result), "file_path": file_path}
+    if "AAF" in str(export_type).upper():
+        # An AAF can name media beside it by path, so Resolve gets the real one.
+        file_path, refused = confined_output(file_path, field="file_path", overwrite=overwrite)
+        if refused:
+            return refused
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        result = bool(tl.Export(file_path, etype, esub))
+    else:
+        result, refused = native_export(
+            file_path, lambda staged: tl.Export(staged, etype, esub), field="file_path", overwrite=overwrite)
+    return refused or {"success": result, "file_path": file_path}
 
 
 @mcp.tool()
@@ -906,7 +919,8 @@ def timeline_detect_scene_cuts() -> Dict[str, Any]:
     return {"success": bool(result)}
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def timeline_convert_to_stereo() -> Dict[str, Any]:
     """Convert the current timeline to stereo."""
     _, tl, err = _get_timeline()

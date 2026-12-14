@@ -128,6 +128,17 @@ The installer can automatically configure any of these clients:
 
 You can configure multiple clients at once, or use `--clients manual` to get copy-paste config snippets.
 
+`.mcp.json` and `.vscode/mcp.json` are written in the folder you run setup from,
+with `npx` as well as with `python install.py`.
+
+Running setup again is safe over a config you have edited. It updates what starts
+the server (the command, its arguments and the variables the installer sets) and
+keeps everything else: other servers, variables you added, tool approvals,
+timeouts, a disabled entry. The previous file is saved beside it as a backup
+first. Comments in a JSON config are lost from the new file and remain in the
+backup. A config the installer cannot read or write is left as it is, and setup
+ends with "Setup incomplete" and a non-zero exit status.
+
 > **Windows MSIX note (Claude Desktop):** Claude Desktop for Windows is
 > distributed as an MSIX package — even when downloaded from the official
 > website. MSIX filesystem virtualization redirects the app's config to
@@ -178,6 +189,28 @@ does not update it (from a git checkout it syncs first). `sync --if-needed`
 applies the rule a server launch uses, and `DAVINCI_RESOLVE_MCP_SYNC_COPY_ONLY=1`
 updates by copying in place on filesystems where directory renames misbehave.
 
+The launcher replaces only a folder it can recognise as its own, by the
+`.davinci-resolve-mcp-managed.json` file it writes there. Pointing
+`DAVINCI_RESOLVE_MCP_INSTALL_ROOT` at a git clone or at any other folder with
+files in it is refused and changes nothing. If something inside the install is a
+link, the update replaces the link and leaves what it points to alone.
+
+`--dry-run` writes nothing: no managed copy, no virtual environment, no
+dependencies, no saved preferences. Paths given to `batch` and `cli` are relative
+to the folder you run them from.
+
+An existing virtual environment that no longer starts is renamed to
+`venv.bak-<time>` and a new one is made.
+
+### Updating and Rolling Back a Git Clone
+
+The updater moves a clone forward to the newest release, not to unreleased
+commits on `main`. With uncommitted changes it either stops or, where the update
+is asked to stash them, puts them back afterwards; if they do not go back
+cleanly, they stay in `git stash` and the result says so.
+Rolling back returns to the build before the last update that changed something.
+It is refused when the clone has commits of its own, since they would be lost.
+
 ### Server Modes
 
 The MCP server comes in two modes:
@@ -185,7 +218,7 @@ The MCP server comes in two modes:
 | Mode | File | Tools | Best For |
 |------|------|-------|----------|
 | **Compound** (default) | `src/server.py` | 37 | Most users — fast, clean, low context usage |
-| **Full** | `src/resolve_mcp_server.py` | 390 | Power users who want one tool per API method |
+| **Full** | `src/server.py --full` | 390 | Power users who want one tool per API method |
 
 The compound server's `timeline_item` tool includes dedicated actions for common workflows:
 
@@ -201,8 +234,12 @@ The compound server's `timeline_item` tool includes dedicated actions for common
 The installer uses the compound server by default. To use the full server:
 ```bash
 python src/server.py --full    # Launch full 390-tool server
-# Or point your MCP config directly at src/resolve_mcp_server.py
 ```
+
+`src/resolve_mcp_server.py` no longer starts a server: it ran the granular tools
+without safe mode, the audit log or timeline locks. It now exits with an error
+naming `src/server.py --full`; point any MCP config still using it at that
+command, or re-run `python install.py`.
 
 ### Local Control Panel
 
@@ -263,6 +300,24 @@ Paths must be absolute — Codex does not expand `~`. Run
 you (it merges into an existing config and leaves your other servers and
 comments alone).
 
+#### Which Resolve install the server will load
+
+The server loads Resolve's scripting library and module into its own process.
+When the config does not name them, it looks in the standard install folders
+and at the Resolve **you** are running; another user's Resolve is ignored. On
+macOS and Linux it then refuses a file that belongs to another ordinary user
+(you, root and administrators are accepted) or that sits in a folder anyone can
+write to. The server log names the file and the reason.
+
+If your install is refused but you trust it, for example a shared external
+drive whose top folder is open to everyone, name it in `RESOLVE_SCRIPT_LIB` and
+`RESOLVE_SCRIPT_API`. Paths you set yourself are used without this check.
+
+Not covered: on Windows file owners are not checked, and a server run as
+administrator can see every user's Resolve. On macOS, Resolve's own installer
+lets every local account edit its scripting folder; the server accepts that,
+because refusing it would refuse every standard install.
+
 On Windows, installer-generated configs also include `PYTHONHOME`. That scopes Resolve's Python binding to the selected interpreter and avoids the Resolve 20.3 multi-Python crash reported in [Issue #26](https://github.com/samuelgursky/davinci-resolve-mcp/issues/26).
 
 For Resolve's **Network** scripting mode, add
@@ -309,6 +364,11 @@ to a locked timeline are then refused until the holder unlocks, disconnects or
 goes idle for `RESOLVE_MCP_TIMELINE_LOCK_IDLE` seconds (default 1800). Two
 networked servers can run side by side on different ports; the control panel
 shows the one that started last.
+
+Calls take turns, because Resolve runs one scripting call at a time. A call that
+waits longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds (default 30) for the calls
+in front of it returns `RESOLVE_BUSY` instead of running. Set it higher in the
+server's environment if you prefer long queues. The running call is never cut off.
 
 Run the read-only doctor against Network mode explicitly:
 

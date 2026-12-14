@@ -26,9 +26,12 @@ A host module provides:
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+import contextvars
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional, Tuple
 
 from src.utils import resolve_runtime as _default_runtime
+from src.utils.resolve_connection import configured_remote_host, remote_not_answering
 
 ALREADY_LOCAL = (
     "DaVinci Resolve is already running but is not answering the scripting API, "
@@ -44,6 +47,23 @@ NOT_SCRIPTABLE = (
 )
 UNDETERMINED = "Could not determine whether Resolve is running; not launching it."
 LAUNCHING = "Resolve not running, attempting to launch automatically..."
+NOT_LAUNCHING = "Resolve not running; this read does not launch it."
+
+_launch_allowed = contextvars.ContextVar("resolve_mcp_launch_allowed", default=True)
+
+
+@contextmanager
+def never_launch() -> Iterator[None]:
+    """Within the block `decide` never asks for a launch.
+
+    For reads a host makes on its own, such as MCP resources: nobody asked for an
+    application to open.
+    """
+    token = _launch_allowed.set(False)
+    try:
+        yield
+    finally:
+        _launch_allowed.reset(token)
 
 
 def decide(host: Any) -> Tuple[Optional[Any], bool]:
@@ -52,7 +72,8 @@ def decide(host: Any) -> Tuple[Optional[Any], bool]:
     A live handle and False when one is cached or a connection succeeds.
     (None, True) only when nothing is running, which is the one case where
     launching is right. (None, False) when Resolve is up but not answering, or
-    when it cannot be told whether it is up: nothing is launched then.
+    when it cannot be told whether it is up: nothing is launched then. The same
+    when a configured remote Resolve does not answer.
 
     Failing to connect is NOT the same as nothing running, and conflating them
     opened an application nobody asked for. The free edition refuses external
@@ -72,6 +93,11 @@ def decide(host: Any) -> Tuple[Optional[Any], bool]:
     if host._try_connect():
         return host.resolve, False
 
+    remote = configured_remote_host()
+    if remote:
+        host.logger.error(" ".join(remote_not_answering(remote)))
+        return None, False
+
     already_running = host.resolve_is_running()
     if already_running:
         runtime = getattr(host, "_resolve_runtime", None) or _default_runtime
@@ -82,6 +108,10 @@ def decide(host: Any) -> Tuple[Optional[Any], bool]:
         return None, False
     if already_running is None:
         host.logger.warning(UNDETERMINED)
+        return None, False
+
+    if not _launch_allowed.get():
+        host.logger.info(NOT_LAUNCHING)
         return None, False
 
     host.logger.info(LAUNCHING)

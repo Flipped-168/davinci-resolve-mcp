@@ -33,6 +33,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Union
 
+from src.utils.log_paths import append_line
+
 logger = logging.getLogger("resolve-mcp.execution-trace")
 
 MAX_RECENT_EXECUTIONS = 100
@@ -63,6 +65,18 @@ _LOCK = threading.Lock()
 _EXECUTIONS_BY_ID: Dict[str, Dict[str, Any]] = {}
 _RECENT_ORDER: Deque[str] = collections.deque(maxlen=MAX_RECENT_EXECUTIONS)
 _ACTIVE_EXECUTION_ID: Optional[str] = None
+
+
+def _remember(exec_id: str, trace: Dict[str, Any]) -> None:
+    """Keep a trace as the most recent one, and drop the oldest past the limit. Hold _LOCK."""
+    if exec_id in _RECENT_ORDER:
+        _RECENT_ORDER.remove(exec_id)
+    elif len(_RECENT_ORDER) == MAX_RECENT_EXECUTIONS:
+        oldest = _RECENT_ORDER.pop()
+        if oldest != _ACTIVE_EXECUTION_ID:
+            _EXECUTIONS_BY_ID.pop(oldest, None)
+    _EXECUTIONS_BY_ID[exec_id] = trace
+    _RECENT_ORDER.appendleft(exec_id)
 
 
 def _now_iso() -> str:
@@ -192,10 +206,7 @@ def begin_execution(
     }
 
     with _LOCK:
-        _EXECUTIONS_BY_ID[exec_id] = trace
-        if exec_id in _RECENT_ORDER:
-            _RECENT_ORDER.remove(exec_id)
-        _RECENT_ORDER.appendleft(exec_id)
+        _remember(exec_id, trace)
         _ACTIVE_EXECUTION_ID = exec_id
 
     _persist_trace_event("begin", trace)
@@ -329,8 +340,7 @@ def record_step(
                 "initiator": "tool_call",
                 "is_active": False,
             }
-            _EXECUTIONS_BY_ID[target_id] = trace
-            _RECENT_ORDER.appendleft(target_id)
+            _remember(target_id, trace)
         else:
             trace = _EXECUTIONS_BY_ID.get(target_id)
             if not trace:
@@ -354,8 +364,7 @@ def record_step(
                     "initiator": "agent",
                     "is_active": True,
                 }
-                _EXECUTIONS_BY_ID[target_id] = trace
-                _RECENT_ORDER.appendleft(target_id)
+                _remember(target_id, trace)
 
         # Update trace request if provided in params and currently empty
         if not trace.get("request") and isinstance(params, dict):
@@ -692,7 +701,11 @@ def export_execution_report(
 
     fmt = _report_format(report_format)
     path = output_path or _default_report_path(trace, fmt)
-    real_path = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    real_path = os.path.abspath(os.path.expanduser(path))
+    if os.path.islink(real_path):
+        # Resolving it here would write through a link planted after the caller's check.
+        raise FileExistsError(f"Report path is a symbolic link: {real_path}")
+    real_path = os.path.join(os.path.realpath(os.path.dirname(real_path)), os.path.basename(real_path))
     if os.path.exists(real_path) and not overwrite:
         raise FileExistsError(f"Report already exists: {real_path}")
 
@@ -792,7 +805,6 @@ def _persist_trace_event(event_type: str, data: Any) -> None:
             "timestamp": _now_iso(),
             "data": data,
         }) + "\n"
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(line)
+        append_line(path, line)
     except Exception as exc:  # pragma: no cover
         logger.debug("Failed to persist execution trace event: %s", exc)

@@ -22,6 +22,7 @@ from src.utils.bool_params import coerce_bool
 
 from src.utils.media_analysis import (
     ANALYSIS_VERSION,
+    _artifact_paths,
     build_analysis_index,
     build_plan,
     detect_capabilities,
@@ -29,9 +30,12 @@ from src.utils.media_analysis import (
     normalize_path,
     plan_requires_capabilities,
     resolve_output_root,
+    saved_report_base_roots,
     stable_clip_directory,
     summarize_reports,
 )
+from src.utils.output_paths import write_text_atomically
+from src.utils.saved_paths import REPORT_PATH_MISSING, saved_report_path
 
 
 JOBS_DB_FILENAME = "jobs.sqlite"
@@ -253,11 +257,7 @@ def _write_job_sidecars(conn: sqlite3.Connection, project_root: str, job_id: str
     paths = _job_paths(project_root, job_id)
     os.makedirs(paths["job_dir"], exist_ok=True)
     status = batch_job_status(project_root, job_id)
-    tmp_progress = f"{paths['progress_json']}.tmp"
-    with open(tmp_progress, "w", encoding="utf-8") as handle:
-        json.dump(status, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-    os.replace(tmp_progress, paths["progress_json"])
+    write_text_atomically(paths["progress_json"], json.dumps(status, indent=2, ensure_ascii=False) + "\n")
 
     rows = conn.execute(
         """
@@ -268,19 +268,17 @@ def _write_job_sidecars(conn: sqlite3.Connection, project_root: str, job_id: str
         """,
         (job_id,),
     ).fetchall()
-    tmp_events = f"{paths['events_jsonl']}.tmp"
-    with open(tmp_events, "w", encoding="utf-8") as handle:
-        for row in rows:
-            payload = {
-                "time": row["event_time"],
-                "level": row["level"],
-                "message": row["message"],
-            }
-            if row["payload_json"]:
-                payload["payload"] = _read_json(row["payload_json"])
-            handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-            handle.write("\n")
-    os.replace(tmp_events, paths["events_jsonl"])
+    lines = []
+    for row in rows:
+        payload = {
+            "time": row["event_time"],
+            "level": row["level"],
+            "message": row["message"],
+        }
+        if row["payload_json"]:
+            payload["payload"] = _read_json(row["payload_json"])
+        lines.append(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    write_text_atomically(paths["events_jsonl"], "".join(lines))
 
 
 def _job_summary_from_row(row: sqlite3.Row) -> Dict[str, Any]:
@@ -647,6 +645,43 @@ def _finish_job_if_complete(
         _auto_build_index(conn, root, job_id, "Analysis index rebuilt")
 
 
+def _saved_job_paths_mismatch(
+    root: str,
+    job: sqlite3.Row,
+    params: Dict[str, Any],
+    plan: Dict[str, Any],
+    rows: List[sqlite3.Row],
+) -> Optional[str]:
+    """Recompute where a resumed job writes and compare with what jobs.sqlite saved.
+
+    A slice writes reports into these folders and deletes the frames folder, so
+    an edited jobs database must not be able to point them anywhere else.
+    """
+    saved_root = (plan.get("output_root") or {}).get("project_root")
+    if not saved_root or normalize_path(saved_root) != root:
+        return f"output root {saved_root!r}"
+    if normalize_path(job["project_root"] or "") != root:
+        return f"job project root {job['project_root']!r}"
+    if coerce_bool(params.get("session_only"), False) or params.get("_session_temp_base_root"):
+        return "batch jobs are never session-only"
+    options = {"transcription": params.get("transcription") or {}, "vision": params.get("vision") or {}}
+    report_roots = saved_report_base_roots(root, plan.get("reuse_project_roots") or [])
+    for row in rows:
+        clip_plan = _read_json(row["clip_plan_json"])
+        record = clip_plan.get("record")
+        if not isinstance(record, dict):
+            return f"clip {row['position'] + 1} has no record"
+        expected = _artifact_paths(root, record, plan.get("depth"), options)
+        if clip_plan.get("artifacts") != expected:
+            return f"artifact paths for clip {row['position'] + 1}"
+        reused = (clip_plan.get("existing_report") or {}).get("path")
+        if clip_plan.get("skip_execution") and reused:
+            _path, issue = saved_report_path(report_roots, reused)
+            if issue and issue != REPORT_PATH_MISSING:
+                return f"reused report for clip {row['position'] + 1}"
+    return None
+
+
 def run_batch_job_slice(
     project_root: str,
     job_id: str,
@@ -677,13 +712,6 @@ def run_batch_job_slice(
             return {"success": False, "error": f"Batch job is canceled: {job_id}", "job": batch_job_status(root, job_id)}
         params = _read_json(job["params_json"])
         plan = _read_json(job["plan_json"])
-        now = _utc_now()
-        if job["started_at"] is None:
-            conn.execute("UPDATE jobs SET started_at = ? WHERE job_id = ?", (now, job_id))
-        _set_job_status(conn, job_id, "running", "analyzing")
-        _event(conn, job_id, "info", "Running batch job slice", {"max_clips": clip_limit, "max_seconds": max_seconds})
-        conn.commit()
-
         rows = conn.execute(
             """
             SELECT *
@@ -694,6 +722,22 @@ def run_batch_job_slice(
             """,
             (job_id, clip_limit),
         ).fetchall()
+        mismatch = _saved_job_paths_mismatch(root, job, params, plan, rows)
+        if mismatch:
+            return {
+                "success": False,
+                "status": "job_paths_mismatch",
+                "error": (
+                    f"The paths saved in this batch job do not match the ones its analysis root gives: {mismatch}. "
+                    "Nothing was run or changed. Start a new batch job for this media."
+                ),
+            }
+        now = _utc_now()
+        if job["started_at"] is None:
+            conn.execute("UPDATE jobs SET started_at = ? WHERE job_id = ?", (now, job_id))
+        _set_job_status(conn, job_id, "running", "analyzing")
+        _event(conn, job_id, "info", "Running batch job slice", {"max_clips": clip_limit, "max_seconds": max_seconds})
+        conn.commit()
 
         for row in rows:
             if deadline is not None and time.monotonic() >= deadline:
@@ -889,7 +933,7 @@ def start_batch_job_runner(
     advanced, so a caller that trusted the name waited forever.
 
     Deliberately NOT routed through background_jobs.start_job, which wraps its
-    worker in resolve_busy.long_resolve_op. That gate exists to serialize calls
+    worker in resolve_gate.long_resolve_op. That gate exists to serialize calls
     against Resolve's single-threaded scripting bridge, and analysis touches it
     nowhere — media_analysis and this module drive ffmpeg, whisper and vision
     over file paths only. Holding the gate for an hour of transcription would

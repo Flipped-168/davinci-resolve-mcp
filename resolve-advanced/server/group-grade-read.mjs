@@ -14,27 +14,19 @@
  * qualifier ranges, windows, Color Warper, ColorSlice, HDR zones) are EXACT; OFX/long-tail
  * IDs are raw (see parse().valueFidelity).
  */
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { drxTool } from './tools/drx.mjs';
 
 const require = createRequire(import.meta.url);
+const { openArchiveSync } = require('../vendor/bounded-read.js');
 const { extractDrxLutRefs } = require('../vendor/drx-codec/extract-lut-refs.js');
 const { extractHSLCurves } = require('../vendor/drx-codec/extract-hsl-curves.js');
+const { toPanel, neutralStored } = require('../vendor/drx-parameters');
 
-// DRX -> UI scaling (vendor/drx-parameters/DRX-VALUE-SCALING.md)
+/** Stored value -> what Resolve's Color page shows; a value of unknown unit passes through raw. */
 export function scaleParam(name, v) {
   if (typeof v !== 'number') return v;
-  const n = name.toLowerCase();
-  if (/saturation/.test(n)) return +(v * 100).toFixed(2); // %
-  if (/contrast/.test(n)) return +(v * 100).toFixed(2); // %
-  if (/(^|\.)lift/.test(n)) return +(v / 2).toFixed(4);
-  if (/(^|\.)gamma/.test(n)) return +(v / 4).toFixed(4);
-  if (/offset/.test(n)) return +(v * 2500).toFixed(2);
-  return +(+v).toFixed(4);
+  return +(toPanel(name, v) ?? v).toFixed(4);
 }
 
 const IDENTITY_3X3 = '1,0,0,0,1,0,0,0,1';
@@ -42,16 +34,10 @@ const isIdentity = (a) => Array.isArray(a) && a.length === 9 && a.join(',') === 
 const STRUCTURAL = /hslcurves|trackingblob|polygonshape|gradientwindow|nodelut|softmatrix|(^|\.)matrix$/i;
 
 export function readProjectXml(drpPath) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ggr-'));
-  const r = spawnSync('unzip', ['-o', drpPath, 'project.xml', '-d', tmp], { encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`unzip failed for ${drpPath}: ${(r.stderr || '').slice(-200)}`);
-  const xml = fs.readFileSync(path.join(tmp, 'project.xml'), 'utf8');
-  try {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  } catch {
-    /* ignore */
-  }
-  return xml;
+  const { entries, read } = openArchiveSync(drpPath);
+  const entry = entries.find((e) => e.entryName === 'project.xml');
+  if (!entry) throw new Error(`${drpPath} has no project.xml: not a .drp project export`);
+  return read(entry).toString('utf8');
 }
 
 // project.xml stores a name as xml text (`Night &amp; Day`); callers name a group as
@@ -100,7 +86,8 @@ async function decodeBody(bodyHex, label) {
       for (const p of all) {
         if (!p.name || /^unknown/i.test(p.name) || STRUCTURAL.test(p.name)) continue;
         if (typeof p.value === 'object') continue;
-        if (typeof p.value === 'number' && Math.abs(p.value) < 1e-6) continue;
+        // Leave out what does nothing: 0 is neutral for lift, but not for saturation or Lum Mix.
+        if (Math.abs(p.value - (neutralStored(p.name) ?? 0)) < 1e-6) continue;
         params[p.name] = scaleParam(p.name, p.value);
       }
       let curves;

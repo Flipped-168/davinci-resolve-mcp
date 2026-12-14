@@ -442,7 +442,9 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "methods that the enumeration omits, and identify a "
                        "Fusion object positively (ConnectInput / FindMainInput "
                        "/ GetControlPageNames on a Tool, AddTool / FindTool / "
-                       "GetToolList on a Composition) rather than relaxing the "
+                       "GetToolList on a Composition, ConnectTo / "
+                       "GetConnectedOutput / GetKeyFrames on an Input, "
+                       "GetConnectedInputs on an Output) rather than relaxing the "
                        "check globally, which would silently re-open capability "
                        "detection on Resolve API objects.",
         "tags": ["fusion", "introspection", "bridge", "free-edition"],
@@ -741,16 +743,16 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "immediately unblocked it — CreateProject succeeded on the very "
                    "next call. So the trigger is the current project, not the "
                    "'Untitled' name, and a bare False/None is the only signal.",
-        "recommended": "LoadProject(any clean project) first, then CreateProject; "
-                       "restore the caller's project afterward. PREFER THAT OVER "
-                       "CloseProject, which this entry used to recommend: "
-                       "CloseProject DISCARDS unsaved changes, which is fine for a "
-                       "throwaway Untitled project but destroys work when the "
-                       "current project is a named one belonging to someone else's "
-                       "session — and the failure is NOT limited to Untitled "
-                       "projects, so that is a live risk. Never assume a bare None "
-                       "here means the name is taken; check "
-                       "GetProjectListInCurrentFolder().",
+        "recommended": "Get the current project saved before anything else: "
+                       "ProjectManager.SaveProject() must return True. When it "
+                       "returns False, or the project is an 'Untitled Project' "
+                       "with content, stop and have it saved in Resolve by hand. "
+                       "Loading another project does unblock CreateProject, but "
+                       "LoadProject and CloseProject both DISCARD whatever could "
+                       "not be saved, so use that way out only for a project known "
+                       "to be empty or disposable. project_manager create and load "
+                       "do these checks. Never assume a bare None here means the "
+                       "name is taken; check GetProjectListInCurrentFolder().",
         "tags": ["project", "modal", "silent-failure"],
         "submit": "bug",
     },
@@ -2058,8 +2060,10 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "A caller cannot distinguish 'the Extra is missing' from 'the "
                    "analysis ran and found nothing' ahead of time; on 21.0.2.4 two of "
                    "the four leak the reason only as free text in the return value, and "
-                   "AnalyzeForSlate's bare False carries no reason at all.",
-        "recommended": "Until an API exists, treat a string return as the reason and "
+                   "AnalyzeForSlate's bare False carries no reason at all. On Studio "
+                   "21.2.1.7, Resolve.GetExtrasPackages() was reported to return each "
+                   "package's name and status (issue #445); not measured here.",
+        "recommended": "On 21.2+, call Resolve.GetExtrasPackages(). Before that, treat a string return as the reason and "
                        "read the pack names out of the Extras directory "
                        "(Blackmagic Design/DaVinci Resolve/Extras/*/log.dpl1) for "
                        "diagnostics only — that path is undocumented and may change.",
@@ -2070,26 +2074,38 @@ API_TRUTH: List[Dict[str, Any]] = [
         "symbol": "Folder.AnalyzeForSlate / MediaPoolItem.AnalyzeForSlate markerColor",
         "object": "MediaPoolItem / Folder",
         "signature": "(markerColor) -> Bool",
-        "reality": "The shipped 21.0.2 scripting README says markerColor must be one of "
-                   "the resolve.MARKER_* constants (resolve.MARKER_BLUE etc.). Those "
-                   "constants do not exist: on Studio 21.0.2.4, "
-                   "[c for c in dir(resolve) if c.startswith('MARKER_')] is empty. "
-                   "There is therefore no documented-correct way to call this method. "
-                   "The plain colour string the server passes is the only option "
-                   "available, and it returns False here — though with AI Slate ID "
-                   "absent, a string-rejection bug cannot be distinguished from the "
-                   "missing pack on this machine.",
-        "recommended": "Keep passing the plain colour name (server._MARKER_COLORS) — "
-                       "the documented constants are unavailable. Re-test on a machine "
-                       "with the AI Slate ID Extra installed before concluding the "
-                       "string form is rejected.",
-        # Deliberately NOT tagged `enum`: that tag denotes the issue-#70 class,
-        # where plain strings are rejected and a resolver must translate them
-        # into live enum constants. Here the documented constants do not exist
-        # on the handle at all, so there is nothing to resolve — the defect is
-        # in the documentation, not in a missing resolver.
-        "tags": ["ai", "extras", "missing-constant", "documentation", "resolve-21"],
+        "reality": "markerColor must be a resolve.MARKER_* constant, not a colour "
+                   "name. Reported in issue #445 from Studio 21.2.1.7 on macOS: "
+                   "AnalyzeForSlate('Blue') returned False with no reason and "
+                   "started nothing, while resolve.MARKER_BLUE (1.0) returned True "
+                   "and marked the slate on the same clip. Not re-measured here. "
+                   "On Studio 21.0.2.4 no MARKER_* name was listed by dir(resolve), "
+                   "and the name returned False with AI Slate ID not installed.",
+        "recommended": "Pass the constant, as server._run_slate_analysis does; it sends "
+                       "the name only when the build has no constant. The README "
+                       "is also reported to require AI IntelliSearch - Faster as "
+                       "well as AI Slate ID.",
+        "tags": ["ai", "extras", "enum", "silent-failure", "resolve-21", "reported"],
+        "issue": 445,
+        "mitigation": ["_run_slate_analysis"],
         "submit": "bug",
+    },
+    {
+        "symbol": "TranscribeAudio / AnalyzeForSlate / CreateSubtitlesFromAudio / DetectSceneCuts / "
+                  "SmartReframe / RenderWithQuickExport (return before the work is done)",
+        "object": "Folder / MediaPoolItem / Timeline / TimelineItem / Project",
+        "signature": "(...) -> started",
+        "reality": "Reported in issue #446 from Studio 21.2.1.7 on macOS, quoting Resolve's own "
+                   "scripting changelog: non-blocking since 21.1.1, so True means started. "
+                   "21.2 has a status call per job on Project, such as "
+                   "GetTranscribeAudioStatus(). Reported JobStatus values: Inactive, "
+                   "Initializing, Analyzing, Complete. An idle Project keeps answering "
+                   "Complete for its previous job. Not re-measured here.",
+        "recommended": "Pass background=true and poll resolve_control(action='job_status'), which "
+                       "reads the status call. Do not take Complete seen right after a start as "
+                       "the end of the new job.",
+        "tags": ["ai", "async", "resolve-21", "reported"],
+        "issue": 446,
     },
     {
         "symbol": "Project.ResetIntellisearchAnalysis",
@@ -3384,11 +3400,16 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "keep their old source timecode range and lose their media "
                    "pool item, and relinking does not help because the file did "
                    "not move. Reported in issue #447 from Studio 21.2.1.7 on "
-                   "macOS; not measured here.",
+                   "macOS, and measured 2026-12-13 on Studio 19.1.3.7 with one clip "
+                   "on one timeline: the item lost its pool item and Usage fell "
+                   "from 1 to 0. Setting the old Start TC again linked it back, on "
+                   "both builds. Also measured: a frame number the rate does not "
+                   "have is accepted and rolled over (01:00:00:30 at 24 fps became "
+                   "01:00:01:06).",
         "recommended": "Set Start TC before cutting the clip in. set_clip_property "
                        "asks for a confirm token when the clip's Usage is above "
                        "zero or cannot be read, and lists the timelines.",
-        "tags": ["media-pool", "timecode", "offline", "reported"],
+        "tags": ["media-pool", "timecode", "offline", "measured"],
         "issue": 447,
         "mitigation": ["start_tc_guard.needs_confirmation"],
     },
@@ -3745,12 +3766,12 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "\"Untitled Project\" that is not in the project list "
                    "either).",
         "recommended": "SaveProject() before any CreateProject/LoadProject "
-                       "switch when the current project may be unsaved; the "
-                       "MCP's capture_media_template now does and refuses on a "
-                       "failed save.",
+                       "switch when the current project may be unsaved, and "
+                       "stop unless it returns True. Every server action that "
+                       "leaves the open project does this.",
         "tags": ["project", "lifecycle", "silent-failure", "headless"],
         "submit": "missing",
-        "mitigation": ["media_pool.capture_media_template saves first", "project_manager.save"],
+        "mitigation": ["project_manager.create", "project_manager.load", "project_manager.save"],
     },
     {
         "symbol": "Timeline.Export EXPORT_FCP_7_XML (no pproTicksIn, -1 edges under transitions)",

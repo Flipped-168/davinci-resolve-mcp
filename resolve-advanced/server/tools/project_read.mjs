@@ -79,6 +79,9 @@ const querySchema = z.object({
 });
 const diffSchema = z.object({ dbA: z.string(), dbB: z.string() });
 
+// Rows counted past the limit. A feature project's largest table is in the tens of thousands.
+const MAX_COUNTED_ROWS = 200000;
+
 const READ_ONLY_RE = /^\s*(SELECT|WITH|PRAGMA)\b/i;
 
 function open(opts) {
@@ -98,8 +101,8 @@ function count(db, t) {
  * encodings in one 'character varying' column (both measured on Resolve
  * 19.1.3 disk DBs, same show):
  *   - a plain decimal string: '48', '36069' (older/edited rows)
- *   - a 16-hex-char little-endian DOUBLE of frames/1000: '000000bb7493a83f'
- *     = 0.048 → 48 (freshly-appended rows)
+ *   - 'frame|double': '48|000000bb7493a83f', where the little-endian double is the
+ *     part of a frame past that whole frame, in [0, 1] (issue #450), not frames/1000
  * Calibrated against AAF ground truth on both encodings. Anything else is
  * null — an unreadable in-point must read as absent, not as 0.
  */
@@ -107,8 +110,8 @@ function decodeItemIn(v) {
   if (v == null || v === '') return null;
   // Two shapes measured on Resolve 19.1.3 disk DBs (same show, different
   // projects): a plain decimal ('48', '36069'), and a pipe-joined composite
-  // ('48|000000bb7493a83f') whose FIRST field is the frame count — the hex
-  // tail is a packed double with its own (unpinned) meaning and is ignored.
+  // ('48|000000bb7493a83f') whose FIRST field is the whole frame — the
+  // hex tail is the part-frame past it and is ignored.
   // The pipe in the value is also why a naive `sqlite3` CLI dump appears to
   // grow an extra column. Anything else reads as ABSENT, never as 0.
   const head = String(v).split('|', 1)[0];
@@ -241,9 +244,19 @@ export const projectReadTool = {
       if (/;\s*\S/.test(p.sql.trim().replace(/;\s*$/, ''))) throw new Error('query: a single statement only (no ";")');
       const db = open(p);
       try {
-        const rows = db.prepare(p.sql).all();
         const limit = p.limit ?? 1000;
-        return { rowCount: rows.length, truncated: rows.length > limit, rows: rows.slice(0, limit) };
+        const rows = [];
+        let rowCount = 0;
+        // Row by row: a join without a condition, or a WITH RECURSIVE without an end, would
+        // otherwise be collected in full before the limit applies.
+        for (const row of db.prepare(p.sql).iterate()) {
+          rowCount += 1;
+          if (rows.length < limit) rows.push(row);
+          if (rowCount >= Math.max(MAX_COUNTED_ROWS, limit + 1)) {
+            return { rowCount, rowCountIsMinimum: true, truncated: true, rows };
+          }
+        }
+        return { rowCount, truncated: rowCount > limit, rows };
       } finally {
         db.close();
       }

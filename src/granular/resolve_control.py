@@ -2,7 +2,10 @@
 
 from src.granular.common import *  # noqa: F401,F403
 import os
+from src.utils import playback_guard as _playback_guard
 from src.utils import typed_api_search
+from src.utils.object_inspection import walk_getter_path
+from src.utils.page_lock import open_page_serialized
 from src.utils.preset_files import preset_export_file
 from src.utils.app_control import set_high_priority as set_resolve_high_priority
 
@@ -30,6 +33,8 @@ def get_current_page() -> str:
 def switch_page(page: str) -> str:
     """Switch to a specific page in DaVinci Resolve.
     
+    Refuses while playback is running: switching then has hung Resolve.
+
     Args:
         page: The page to switch to. Options: 'media', 'cut', 'edit', 'fusion', 'color', 'fairlight', 'deliver'
     """
@@ -43,7 +48,11 @@ def switch_page(page: str) -> str:
     if page not in valid_pages:
         return f"Error: Invalid page name. Must be one of: {', '.join(valid_pages)}"
     
-    result = resolve.OpenPage(page)
+    probe = _playback_guard.playhead_moving(_playback_guard.current_timeline(resolve))
+    if probe["playing"]:
+        return (f"Error: Playback is running in Resolve, so the {page} page was not opened. A page switch "
+                "during playback can hang Resolve. Stop playback (Space or K) and try again.")
+    result = open_page_serialized(resolve, page)
     if result:
         return f"Successfully switched to {page} page"
     else:
@@ -159,46 +168,29 @@ def object_help(object_type: str) -> str:
 @mcp.tool()
 def inspect_custom_object(object_path: str) -> Dict[str, Any]:
     """
-    Inspect a custom DaVinci Resolve API object by path.
-    
+    Inspect a DaVinci Resolve API object reached through a chain of getters.
+
+    Read-only: every step must be a documented getter with no arguments, named
+    for the class reached so far (the list is
+    src.utils.object_inspection.INSPECTABLE_GETTERS). Methods that change
+    anything (Quit, DeleteAllRenderJobs, ...), private names, plain attribute
+    reads and getters with arguments are refused, and the refusal lists the
+    getters allowed at that step.
+
     Args:
-        object_path: Path to the object using dot notation (e.g., 'resolve.GetMediaStorage()')
+        object_path: Dotted getter chain, e.g.
+            'resolve.GetProjectManager().GetCurrentProject().GetMediaPool()'.
+            The leading 'resolve' is optional.
     """
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    
+
     try:
-        # Start with resolve object
-        obj = resolve
-        
-        # Split the path and traverse down
-        parts = object_path.split('.')
-        
-        # Skip the first part if it's 'resolve'
-        start_index = 1 if parts[0].lower() == 'resolve' else 0
-        
-        for i in range(start_index, len(parts)):
-            part = parts[i]
-            
-            # Check if it's a method call
-            if part.endswith('()'):
-                method_name = part[:-2]
-                if hasattr(obj, method_name) and callable(getattr(obj, method_name)):
-                    obj = getattr(obj, method_name)()
-                else:
-                    return {"error": f"Method '{method_name}' not found or not callable"}
-            else:
-                # It's an attribute access
-                # getattr, not hasattr: on a Resolve object hasattr is a
-                # constant True, so the not-found branch could never run.
-                value = getattr(obj, part, None)
-                if value is None:
-                    return {"error": f"Attribute '{part}' not found"}
-                obj = value
-        
-        # Inspect the object we've retrieved
-        return inspect_object(obj)
+        walked = walk_getter_path(resolve, object_path)
+        if "error" in walked:
+            return walked
+        return inspect_object(walked["object"])
     except Exception as e:
         return {"error": f"Error inspecting object: {str(e)}"}
 
@@ -247,7 +239,7 @@ def load_layout_preset_tool(preset_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def export_layout_preset_tool(preset_name: str, export_path: str) -> Dict[str, Any]:
+def export_layout_preset_tool(preset_name: str, export_path: str, overwrite: bool = False) -> Dict[str, Any]:
     """Export a layout preset to a file.
 
     Calls Resolve.ExportLayoutPreset() to export a preset to disk.
@@ -255,12 +247,15 @@ def export_layout_preset_tool(preset_name: str, export_path: str) -> Dict[str, A
     Args:
         preset_name: Name of the preset to export.
         export_path: Absolute file path to export the preset to.
+        overwrite: Replace an existing file. Default: False.
     """
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    result = resolve.ExportLayoutPreset(preset_name, export_path)
-    return {"success": bool(result), "preset_name": preset_name, "export_path": export_path}
+    result, refused = native_export(
+        export_path, lambda staged: resolve.ExportLayoutPreset(preset_name, staged),
+        field="export_path", overwrite=overwrite)
+    return refused or {"success": result, "preset_name": preset_name, "export_path": export_path}
 
 
 @mcp.tool()
@@ -354,43 +349,44 @@ def get_app_state_endpoint() -> Dict[str, Any]:
 @granular_destructive_op()
 def quit_app(force: bool = False, save_project: bool = True) -> str:
     """
-    Quit DaVinci Resolve application.
-    
+    Quit DaVinci Resolve application and wait until it has gone.
+
+    Refuses when the open project cannot be saved or is rendering. Never kills Resolve.
+
     Args:
-        force: Whether to force quit even if unsaved changes (potentially dangerous)
-        save_project: Whether to save the project before quitting
+        force: Quit even when saving fails. Unsaved changes are lost.
+        save_project: Whether to save the project before quitting. False loses unsaved changes.
     """
     resolve = get_resolve()
     if resolve is None:
         return "Error: Not connected to DaVinci Resolve"
     
     result = quit_resolve_app(resolve, force, save_project)
-    
-    if result:
-        return "DaVinci Resolve quit command sent successfully"
-    else:
-        return "Failed to quit DaVinci Resolve"
+    if not result["success"]:
+        return f"Error: {result['error']} {result['remediation']}".strip()
+    return "DaVinci Resolve quit successfully" if result["exited"] else f"Successfully sent. {result['note']}"
 
 
 @mcp.tool()
 @granular_destructive_op()
 def restart_app(wait_seconds: int = 5) -> str:
     """
-    Restart DaVinci Resolve application.
-    
+    Save the open project, quit DaVinci Resolve and start the same install again.
+
+    Waits until it answers. Refuses, without quitting, when the project cannot be
+    saved or is rendering, or when it is unclear which Resolve to start again.
+
     Args:
-        wait_seconds: Seconds to wait between quit and restart
+        wait_seconds: How long Resolve may take to quit (at least 30 seconds are allowed)
     """
     resolve = get_resolve()
     if resolve is None:
         return "Error: Not connected to DaVinci Resolve"
     
-    result = restart_resolve_app(resolve, wait_seconds)
-    
-    if result:
-        return "DaVinci Resolve restart initiated successfully"
-    else:
-        return "Failed to restart DaVinci Resolve"
+    result = restart_resolve_app(resolve, wait_seconds, _try_connect)
+    if not result["success"]:
+        return f"Error: {result['error']} {result['remediation']}".strip()
+    return "DaVinci Resolve restarted successfully"
 
 
 @mcp.tool()
@@ -500,8 +496,20 @@ def import_render_preset(preset_path: str) -> Dict[str, Any]:
     return {"success": bool(result), "preset_path": preset_path}
 
 
+def _export_preset_folder(export, preset_name, export_path, overwrite):
+    """Export a preset as `<preset_name>.xml` in a checked folder: (success, error dict or None)."""
+    folder, refused = confined_output(export_path, field="export_path", kind="dir")
+    if not refused:
+        _, refused = confined_file_name(preset_name, field="preset_name")
+    if refused:
+        return False, refused
+    return native_export(
+        os.path.join(folder, f"{preset_name}.xml"),
+        lambda staged: export(preset_name, os.path.dirname(staged)), field="export_path", overwrite=overwrite)
+
+
 @mcp.tool()
-def export_render_preset(preset_name: str, export_path: str) -> Dict[str, Any]:
+def export_render_preset(preset_name: str, export_path: str, overwrite: bool = False) -> Dict[str, Any]:
     """Export a render preset as an .xml file inside a folder.
 
     Resolve treats ``export_path`` as a folder: it creates the folder if needed
@@ -512,12 +520,15 @@ def export_render_preset(preset_name: str, export_path: str) -> Dict[str, Any]:
     Args:
         preset_name: Name of the render preset to export.
         export_path: Absolute path of the folder the preset file is written into.
+        overwrite: Replace an existing file. Default: False.
     """
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    result = resolve.ExportRenderPreset(preset_name, export_path)
-    out = {"success": bool(result), "preset_name": preset_name, "export_path": export_path}
+    result, refused = _export_preset_folder(resolve.ExportRenderPreset, preset_name, export_path, overwrite)
+    if refused:
+        return refused
+    out = {"success": result, "preset_name": preset_name, "export_path": export_path}
     if result:
         out["export_file"] = preset_export_file(export_path, preset_name)
     return out
@@ -538,7 +549,7 @@ def import_burn_in_preset(preset_path: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def export_burn_in_preset(preset_name: str, export_path: str) -> Dict[str, Any]:
+def export_burn_in_preset(preset_name: str, export_path: str, overwrite: bool = False) -> Dict[str, Any]:
     """Export a burn-in preset as an .xml file inside a folder.
 
     Resolve treats ``export_path`` as a folder: it creates the folder if needed
@@ -549,12 +560,15 @@ def export_burn_in_preset(preset_name: str, export_path: str) -> Dict[str, Any]:
     Args:
         preset_name: Name of the burn-in preset to export.
         export_path: Absolute path of the folder the preset file is written into.
+        overwrite: Replace an existing file. Default: False.
     """
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    result = resolve.ExportBurnInPreset(preset_name, export_path)
-    out = {"success": bool(result), "preset_name": preset_name, "export_path": export_path}
+    result, refused = _export_preset_folder(resolve.ExportBurnInPreset, preset_name, export_path, overwrite)
+    if refused:
+        return refused
+    out = {"success": result, "preset_name": preset_name, "export_path": export_path}
     if result:
         out["export_file"] = preset_export_file(export_path, preset_name)
     return out
@@ -605,12 +619,15 @@ def get_fairlight_presets() -> Dict[str, Any]:
 @mcp.tool()
 @granular_destructive_op()
 def quit_resolve() -> Dict[str, Any]:
-    """Quit DaVinci Resolve. WARNING: This will close the application."""
+    """Quit DaVinci Resolve. WARNING: This will close the application.
+
+    Saves the open project first and waits until Resolve has gone. Refuses when the
+    project cannot be saved or is rendering.
+    """
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    resolve.Quit()
-    return {"success": True, "message": "DaVinci Resolve is quitting"}
+    return quit_resolve_app(resolve)
 
 
 @mcp.tool()
@@ -768,12 +785,13 @@ def import_user_preferences_preset(import_path: str, preset_name: Optional[str] 
 
 
 @mcp.tool()
-def export_user_preferences_preset(preset_name: str, export_path: str) -> Dict[str, Any]:
+def export_user_preferences_preset(preset_name: str, export_path: str, overwrite: bool = False) -> Dict[str, Any]:
     """Export a user-preferences preset to a file (Resolve 21.0.4+).
 
     Args:
         preset_name: Name of the user-preferences preset to export.
         export_path: Absolute path where the preset file will be saved.
+        overwrite: Replace an existing file. Default: False.
     """
     resolve = get_resolve()
     if resolve is None:
@@ -781,8 +799,10 @@ def export_user_preferences_preset(preset_name: str, export_path: str) -> Dict[s
     missing = _requires_method(resolve, "ExportUserPreferencesPreset", "21.0.4")
     if missing:
         return missing
-    result = resolve.ExportUserPreferencesPreset(preset_name, export_path)
-    return {"success": bool(result), "preset_name": preset_name, "export_path": export_path}
+    result, refused = native_export(
+        export_path, lambda staged: resolve.ExportUserPreferencesPreset(preset_name, staged),
+        field="export_path", overwrite=overwrite)
+    return refused or {"success": result, "preset_name": preset_name, "export_path": export_path}
 
 
 _PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

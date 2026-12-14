@@ -37,6 +37,7 @@ from src.utils import analysis_memory, analysis_store, timeline_brain_db
 from src.utils import edit_handles as _edit_handles_mod
 from src.utils import silence_ripple as _silence_ripple_mod
 from src.utils import transcript_edit as _transcript_edit_mod
+from src.utils.output_paths import write_json_atomically
 
 PLAN_DIR_NAME = "edit_plans"
 DEFAULT_HANDLE_SECONDS = 0.25
@@ -103,12 +104,7 @@ def save_plan(project_root: str, plan: Dict[str, Any]) -> Dict[str, Any]:
     os.makedirs(_plan_dir(project_root), exist_ok=True)
     plan["saved_at"] = _now()
     plan["fingerprint"] = _plan_fingerprint(plan)
-    tmp = path + ".tmp"
-    if os.path.islink(tmp):
-        raise ValueError(f"Refusing to write plan through symlink: {tmp}")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(plan, handle, indent=2, default=str)
-    os.replace(tmp, path)
+    write_json_atomically(path, plan, indent=2, default=str)
     return plan
 
 
@@ -167,12 +163,7 @@ def mark_plan_executed(project_root: str, plan_id: str, result_summary: Dict[str
     plan["executed_at"] = _now()
     plan["execution_summary"] = result_summary
     plan["fingerprint"] = _plan_fingerprint(plan)
-    tmp = path + ".tmp"
-    if os.path.islink(tmp):
-        return
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(plan, handle, indent=2, default=str)
-    os.replace(tmp, path)
+    write_json_atomically(path, plan, indent=2, default=str)
 
 
 # ── shared evidence helpers ──────────────────────────────────────────────────
@@ -365,12 +356,14 @@ def _speech_intervals(conn, clip_uuid: str) -> List[Tuple[float, float]]:
     rows = conn.execute(
         """
         SELECT start_seconds, end_seconds FROM transcript_segments
-        WHERE clip_uuid = ? AND start_seconds IS NOT NULL AND end_seconds IS NOT NULL
-        ORDER BY start_seconds
+        WHERE clip_uuid = ?
+          AND (start_seconds IS NOT NULL OR TRIM(COALESCE(text, '')) != '')
+        ORDER BY segment_index
         """,
         (clip_uuid,),
     ).fetchall()
-    return [(float(r["start_seconds"]), float(r["end_seconds"])) for r in rows]
+    # A segment with no times was still spoken: it holds the gap it sits in.
+    return _transcript_edit_mod.kept_spans([dict(r) for r in rows])
 
 
 def _gaps_in_range(
@@ -1707,7 +1700,11 @@ def rank_takes(
                 "reason": "no transcript words — NOT ranked (run transcription first)",
             })
             continue
-        takes.append({"label": clip.get("clip_name") or str(ref), "words": words})
+        takes.append({
+            "id": clip["clip_uuid"],
+            "label": clip.get("clip_name") or str(ref),
+            "words": words,
+        })
 
     if not takes:
         return {
@@ -1764,8 +1761,12 @@ def plan_transcript_tighten(
             ),
             "clip": {"clip_uuid": clip["clip_uuid"], "clip_name": clip.get("clip_name")},
         }
+    duration = clip.get("duration_seconds")
+    duration = float(duration) if isinstance(duration, (int, float)) and duration else None
     plan = _transcript_edit_mod.plan_transcript_cuts(
         words,
+        # A last word with no end time would otherwise be cut off where it starts.
+        range_end=None if _transcript_edit_mod.end_is_known(words[-1]) else duration,
         remove_fillers=remove_fillers,
         remove_false_starts=remove_false_starts,
         collapse_pauses=collapse_pauses,
@@ -1782,10 +1783,9 @@ def plan_transcript_tighten(
     # I3: a word-level tighten breaks a turnover exactly like a waveform-driven
     # one does. Deciding the cut from a transcript rather than a waveform does
     # not give sound anything to crossfade with.
-    duration = clip.get("duration_seconds")
     plan["handle_report"] = _edit_handles_mod.check_seconds_ranges(
         plan.get("keep_ranges") or [],
-        source_duration_seconds=float(duration) if isinstance(duration, (int, float)) and duration else None,
+        source_duration_seconds=duration,
     )
     # The class this planner is structurally blind to. Its false-start heuristic
     # only sees restarts the transcript actually reports; an immediate re-read is
@@ -1824,6 +1824,7 @@ def search_spoken_content(
     hits: List[Dict[str, Any]] = []
     searched: List[str] = []
     without_speech: List[Dict[str, str]] = []
+    spoken: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
     for row in rows:
         clip = dict(row)
         words = _strata.read_words(conn, clip["clip_uuid"])
@@ -1835,13 +1836,15 @@ def search_spoken_content(
             })
             continue
         searched.append(clip.get("clip_name") or clip["clip_uuid"])
-        try:
-            found = _transcript_edit_mod.search_words(
-                words, query, mode=mode, context_seconds=context_seconds
-            )
-        except ValueError as exc:
-            return {"success": False, "error": str(exc)}
-        for hit in found:
+        spoken.append((clip, words))
+    try:
+        found = _transcript_edit_mod.search_word_streams(
+            [words for _, words in spoken], query, mode=mode, context_seconds=context_seconds
+        )
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+    for (clip, _), clip_hits in zip(spoken, found):
+        for hit in clip_hits:
             hits.append({
                 **hit,
                 "clip_uuid": clip["clip_uuid"],

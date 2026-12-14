@@ -31,7 +31,7 @@ from src.utils.app_control import (
     quit_resolve_app,
     restart_resolve_app,
 )
-from src.utils.cdl import normalize_cdl_payload
+from src.utils.cdl import check_cdl_payload, normalize_cdl_payload
 from src.utils.destructive_hook import granular_destructive_op
 from src.utils.confirm_tokens import (
     ConfirmTokenStore,
@@ -44,10 +44,9 @@ from src.utils.cloud_operations import (
     load_cloud_project,
     restore_cloud_project,
 )
+from src.utils import output_paths as _output_paths
 from src.utils.layout_presets import (
     delete_layout_preset,
-    export_layout_preset,
-    import_layout_preset,
     list_layout_presets,
 )
 from src.utils.object_inspection import inspect_object, print_object_help
@@ -56,8 +55,9 @@ from src.utils.render_ids import (
     render_codec_id_from_codecs,
     render_format_id_from_formats,
 )
-from src.utils.resolve_connection import connect_resolve
+from src.utils.resolve_connection import configured_remote_host, connect_resolve, remote_not_answering
 from src.utils import resolve_acquire as _resolve_acquire
+from src.utils import resolve_gate
 from src.utils import resolve_runtime as _resolve_runtime
 from src.utils.proc import launch_detached
 from src.utils.resolve_probe import api_constant as _api_constant, has_method
@@ -325,25 +325,30 @@ except Exception as exc:
 def connect_at_startup():
     """Connect to a running Resolve as the granular server starts, and log it.
 
-    This is the connection that used to run at import. The launchers
-    (`src/resolve_mcp_server.py` and `src/server.py --full`) call it right after
-    importing the package, so starting the server behaves as before: it
+    This is the connection that used to run at import. The launcher
+    (`src/server.py --full`) calls it right after importing the package, so starting the server behaves as before: it
     connects to a Resolve that is already open and never launches one. Launching
     is still left to `get_resolve()` on the first tool call. A missing
     DaVinciResolveScript was already reported above and skips the attempt, as
     the import failure did before.
+
+    A Resolve that another process is using right now is not waited for: the
+    server has to start answering its client, and the first tool call connects.
     """
     global resolve
     if dvr_script is None:
         return None
     try:
-        resolve = connect_resolve(dvr_script)
-        if resolve:
-            logger.info(
-                f"Connected to DaVinci Resolve: {resolve.GetProductName()} {resolve.GetVersionString()}"
-            )
-        else:
-            logger.error("Failed to get Resolve object. Is DaVinci Resolve running?")
+        with resolve_gate.hold("granular server startup", timeout=0):
+            resolve = connect_resolve(dvr_script)
+            if resolve:
+                logger.info(
+                    f"Connected to DaVinci Resolve: {resolve.GetProductName()} {resolve.GetVersionString()}"
+                )
+            else:
+                logger.error("Failed to get Resolve object. Is DaVinci Resolve running?")
+    except resolve_gate.ResolveGateBusy as exc:
+        logger.info(f"Not connecting at startup: {exc}")
     except Exception as exc:
         logger.error(f"Unexpected error initializing Resolve: {exc}")
         resolve = None
@@ -396,6 +401,30 @@ def _resolve_safe_dir(path):
     if _is_sandbox:
         return os.path.join(os.path.expanduser("~"), "Documents", "resolve-stills")
     return path
+
+def native_export(value, export, *, field, overwrite=False):
+    """(did Resolve write the caller-named file, error dict or None). See utils/output_paths."""
+    try:
+        return _output_paths.native_export(value, export, field=field, overwrite=overwrite), None
+    except _output_paths.OutputPathRefused as exc:
+        return False, {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
+
+
+def confined_output(value, *, field, kind="file", overwrite=False):
+    """(checked path, error dict or None) for a file or folder the caller named."""
+    try:
+        return _output_paths.confine_output_path(value, field=field, kind=kind, overwrite=overwrite), None
+    except _output_paths.OutputPathRefused as exc:
+        return None, {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
+
+
+def confined_file_name(value, *, field):
+    """(the name, error dict or None) for a caller-named file name that must not be a path."""
+    try:
+        return _output_paths.confine_file_prefix(value, field=field), None
+    except _output_paths.OutputPathRefused as exc:
+        return None, {"error": str(exc), "code": "OUTPUT_PATH_REFUSED"}
+
 
 def _is_resolve_handle_live(candidate) -> bool:
     """Return True when a cached Resolve handle still answers root API calls."""
@@ -470,6 +499,10 @@ def _launch_resolve(headless: Optional[bool] = None):
             "Workspace > Scripts > resolve_bridge inside the running Resolve; "
             "launching the application cannot start it."
         )
+        return False
+    remote = configured_remote_host()
+    if remote:
+        logger.error(" ".join(remote_not_answering(remote)))
         return False
     if headless is None:
         headless = _resolve_runtime.prefers_headless()

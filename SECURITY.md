@@ -33,21 +33,38 @@ Their posture:
   `secrets.token_urlsafe(32)` token, passed to the child via environment (not
   argv) and delivered to the browser in the URL fragment (`#token=…`), which
   never reaches the server or its logs. Every route except the static shell at
-  `/` returns 401 without it (`Authorization: Bearer …`, or the HttpOnly,
-  `SameSite=Strict` session cookie the panel exchanges it for so image loads
-  work). The transport requires `Authorization: Bearer <token>` on every request.
+  `/` returns 401 without it (`Authorization: Bearer …`). Images cannot send
+  that header, so the page also gets an HttpOnly, `SameSite=Strict` cookie. A
+  browser sends a cookie to every port of the same host, so this one is not the
+  token, cannot be turned into it, and opens only the image routes. The launcher
+  hands out the URL only after the panel has proved it holds this launch's
+  token, and never sends the token to a port to find out what is there. The
+  transport requires `Authorization: Bearer <token>` on every request.
 - **DNS-rebinding and CSRF guards.** The panel rejects any request whose
   `Host` header is not a loopback host, any request carrying a non-loopback
   `Origin`, and any `POST` that is not `Content-Type: application/json`. It
   never answers a CORS preflight, so no third-party page can call it.
+- **Analysis data cannot run as page code.** The panel escapes every value it
+  puts into markup, and a test fails on any template that does not. The page's
+  Content-Security-Policy allows only its own script, by hash, with no inline
+  handlers, and lets it talk only to the panel.
+- **Browsing is read-only.** The Conform QC browser opens a lineage database
+  read-only, works on a temporary copy, and only accepts files inside the
+  analysis folder or a folder named in `DAVINCI_PANEL_LINEAGE_DIRS`.
 - **Secrets on disk are private.** The panel's pidfile (token + pid + URL) and
   the transport's state file (token + URL) live under
-  `~/.davinci-resolve-mcp/` (0700) and are written 0600 — never in a shared
-  temp directory or `~/Documents`. Those are the only on-disk copies: neither
-  token is ever written to `logs/server.log`, which the server appends to with
-  the default file mode and never clears. The transport logs the state file's
-  path, not the token, and echoes a generated token only to an interactive
-  stderr.
+  `~/.davinci-resolve-mcp/` (0700) and are private (0600) before anything is
+  written to them — never in a shared temp directory or `~/Documents`. Those
+  are the only on-disk copies: neither token is ever written to
+  `logs/server.log`, which the server appends to with the default file mode and
+  never clears. The transport logs the state file's path, not the token, and
+  echoes a generated token only to an interactive stderr. The panel's own log, `.control_panel.log` in the analysis folder, is
+  0600 and does not hold the token. A panel started by hand with `--no-open`
+  prints its URL, token included, because that line is the only way to reach it.
+  On Windows, file modes do not apply. The two state files are limited to the
+  current user with `icacls` before they get any content; if that fails, the
+  server logs a warning and they keep the permissions of the user's home folder.
+  The panel log and the lock files keep the permissions of their folder.
 
 If you find a route that can be reached without the token, or a way to satisfy
 the Host/Origin checks from a non-loopback page, that is a security bug — please
@@ -73,15 +90,17 @@ report it (see below).
   server's `logs/` directory or the system temp directory, and the server will
   not follow a symlink there. To log elsewhere, the operator sets
   `RESOLVE_MCP_AUDIT_LOG_FILE` or `RESOLVE_MCP_OPERATION_LOG_FILE`.
-- The advanced server (`resolve-advanced`) writes only inside its output root:
-  the system temp directory, or the directories the operator lists in
-  `RESOLVE_ADVANCED_OUTPUT_DIR`. A destination outside it, a symlink, or an
-  existing file without `overwrite: true` is refused. Like the log paths above,
-  the root is widened only through the server's environment, never by a tool
-  argument.
-- The Python server confines caller-named output paths the same way. They must be
-  inside the system temp directory, `/tmp`, the `outputs` folder of the analysis root, or
-  the directories listed in `DAVINCI_RESOLVE_MCP_OUTPUT_DIR`. The advanced server's
+- Both servers write a caller-named output only inside an output folder: the
+  user's Documents, Movies, Videos, Desktop and Downloads, the system temp
+  directory, `/tmp` and the `outputs` folder of the analysis root. The operator
+  changes that list with `DAVINCI_RESOLVE_MCP_OUTPUT_DIR` in the server's
+  environment, never through a tool argument. The variable replaces the list; the
+  word `default` in it stands for the folders above. The advanced server also
+  reads `RESOLVE_ADVANCED_OUTPUT_DIR`, which wins there when it is set. A caller's
+  `analysis_root` follows the same rule, or is the default or preferred one.
+- Inside those folders, hidden names, PowerShell profile folders and per-user
+  application folders are still refused, and so are a symlink, a file the same
+  call reads, and an existing file without `overwrite: true`. The advanced server's
   `pipeline` `dbPath` must be inside its output root, and an existing file is opened only
   if it already holds the pipeline's tables.
 - Source media is immutable by default. This server must not modify, transcode,

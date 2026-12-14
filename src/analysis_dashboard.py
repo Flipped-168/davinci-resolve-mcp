@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import functools
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -13,14 +15,15 @@ import secrets
 import socket
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Mapping, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from src.utils.media_analysis import (
     _write_json as _atomic_write_json,
@@ -45,11 +48,14 @@ from src.utils.media_analysis_jobs import (
     resume_batch_job,
     run_batch_job_slice,
 )
+from src.utils.output_paths import write_json_atomically
 from src.utils.platform import setup_environment
-from src.utils.resolve_connection import connect_resolve
+from src.utils.private_state import token_fingerprint
+from src.utils.resolve_connection import configured_remote_host, connect_resolve, remote_not_answering
 from src.utils.resolve_probe import has_method
 from src.utils.analysis_memory import read_panel_state, write_panel_state
 from src.utils import brain_edits as _brain_edits
+from src.utils import project_switch
 from src.utils import timeline_versioning as _timeline_versioning
 from src.utils import timeline_brain_db as _timeline_brain_db
 from src.control_panel_i18n import localization_script
@@ -4671,7 +4677,7 @@ HTML = r"""<!doctype html>
           </label>
           <label>Default sample frames <input id="prefFrames" type="number" min="0" max="48" value="8"></label>
           <label>Frame sampling mode
-            <select id="prefSamplingMode" onchange="updateSamplingModeHint()">
+            <select id="prefSamplingMode">
               <option value="ask">ask · choose on first analysis</option>
               <option value="fixed">Economy · flat frames, cheapest &amp; most predictable</option>
               <option value="per_minute">Balanced · frames scale with duration (linear cost)</option>
@@ -4681,9 +4687,9 @@ HTML = r"""<!doctype html>
           </label>
           <small class="pref-hint" id="samplingModeHint" style="display:block;margin:-4px 0 8px;opacity:0.75;"></small>
           <div class="pref-inline-row" style="display:flex;gap:10px;flex-wrap:wrap;">
-            <label>Frames / minute <input id="prefSamplingRate" type="number" min="0.1" step="0.5" value="4" oninput="updateSamplingModeHint()"></label>
-            <label>Frame floor <input id="prefSamplingFloor" type="number" min="1" value="3" oninput="updateSamplingModeHint()"></label>
-            <label>Frame ceiling <input id="prefSamplingCeiling" type="number" min="1" value="80" oninput="updateSamplingModeHint()"></label>
+            <label>Frames / minute <input id="prefSamplingRate" type="number" min="0.1" step="0.5" value="4"></label>
+            <label>Frame floor <input id="prefSamplingFloor" type="number" min="1" value="3"></label>
+            <label>Frame ceiling <input id="prefSamplingCeiling" type="number" min="1" value="80"></label>
           </div>
           <label>Persistence
             <select id="prefAnalysisPersistence">
@@ -4789,7 +4795,7 @@ HTML = r"""<!doctype html>
             <label class="checkbox-row">
               <input id="prefAutoSaveAfterArchive" type="checkbox">
               <span>Auto-save Resolve project after each archive</span>
-              <small class="hint">When on, <code>project.SaveProject()</code> fires after every version-on-mutate archive. Protects against Resolve crashes losing history.</small>
+              <small class="hint">When on, <code>ProjectManager.SaveProject()</code> fires after every version-on-mutate archive. Protects against Resolve crashes losing history.</small>
             </label>
           </div>
           <div class="safety-strict-block">
@@ -5053,31 +5059,35 @@ HTML = r"""<!doctype html>
   </footer>
 
   <script>
-    /* CONTROL_PANEL_I18N */
-
     // ─── Panel auth ─────────────────────────────────────────────────────
     // The launcher hands the per-launch bearer token over in the URL
     // fragment (#token=…). Fragments never leave the browser, so the token
     // is not in any request line or log. It is kept in localStorage for this
     // origin, sent as Authorization on every fetch, and exchanged once for an
-    // HttpOnly cookie (POST /api/session) so <img src="/api/…"> loads work.
+    // HttpOnly cookie (POST /api/session) that loads images and nothing else.
     const PANEL_TOKEN_KEY = 'davinci_panel_token';
+    let launchToken = '';   // used when the browser refuses localStorage
     function captureLaunchToken() {
       const m = window.location.hash.match(/^#token=([A-Za-z0-9_-]+)(?:&(.*))?$/);
       if (!m) return;
-      try { localStorage.setItem(PANEL_TOKEN_KEY, m[1]); } catch (_) { /* private mode */ }
+      try { localStorage.setItem(PANEL_TOKEN_KEY, m[1]); } catch (_) { launchToken = m[1]; }
       const rest = m[2] ? `#${m[2]}` : window.location.pathname + window.location.search;
       history.replaceState(null, '', rest);
     }
     function panelToken() {
+      if (launchToken) return launchToken;
       try { return localStorage.getItem(PANEL_TOKEN_KEY) || ''; } catch (_) { return ''; }
     }
     function authHeaders(extra = {}) {
       const token = panelToken();
       return token ? { Authorization: `Bearer ${token}`, ...extra } : { ...extra };
     }
-    // Runs before anything else in this script so no request goes out tokenless.
+    // Runs before anything else in this script so no request goes out tokenless
+    // and the token leaves the address bar even if something below fails.
     captureLaunchToken();
+
+    /* CONTROL_PANEL_I18N */
+
     let panelLockShown = false;
     function showPanelLocked() {
       if (panelLockShown) return;
@@ -5282,9 +5292,36 @@ HTML = r"""<!doctype html>
       }
       const payload = await res.json();
       if (!res.ok || payload.success === false) {
-        throw new Error(payload.error || res.statusText);
+        const error = new Error(payload.error || res.statusText);
+        if (payload.loading === true) error.loading = true;
+        throw error;
       }
       return payload;
+    }
+
+    // The panel listens before it has read the active Resolve project; until
+    // then its routes answer "still loading". Wait it out with a status line.
+    async function bootWhenLoaded() {
+      let loadingBanner = null;
+      try {
+        for (;;) {
+          try {
+            return await api('/api/boot');
+          } catch (err) {
+            if (!err.loading) throw err;
+            if (!loadingBanner) {
+              loadingBanner = document.createElement('div');
+              loadingBanner.setAttribute('role', 'status');
+              loadingBanner.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:9999;padding:8px 14px;border-radius:6px;background:#111827;color:#e6edf3;border:1px solid #1f2937;font:13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;';
+              document.body.appendChild(loadingBanner);
+            }
+            loadingBanner.textContent = 'Loading project details…';
+            await new Promise(resolve => setTimeout(resolve, 1000));
+          }
+        }
+      } finally {
+        if (loadingBanner) loadingBanner.remove();
+      }
     }
 
     function setText(id, value) {
@@ -5380,8 +5417,8 @@ HTML = r"""<!doctype html>
       </span>`;
     }
 
-    function breadcrumbMarkup({ label, icon }) {
-      const iconMarkup = `<span class="breadcrumb-item-icon" aria-hidden="true">${icon || ''}</span>`;
+    function breadcrumbMarkup(label, icon) {
+      const iconMarkup = `<span class="breadcrumb-item-icon" aria-hidden="true">${icon}</span>`;
       const textMarkup = `<span class="nav-breadcrumb-current">${escapeHtml(label)}</span>`;
       return `<span class="breadcrumb-item">${iconMarkup}${textMarkup}</span>`;
     }
@@ -5391,22 +5428,11 @@ HTML = r"""<!doctype html>
       if (!trail) return;
       const panel = state.activePanel;
       const subpage = state.activeSubpages[panel];
-      const crumbs = [{
-        label: PANEL_LABELS[panel] || 'Overview',
-        icon: PANEL_ICONS[panel] || PANEL_ICONS.overview,
-        current: !subpage,
-      }];
+      const crumbs = [breadcrumbMarkup(PANEL_LABELS[panel] || 'Overview', PANEL_ICONS[panel] || PANEL_ICONS.overview)];
       if (subpage && SUBPAGE_LABELS[panel]?.[subpage]) {
-        crumbs.push({
-          label: SUBPAGE_LABELS[panel][subpage],
-          icon: SUBPAGE_ICONS[subpage] || PANEL_ICONS[panel],
-          current: true,
-        });
+        crumbs.push(breadcrumbMarkup(SUBPAGE_LABELS[panel][subpage], SUBPAGE_ICONS[subpage] || PANEL_ICONS[panel] || ''));
       }
-      trail.innerHTML = crumbs.map((crumb, index) => {
-        const separator = index === 0 ? '' : breadcrumbSeparator();
-        return `${separator}${breadcrumbMarkup(crumb)}`;
-      }).join('');
+      trail.innerHTML = crumbs.join(breadcrumbSeparator());
     }
 
     function updateRouteHash(panelName, subpage, extra) {
@@ -5488,11 +5514,20 @@ HTML = r"""<!doctype html>
       }
     }
 
+    const OVERVIEW_ICONS = {
+      project: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h5l2 3h11v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+      clips: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 15 3-3 2 2 4-5 1 2"/></svg>',
+      sequences: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M9 4v16"/></svg>',
+      status: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>',
+      analysis: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>',
+      search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>',
+      safety: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+    };
     function renderInfoRows(id, rows) {
       setHtml(id, rows.map(row => {
         const value = row.value == null || row.value === '' ? 'Unavailable' : row.value;
-        const iconHtml = row.icon ? `<span class="info-row-icon" aria-hidden="true">${row.icon}</span>` : '';
-        const valueHtml = row.html ? value : escapeHtml(String(value));
+        const iconHtml = row.icon ? `<span class="info-row-icon" aria-hidden="true">${OVERVIEW_ICONS[row.icon]}</span>` : '';
+        const valueHtml = escapeHtml(value);
         const pillHtml = row.pill ? statusPill(row.pill.tone, row.pill.label) : '';
         const meter = row.meter ? `<div class="info-row-meter"><span style="width:${Math.max(0, Math.min(100, Number(row.meter.percent) || 0))}%"></span></div>` : '';
         return `<div class="info-row${row.pill ? ' has-pill' : ''}">
@@ -5579,28 +5614,19 @@ HTML = r"""<!doctype html>
           : (media?.error || 'Open Resolve with a project loaded to inspect clips.');
         setHtml('overviewStatusList', `<div class="empty">${escapeHtml(emptyMsg)}</div>`);
       } else {
-        const ICONS = {
-          project: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h5l2 3h11v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
-          clips: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 15 3-3 2 2 4-5 1 2"/></svg>',
-          sequences: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M9 4v16"/></svg>',
-          status: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>',
-          analysis: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>',
-          search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>',
-          safety: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
-        };
         const clipsTone = readyClips > 0 ? 'pill-ok' : 'pill-warn';
         const mediaTone = missingClips === 0 ? 'pill-ok' : (missingClips < clips.length / 4 ? 'pill-warn' : 'pill-err');
         const analyzedPct = clips.length ? Math.round((analyzedClips / clips.length) * 100) : 0;
         const analysisTone = analyzedPct >= 90 ? 'pill-ok' : (analyzedPct > 0 ? 'pill-info' : 'pill-mute');
 
         renderInfoRows('overviewStatusList', [
-          { label: 'Resolve project', value: resolveProject, icon: ICONS.project, pill: { tone: 'pill-ok', label: 'Read-only' } },
-          { label: 'Source clips', value: `${clipLabel(clips.length)} · ${readyClips} ready`, icon: ICONS.clips, pill: { tone: clipsTone, label: `${readyClips} ready` } },
-          { label: 'Sequences', value: sequences ? `${sequences} timeline${sequences === 1 ? '' : 's'} detected (read-only)` : 'No timelines detected', icon: ICONS.sequences },
-          { label: 'Clip media status', value: `${onlineClips} online · ${missingClips} missing/offline`, icon: ICONS.status, pill: { tone: mediaTone, label: missingClips ? `${missingClips} missing` : 'All online' } },
-          { label: 'Analysis progress', value: `${analyzedClips} of ${clips.length} analyzed (${analyzedPct}%)`, icon: ICONS.analysis, pill: { tone: analysisTone, label: `${analyzedPct}%` }, meter: { percent: analyzedPct } },
-          { label: 'Search index', value: index.detail, icon: ICONS.search, pill: { tone: index.tone, label: index.label } },
-          { label: 'Safety', value: 'Source media is read-only; outputs stay in the active project analysis root.', icon: ICONS.safety, pill: { tone: 'pill-ok', label: 'Read-only' } },
+          { label: 'Resolve project', value: resolveProject, icon: 'project', pill: { tone: 'pill-ok', label: 'Read-only' } },
+          { label: 'Source clips', value: `${clipLabel(clips.length)} · ${readyClips} ready`, icon: 'clips', pill: { tone: clipsTone, label: `${readyClips} ready` } },
+          { label: 'Sequences', value: sequences ? `${sequences} timeline${sequences === 1 ? '' : 's'} detected (read-only)` : 'No timelines detected', icon: 'sequences' },
+          { label: 'Clip media status', value: `${onlineClips} online · ${missingClips} missing/offline`, icon: 'status', pill: { tone: mediaTone, label: missingClips ? `${missingClips} missing` : 'All online' } },
+          { label: 'Analysis progress', value: `${analyzedClips} of ${clips.length} analyzed (${analyzedPct}%)`, icon: 'analysis', pill: { tone: analysisTone, label: `${analyzedPct}%` }, meter: { percent: analyzedPct } },
+          { label: 'Search index', value: index.detail, icon: 'search', pill: { tone: index.tone, label: index.label } },
+          { label: 'Safety', value: 'Source media is read-only; outputs stay in the active project analysis root.', icon: 'safety', pill: { tone: 'pill-ok', label: 'Read-only' } },
         ]);
         if (!clips.length) {
           const list = $('overviewStatusList');
@@ -5614,11 +5640,11 @@ HTML = r"""<!doctype html>
 
     function statusPill(tone, label) {
       const cls = ['pill-ok', 'pill-warn', 'pill-err', 'pill-info', 'pill-mute'].includes(tone) ? tone : 'pill-mute';
-      return `<span class="status-pill ${cls}">${escapeHtml(label)}</span>`;
+      return `<span class="status-pill ${escapeHtml(cls)}">${escapeHtml(label)}</span>`;
     }
     function diagRow(label, value, opts = {}) {
       const mutedClass = opts.muted ? ' muted' : '';
-      const valHtml = opts.html ? value : escapeHtml(String(value ?? '—'));
+      const valHtml = escapeHtml(value ?? '—');
       return `<div class="diag-row"><span class="diag-label">${escapeHtml(label)}</span><span class="diag-value${mutedClass}">${valHtml}</span></div>`;
     }
     const DIAG_ICONS = {
@@ -5671,7 +5697,7 @@ HTML = r"""<!doctype html>
           <div class="diag-card-rows">
             ${diagRow('Name', projectName, { muted: projectName === 'Unavailable' })}
             ${diagRow('Project ID', state.activeContext?.project_id || '—', { muted: !state.activeContext?.project_id })}
-            ${diagRow('Warnings', `${warnings.length} ${warnings.length === 1 ? 'warning' : 'warnings'}`, { html: false })}
+            ${diagRow('Warnings', `${warnings.length} ${warnings.length === 1 ? 'warning' : 'warnings'}`)}
           </div>
           <div class="diag-card-footer">
             <span>${warnings.length ? statusPill(warnTone, 'Inspect') : ''}</span>
@@ -5758,14 +5784,14 @@ HTML = r"""<!doctype html>
             ${cmd ? `<code class="tool-chip-cmd" id="toolCmd_${cssToken(name)}">${escapeHtml(cmd)}</code>` : ''}
             ${note ? `<div class="tool-chip-note">${escapeHtml(note)}</div>` : ''}
             <div class="tool-chip-actions">
-              ${canInstall ? `<button class="btn-mini" type="button" onclick="copyInstallCommand('${escapeAttribute(name)}')">Copy command</button>` : ''}
+              ${canInstall ? `<button class="btn-mini" type="button" data-tool-action="copy" data-tool-name="${escapeHtml(name)}">Copy command</button>` : ''}
               <div class="action-menu">
-                <button class="btn-mini primary action-menu-trigger" type="button" data-action-menu-trigger="tool" aria-haspopup="menu" aria-expanded="false" onclick="event.stopPropagation(); closeNavDropdowns(); toggleActionMenu(this)">Ask <svg class="action-menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
-                <div class="action-dropdown" role="menu" aria-label="Ask AI to install ${escapeAttribute(name)}">
+                <button class="btn-mini primary action-menu-trigger" type="button" data-action-menu-trigger="tool" data-tool-action="menu" aria-haspopup="menu" aria-expanded="false">Ask <svg class="action-menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+                <div class="action-dropdown" role="menu" aria-label="Ask AI to install ${escapeHtml(name)}">
                   ${renderClientMenuItems('ask', { toolName: name })}
                 </div>
               </div>
-              <button class="btn-mini" type="button" onclick="recheckCapabilities()">Recheck</button>
+              <button class="btn-mini" type="button" data-tool-action="recheck">Recheck</button>
             </div>
             <div class="tool-chip-status" id="${statusId}"></div>
           </div>
@@ -5875,7 +5901,7 @@ HTML = r"""<!doctype html>
         else { tone = 'pill-warn'; pillLabel = 'Not configured'; }
         const canInstall = !!client.available && serverOk;
         const canRemove = !!client.available && !!client.installed;
-        return `<div class="diag-card" data-client-id="${escapeAttribute(client.id)}">
+        return `<div class="diag-card" data-client-id="${escapeHtml(client.id)}">
           <div class="diag-card-header">
             <div class="diag-card-title">${DIAG_ICONS.database}${escapeHtml(client.name)}</div>
             ${statusPill(tone, pillLabel)}
@@ -5887,8 +5913,8 @@ HTML = r"""<!doctype html>
           <div class="diag-card-footer">
             <span style="color: var(--text-tertiary)">${client.available ? '' : 'Skipped'}</span>
             <span class="controls">
-              <button class="secondary mcp-install-btn" data-client-id="${escapeAttribute(client.id)}" ${canInstall ? '' : 'disabled'}>${client.installed ? 'Reinstall' : 'Install'}</button>
-              <button class="secondary mcp-remove-btn" data-client-id="${escapeAttribute(client.id)}" ${canRemove ? '' : 'disabled'}>Remove</button>
+              <button class="secondary mcp-install-btn" data-client-id="${escapeHtml(client.id)}" ${canInstall ? '' : 'disabled'}>${client.installed ? 'Reinstall' : 'Install'}</button>
+              <button class="secondary mcp-remove-btn" data-client-id="${escapeHtml(client.id)}" ${canRemove ? '' : 'disabled'}>Remove</button>
             </span>
           </div>
         </div>`;
@@ -6065,7 +6091,7 @@ HTML = r"""<!doctype html>
         const disabled = !clip.analyzable || !clipId;
         return `<tr>
           <td>${index + 1}</td>
-          <td><input class="clip-select" type="checkbox" data-clip-id="${escapeAttribute(clipId)}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}></td>
+          <td><input class="clip-select" type="checkbox" data-clip-id="${escapeHtml(clipId)}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}></td>
           <td>
             <b>${escapeHtml(clip.clip_name || 'Untitled')}</b>
             <div class="media-path">${escapeHtml(clip.bin_path || '')}</div>
@@ -6075,18 +6101,18 @@ HTML = r"""<!doctype html>
             <div class="media-path">${escapeHtml(clip.analyzable_reason || '')}</div>
           </td>
           <td><span class="status-cell"><span class="status-dot ${cssToken(clip.status || 'unknown')}"></span>${escapeHtml(clip.status || 'unknown')}</span></td>
-          <td${analysisTitle ? ` title="${escapeAttribute(analysisTitle)}"` : ''}><span class="status-cell"><span class="status-dot ${cssToken(analysisStatus)}"></span>${escapeHtml(analysisStatus)}</span></td>
+          <td${analysisTitle ? ` title="${escapeHtml(analysisTitle)}"` : ''}><span class="status-cell"><span class="status-dot ${cssToken(analysisStatus)}"></span>${escapeHtml(analysisStatus)}</span></td>
           <td class="media-path">${escapeHtml(clip.file_path || 'No file path exposed')}</td>
         </tr>`;
       }).join('');
       body.innerHTML = `
         <div class="media-summary">
-          <div class="media-stat"><b>${visibleCounts.clips}</b><span>${visibleCounts.clips === 1 ? 'clip' : 'clips'}</span></div>
-          <div class="media-stat"><b>${visibleCounts.online}</b><span>online</span></div>
-          <div class="media-stat"><b>${visibleCounts.missing}</b><span>missing</span></div>
-          <div class="media-stat"><b>${visibleCounts.analyzed}</b><span>analyzed</span></div>
+          <div class="media-stat"><b>${escapeHtml(visibleCounts.clips)}</b><span>${visibleCounts.clips === 1 ? 'clip' : 'clips'}</span></div>
+          <div class="media-stat"><b>${escapeHtml(visibleCounts.online)}</b><span>online</span></div>
+          <div class="media-stat"><b>${escapeHtml(visibleCounts.missing)}</b><span>missing</span></div>
+          <div class="media-stat"><b>${escapeHtml(visibleCounts.analyzed)}</b><span>analyzed</span></div>
         </div>
-        ${payload.truncated ? `<div class="empty" style="margin-bottom:12px">Showing first ${allClips.length} Resolve records before clip filtering. Use analysis jobs for full long-form progress.</div>` : ''}
+        ${payload.truncated ? `<div class="empty" style="margin-bottom:12px">Showing first ${escapeHtml(allClips.length)} Resolve records before clip filtering. Use analysis jobs for full long-form progress.</div>` : ''}
         <div class="media-table-wrap">
           <table>
             <thead><tr><th>#</th><th></th><th>Clip</th><th>Ready</th><th>Media</th><th>Analysis</th><th>Path</th></tr></thead>
@@ -6162,8 +6188,8 @@ HTML = r"""<!doctype html>
         if (!select) return;
         const current = select.value;
         const sorted = Array.from(values).sort((a, b) => a.localeCompare(b));
-        const options = [`<option value="">${placeholder}</option>`].concat(
-          sorted.map(v => `<option value="${escapeAttribute(v)}"${v === current ? ' selected' : ''}>${escapeHtml(v)}</option>`)
+        const options = [`<option value="">${escapeHtml(placeholder)}</option>`].concat(
+          sorted.map(v => `<option value="${escapeHtml(v)}"${v === current ? ' selected' : ''}>${escapeHtml(v)}</option>`)
         );
         select.innerHTML = options.join('');
         // Preserve current selection if still valid; otherwise reset.
@@ -6237,7 +6263,7 @@ HTML = r"""<!doctype html>
         const label = context.project_name || 'Project';
         const selected = context.project_root === activeRoot ? ' selected' : '';
         const disabled = context.can_load_resolve === false ? ' disabled' : '';
-        return `<option value="${escapeAttribute(context.project_root)}"${selected}${disabled}>${escapeHtml(label)}</option>`;
+        return `<option value="${escapeHtml(context.project_root)}"${selected}${disabled}>${escapeHtml(label)}</option>`;
       });
       options.push(`<option value="${VIEW_ALL_PROJECTS_VALUE}">View All Projects</option>`);
       if (!contexts.length) {
@@ -6295,13 +6321,13 @@ HTML = r"""<!doctype html>
         })
         .map(project => {
           const active = project.active ? '<span class="badge ready">active</span>' : '';
-          const folderPath = escapeAttribute(JSON.stringify(project.folder_path || []));
+          const folderPath = JSON.stringify(project.folder_path || []);
           const disabled = project.active ? ' disabled' : '';
           return `<tr>
             <td><b>${escapeHtml(project.project_name || 'Untitled')}</b><div class="media-path">${escapeHtml(project.project_directory || '')}</div></td>
             <td>${escapeHtml(project.folder_label || 'Root')}</td>
             <td>${active || '<span class="badge">available</span>'}</td>
-            <td><button class="secondary" data-load-db-project="${escapeAttribute(project.project_name || '')}" data-project-folder="${folderPath}"${disabled}>Load</button></td>
+            <td><button class="secondary" data-load-db-project="${escapeHtml(project.project_name || '')}" data-project-folder="${escapeHtml(folderPath)}"${disabled}>Load</button></td>
           </tr>`;
         }).join('');
       body.className = '';
@@ -6519,7 +6545,7 @@ HTML = r"""<!doctype html>
       // Exchange the bearer token for the HttpOnly session cookie first so
       // thumbnail <img> loads (which cannot carry headers) are authorized.
       await api('/api/session', { method: 'POST', body: '{}' });
-      state.boot = await api('/api/boot');
+      state.boot = await bootWhenLoaded();
       state.activeContext = state.boot.active_context || {
         project_name: state.boot.project_name,
         project_id: state.boot.project_id,
@@ -6578,6 +6604,11 @@ HTML = r"""<!doctype html>
       }
     }
 
+    function shellQuote(path) {
+      const isWindowsPath = /^([A-Za-z]:|\\\\)/.test(path);
+      return isWindowsPath ? `"${path}"` : `'${path.replace(/'/g, `'\\''`)}'`;
+    }
+
     function openUpdateModal() {
       const modal = $('updateModal');
       if (!modal) return;
@@ -6603,7 +6634,7 @@ HTML = r"""<!doctype html>
       const copyBtn = $('updateModalCopy');
       const applyBtn = $('updateModalApply');
       const releaseLink = $('updateModalReleaseLink');
-      const command = 'cd ' + (state.boot?.repo_root || '.') + ' && git pull --ff-only';
+      const command = `cd ${shellQuote(state.boot?.repo_root || '.')} && git pull --ff-only`;
       if (hasUpdate) {
         cmdWrap.style.display = '';
         cmdText.textContent = command;
@@ -7037,8 +7068,8 @@ HTML = r"""<!doctype html>
 
     // Build dropdown items HTML for either Analyze or Ask menus.
     // mode: 'analyze' uses data-analyze-client (existing enable/disable wiring
-    // and event delegation pick it up); 'ask' uses inline onclick that calls
-    // installInClient(clientId, toolName).
+    // and event delegation pick it up); 'ask' uses data-tool-action, which the
+    // delegated click listener below turns into installInClient().
     function renderClientMenuItems(mode, opts = {}) {
       const groups = getInstalledClientGroups();
       if (!groups.length) {
@@ -7049,10 +7080,10 @@ HTML = r"""<!doctype html>
         html.push(`<div class="action-dropdown-label">${escapeHtml(label)}</div>`);
         items.forEach(item => {
           if (mode === 'analyze') {
-            html.push(`<button type="button" role="menuitem" data-analyze-client="${escapeAttribute(item.id)}" disabled>Analyze in ${escapeHtml(item.label)}</button>`);
+            html.push(`<button type="button" role="menuitem" data-analyze-client="${escapeHtml(item.id)}" disabled>Analyze in ${escapeHtml(item.label)}</button>`);
           } else if (mode === 'ask') {
             const toolName = opts.toolName || '';
-            html.push(`<button type="button" role="menuitem" onclick="installInClient('${escapeAttribute(item.id)}', '${escapeAttribute(toolName)}').catch(alertError)">Ask ${escapeHtml(item.label)}</button>`);
+            html.push(`<button type="button" role="menuitem" data-tool-action="ask" data-client-id="${escapeHtml(item.id)}" data-tool-name="${escapeHtml(toolName)}">Ask ${escapeHtml(item.label)}</button>`);
           }
         });
       });
@@ -7155,6 +7186,30 @@ HTML = r"""<!doctype html>
         'Do not modify source media. Do not skip the recheck step — the dashboard relies on it to update the chip from Missing to Ready.',
       ].join('\n');
     }
+
+    // The page's Content-Security-Policy runs no inline handlers, so markup
+    // built from templates carries data attributes and is handled here.
+    document.addEventListener('click', event => {
+      const button = event.target.closest('[data-tool-action]');
+      if (!button) return;
+      const { toolAction, toolName, clientId } = button.dataset;
+      if (toolAction === 'copy') copyInstallCommand(toolName).catch(alertError);
+      if (toolAction === 'ask') installInClient(clientId, toolName).catch(alertError);
+      if (toolAction === 'recheck') recheckCapabilities();
+      if (toolAction === 'menu') {
+        closeNavDropdowns();
+        toggleActionMenu(button);
+      }
+    });
+    // Image errors do not bubble; listen while the event is on its way down.
+    document.addEventListener('error', event => {
+      const img = event.target;
+      if (img.tagName !== 'IMG' || img.dataset.missing === undefined) return;
+      const placeholder = document.createElement('div');
+      placeholder.className = img.classList.contains('review-thumb') ? 'review-thumb placeholder' : 'thumb';
+      placeholder.textContent = img.dataset.missing;
+      img.replaceWith(placeholder);
+    }, true);
 
     async function copyInstallCommand(toolName) {
       const plan = getToolInstallPlan(toolName);
@@ -7327,18 +7382,12 @@ HTML = r"""<!doctype html>
     // ─── C6 timeline-history view ────────────────────────────────────────
     state.history = state.history || { timelines: [], selectedTimeline: null, payload: null };
 
-    function escapeHtml(s) {
-      return String(s == null ? '' : s)
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    }
-
     function formatDelta(edit) {
       const d = edit && edit.delta;
       if (d === null || d === undefined) return '<span class="delta-zero">—</span>';
       const cls = d > 0 ? 'delta-pos' : (d < 0 ? 'delta-neg' : 'delta-zero');
       const sign = d > 0 ? '+' : '';
-      return `<span class="${cls}">${sign}${d}</span>`;
+      return `<span class="${cls}">${sign}${escapeHtml(d)}</span>`;
     }
 
     function formatVersionDate(iso) {
@@ -7378,7 +7427,7 @@ HTML = r"""<!doctype html>
         return `
           <div class="history-timeline-row${selected}" data-tl-name="${escapeHtml(tl.timeline_name)}">
             <span class="name" title="${escapeHtml(tl.timeline_name)}">${escapeHtml(tl.timeline_name)}</span>
-            <span class="count">v${tl.latest_version} · ${tl.version_count}×</span>
+            <span class="count">v${escapeHtml(tl.latest_version)} · ${escapeHtml(tl.version_count)}×</span>
           </div>`;
       }).join('');
       list.querySelectorAll('.history-timeline-row').forEach(row => {
@@ -7455,8 +7504,8 @@ HTML = r"""<!doctype html>
                 <tr>
                   <td class="edit-type">${escapeHtml(e.edit_type || '')}</td>
                   <td class="metric">${escapeHtml(e.target_metric || '—')}</td>
-                  <td>${e.before_value ?? '—'}</td>
-                  <td>${e.after_value ?? '—'}</td>
+                  <td>${escapeHtml(e.before_value ?? '—')}</td>
+                  <td>${escapeHtml(e.after_value ?? '—')}</td>
                   <td>${formatDelta(e)}</td>
                   <td>${escapeHtml(e.rationale || '')}</td>
                 </tr>`).join('')}
@@ -7466,22 +7515,22 @@ HTML = r"""<!doctype html>
           ? `/api/timeline_thumbnail/${encodeURIComponent(v.thumbnail_path.split('/_soul/timeline_versions/').pop() || '')}`
           : null;
         const thumb = thumbUrl
-          ? `<div class="thumb"><img src="${thumbUrl}" alt="v${v.version} thumbnail" loading="lazy"></div>`
+          ? `<div class="thumb"><img src="${thumbUrl}" alt="v${escapeHtml(v.version)} thumbnail" loading="lazy"></div>`
           : `<div class="thumb">no thumbnail</div>`;
         const diffOptions = versions
           .filter(other => other.version !== v.version)
-          .map(other => `<option value="${other.version}">v${other.version}</option>`).join('');
+          .map(other => `<option value="${escapeHtml(other.version)}">v${escapeHtml(other.version)}</option>`).join('');
         sections.push(`
           <div class="history-version-card">
             ${thumb}
             <div class="body">
               <div class="version-row">
-                <span class="version-label">v${v.version}</span>
-                <select class="diff-against" data-diff-against-base="${v.version}" data-diff-timeline="${escapeHtml(data.timeline_name)}">
+                <span class="version-label">v${escapeHtml(v.version)}</span>
+                <select class="diff-against" data-diff-against-base="${escapeHtml(v.version)}" data-diff-timeline="${escapeHtml(data.timeline_name)}">
                   <option value="">Diff against…</option>
                   ${diffOptions}
                 </select>
-                <button class="history-rollback-btn" data-rollback-version="${v.version}" data-rollback-timeline="${escapeHtml(data.timeline_name)}">Rollback to v${v.version}</button>
+                <button class="history-rollback-btn" data-rollback-version="${escapeHtml(v.version)}" data-rollback-timeline="${escapeHtml(data.timeline_name)}">Rollback to v${escapeHtml(v.version)}</button>
               </div>
               <div class="archived-name">${escapeHtml(v.archived_timeline_name)} ${collapsed}</div>
               <div class="timestamp">${escapeHtml(formatVersionDate(v.created_at))} · run=${escapeHtml(v.analysis_run_id || '—')}</div>
@@ -7503,8 +7552,8 @@ HTML = r"""<!doctype html>
                   <tr>
                     <td class="edit-type">${escapeHtml(e.edit_type || '')}</td>
                     <td class="metric">${escapeHtml(e.target_metric || '—')}</td>
-                    <td>${e.before_value ?? '—'}</td>
-                    <td>${e.after_value ?? '—'}</td>
+                    <td>${escapeHtml(e.before_value ?? '—')}</td>
+                    <td>${escapeHtml(e.after_value ?? '—')}</td>
                     <td>${formatDelta(e)}</td>
                     <td>${escapeHtml(formatVersionDate(e.created_at))}</td>
                   </tr>`).join('')}
@@ -7586,7 +7635,7 @@ HTML = r"""<!doctype html>
       const clipId = row.resolve_clip_id;
       const frameIndex = row.thumb_frame_index;
       if (clipId && frameIndex != null) {
-        return `<img class="review-thumb" loading="lazy" src="/api/clips/${encodeURIComponent(clipId)}/frames/${frameIndex}" alt="${escapeHtml(altText)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'review-thumb placeholder',textContent:'no frame'}))">`;
+        return `<img class="review-thumb" loading="lazy" src="/api/clips/${encodeURIComponent(clipId)}/frames/${encodeURIComponent(frameIndex)}" alt="${escapeHtml(altText)}" data-missing="no frame">`;
       }
       return '<div class="review-thumb placeholder">no frame</div>';
     }
@@ -7714,14 +7763,14 @@ HTML = r"""<!doctype html>
       const cards = decisions.map((d, i) => {
         const range = Array.isArray(d.source_frame_range) ? `frames ${d.source_frame_range[0]}–${d.source_frame_range[1]}` : '';
         const shotLink = d.resolve_clip_id != null && d.shot_index != null
-          ? `<button class="secondary" style="font-size:var(--text-xs);padding:1px 8px" data-open-shot-clip="${escapeHtml(d.resolve_clip_id)}" data-open-shot-index="${d.shot_index}">Open shot page</button>` : '';
+          ? `<button class="secondary" style="font-size:var(--text-xs);padding:1px 8px" data-open-shot-clip="${escapeHtml(d.resolve_clip_id)}" data-open-shot-index="${escapeHtml(d.shot_index)}">Open shot page</button>` : '';
         return `<div class="plan-decision-card">
           ${planThumb(d, `decision ${i + 1}`)}
           <div class="body">
             <div class="title-row">
-              <strong>${i + 1}. ${escapeHtml(d.clip_name || d.clip_uuid || '?')} · shot ${d.shot_index ?? '?'}</strong>
+              <strong>${i + 1}. ${escapeHtml(d.clip_name || d.clip_uuid || '?')} · shot ${escapeHtml(d.shot_index ?? '?')}</strong>
               <span class="plan-chip">${escapeHtml(rankLabel[d.rank] || `rank ${d.rank}`)}</span>
-              <span class="meta">${(d.duration_seconds ?? '?')}s${range ? ` · ${range}` : ''}</span>
+              <span class="meta">${escapeHtml(d.duration_seconds ?? '?')}s${escapeHtml(range ? ` · ${range}` : '')}</span>
               ${shotLink}
             </div>
             ${d.description ? `<div class="meta">${escapeHtml(d.description)}</div>` : ''}
@@ -7729,7 +7778,7 @@ HTML = r"""<!doctype html>
           </div>
         </div>`;
       });
-      return `<div class="plan-section"><strong>Decisions (${decisions.length} shots, ~${plan.estimated_duration_seconds ?? '?'}s)</strong>${cards.join('') || '<div class="empty">No decisions.</div>'}</div>`;
+      return `<div class="plan-section"><strong>Decisions (${escapeHtml(decisions.length)} shots, ~${escapeHtml(plan.estimated_duration_seconds ?? '?')}s)</strong>${cards.join('') || '<div class="empty">No decisions.</div>'}</div>`;
     }
 
     function renderTightenLifts(plan) {
@@ -7739,15 +7788,15 @@ HTML = r"""<!doctype html>
         return `<tr>
           <td class="edit-type">${escapeHtml(l.kind || 'lift')}</td>
           <td>${escapeHtml(l.item_name || '—')}</td>
-          <td>${l.timeline_start_frame}–${l.timeline_end_frame}</td>
-          <td>${l.duration_seconds ?? '—'}s</td>
-          <td>${escapeHtml(l.rationale || '')}${gap ? ` <span style="color:var(--text-muted)">(gap ${gap[0]}–${gap[1]}s)</span>` : ''}</td>
+          <td>${escapeHtml(l.timeline_start_frame)}–${escapeHtml(l.timeline_end_frame)}</td>
+          <td>${escapeHtml(l.duration_seconds ?? '—')}s</td>
+          <td>${escapeHtml(l.rationale || '')}${gap ? ` <span style="color:var(--text-muted)">(gap ${escapeHtml(gap[0])}–${escapeHtml(gap[1])}s)</span>` : ''}</td>
         </tr>`;
       }).join('');
       const skipped = (plan.skipped || []).map(s =>
         `<div class="plan-decision-card"><div class="body"><div class="meta">skipped ${escapeHtml(s.item || '?')}: ${escapeHtml(s.reason || '')}</div></div></div>`).join('');
       return `<div class="plan-section">
-        <strong>Lifts (${lifts.length} · ${plan.keep_ranges ? plan.keep_ranges.length : 0} keep ranges)</strong>
+        <strong>Lifts (${escapeHtml(lifts.length)} · ${escapeHtml(plan.keep_ranges ? plan.keep_ranges.length : 0)} keep ranges)</strong>
         <table class="history-edits-table">
           <thead><tr><th>Kind</th><th>Item</th><th>Timeline frames</th><th>Removes</th><th>Rationale</th></tr></thead>
           <tbody>${rows || '<tr><td colspan="5">No lifts.</td></tr>'}</tbody>
@@ -7761,20 +7810,20 @@ HTML = r"""<!doctype html>
       const item = plan.item || {};
       const current = `<div class="plan-decision-card"><div class="body">
         <div class="title-row"><strong>Current: ${escapeHtml(item.item_name || 'item')}</strong>
-        <span class="meta">slot ${item.timeline_start_frame}–${item.timeline_end_frame} · track ${item.track_index ?? 1}</span></div>
+        <span class="meta">slot ${escapeHtml(item.timeline_start_frame)}–${escapeHtml(item.timeline_end_frame)} · track ${escapeHtml(item.track_index ?? 1)}</span></div>
         ${item.current_description ? `<div class="meta">${escapeHtml(item.current_description)}</div>` : ''}
       </div></div>`;
       const cards = alternates.map((a, i) => {
         const range = Array.isArray(a.source_frame_range) ? `frames ${a.source_frame_range[0]}–${a.source_frame_range[1]}` : '';
         const shotLink = a.resolve_clip_id != null && a.shot_index != null
-          ? `<button class="secondary" style="font-size:var(--text-xs);padding:1px 8px" data-open-shot-clip="${escapeHtml(a.resolve_clip_id)}" data-open-shot-index="${a.shot_index}">Open shot page</button>` : '';
+          ? `<button class="secondary" style="font-size:var(--text-xs);padding:1px 8px" data-open-shot-clip="${escapeHtml(a.resolve_clip_id)}" data-open-shot-index="${escapeHtml(a.shot_index)}">Open shot page</button>` : '';
         return `<div class="plan-decision-card">
           ${planThumb(a, `alternate ${i}`)}
           <div class="body">
             <div class="title-row">
-              <strong>alternate_index ${i} · ${escapeHtml(a.clip_name || '?')} · shot ${a.shot_index ?? '?'}</strong>
-              <span class="plan-chip">score ${a.score ?? '?'}</span>
-              <span class="meta">${range}</span>
+              <strong>alternate_index ${i} · ${escapeHtml(a.clip_name || '?')} · shot ${escapeHtml(a.shot_index ?? '?')}</strong>
+              <span class="plan-chip">score ${escapeHtml(a.score ?? '?')}</span>
+              <span class="meta">${escapeHtml(range)}</span>
               ${shotLink}
             </div>
             ${a.description ? `<div class="meta">${escapeHtml(a.description)}</div>` : ''}
@@ -7782,7 +7831,7 @@ HTML = r"""<!doctype html>
           </div>
         </div>`;
       });
-      return `<div class="plan-section"><strong>Alternates (${alternates.length})</strong>${current}${cards.join('') || '<div class="empty">No alternates.</div>'}</div>`;
+      return `<div class="plan-section"><strong>Alternates (${escapeHtml(alternates.length)})</strong>${current}${cards.join('') || '<div class="empty">No alternates.</div>'}</div>`;
     }
 
     // ─── Run scoping controls ──────────────────────────────────────────
@@ -7867,10 +7916,10 @@ HTML = r"""<!doctype html>
         return;
       }
       const section = (kind, rows) => `
-        <div class="history-diff-section ${kind}">
-          <h4>${kind} (${rows.length})</h4>
+        <div class="history-diff-section ${escapeHtml(kind)}">
+          <h4>${escapeHtml(kind)} (${escapeHtml(rows.length)})</h4>
           ${rows.length
-            ? `<ul>${rows.slice(0, 30).map(r => `<li>${escapeHtml(r.media_pool_item_id)} @ ${escapeHtml(r.track_type)}:${r.track_index} [${r.in_frame}–${r.out_frame}]</li>`).join('')}</ul>`
+            ? `<ul>${rows.slice(0, 30).map(r => `<li>${escapeHtml(r.media_pool_item_id)} @ ${escapeHtml(r.track_type)}:${escapeHtml(r.track_index)} [${escapeHtml(r.in_frame)}–${escapeHtml(r.out_frame)}]</li>`).join('')}</ul>`
             : '<div class="empty">none</div>'}
         </div>`;
       body.innerHTML = `
@@ -7892,7 +7941,8 @@ HTML = r"""<!doctype html>
       }
       const rows = (data.history || []).slice().reverse(); // oldest → newest
       const maxV = Math.max(1, ...rows.map(r => r.vision_tokens || 0));
-      const w = 100, h = 90;
+      const w = 100;
+      const h = 90;
       const points = rows.map((r, i) => {
         const x = rows.length === 1 ? 0 : (i / (rows.length - 1)) * w;
         const y = h - ((r.vision_tokens || 0) / maxV) * (h - 12);
@@ -7903,9 +7953,9 @@ HTML = r"""<!doctype html>
         <svg viewBox="0 0 ${w} ${h + 10}" preserveAspectRatio="none">
           <line class="axis" x1="0" y1="${h}" x2="${w}" y2="${h}"></line>
           <path class="line" d="${path}"></path>
-          ${points.map(p => `<circle class="point" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="1.4"><title>${p.day}: ${p.value}</title></circle>`).join('')}
-          <text class="label" x="0" y="${h + 9}">${rows[0].day_bucket}</text>
-          <text class="label" x="${w}" y="${h + 9}" text-anchor="end">${rows[rows.length - 1].day_bucket}</text>
+          ${points.map(p => `<circle class="point" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="1.4"><title>${escapeHtml(p.day)}: ${escapeHtml(p.value)}</title></circle>`).join('')}
+          <text class="label" x="0" y="${h + 9}">${escapeHtml(rows[0].day_bucket)}</text>
+          <text class="label" x="${w}" y="${h + 9}" text-anchor="end">${escapeHtml(rows[rows.length - 1].day_bucket)}</text>
           <text class="label" x="0" y="9">max ${maxV}</text>
         </svg>`;
     }
@@ -7944,20 +7994,20 @@ HTML = r"""<!doctype html>
         tableEl.style.display = 'none';
         return;
       }
-      summaryEl.innerHTML = `<strong>${totals.runs || 0}</strong> runs · `
-        + `<strong>${totals.successes || 0}</strong> ok / ${totals.failures || 0} failed · `
-        + `${fmtMs(totals.wall_clock_ms)} total · `
-        + `<strong>${totals.files_created || 0}</strong> files (${fmtBytes(totals.bytes_created)}) created`;
+      summaryEl.innerHTML = `<strong>${escapeHtml(totals.runs || 0)}</strong> runs · `
+        + `<strong>${escapeHtml(totals.successes || 0)}</strong> ok / ${escapeHtml(totals.failures || 0)} failed · `
+        + `${escapeHtml(fmtMs(totals.wall_clock_ms))} total · `
+        + `<strong>${escapeHtml(totals.files_created || 0)}</strong> files (${escapeHtml(fmtBytes(totals.bytes_created))}) created`;
       rowsEl.innerHTML = ops.map(op => {
         const b = byOp[op];
         const isRender = b.op_class === 'render';
         return `<tr style="border-top:1px solid rgba(255,255,255,0.06);">
           <td style="padding:4px 6px;">${escapeHtml(op)}${isRender ? ' <span style="opacity:0.6;">(media)</span>' : ''}</td>
-          <td style="padding:4px 6px;">${b.runs}</td>
-          <td style="padding:4px 6px;">${b.successes}</td>
-          <td style="padding:4px 6px;">${fmtMs(b.wall_clock_ms)}</td>
-          <td style="padding:4px 6px;">${b.files_created || '—'}</td>
-          <td style="padding:4px 6px;">${b.bytes_created ? fmtBytes(b.bytes_created) : '—'}</td>
+          <td style="padding:4px 6px;">${escapeHtml(b.runs)}</td>
+          <td style="padding:4px 6px;">${escapeHtml(b.successes)}</td>
+          <td style="padding:4px 6px;">${escapeHtml(fmtMs(b.wall_clock_ms))}</td>
+          <td style="padding:4px 6px;">${escapeHtml(b.files_created || '—')}</td>
+          <td style="padding:4px 6px;">${escapeHtml(b.bytes_created ? fmtBytes(b.bytes_created) : '—')}</td>
         </tr>`;
       }).join('');
       const recent = Array.isArray(data.recent) ? data.recent.slice(0, 8) : [];
@@ -8031,7 +8081,7 @@ HTML = r"""<!doctype html>
                 + `<span class="ai-caps-status ${on ? 'available' : ''}">${on ? 'Available now' : (AI_OP_REQUIRES_21.has(op) ? 'Requires Resolve 21+' : 'Unavailable on this build')}</span>`
                 + `</div>`;
             }).join('');
-          capsEl.innerHTML = `<div class="ai-build-summary"><strong>DaVinci Resolve ${escapeHtml(version)}</strong><span class="ai-build-count">${availableCount} of ${ops.length} AI console actions available now</span></div>`
+          capsEl.innerHTML = `<div class="ai-build-summary"><strong>DaVinci Resolve ${escapeHtml(version)}</strong><span class="ai-build-count">${escapeHtml(availableCount)} of ${escapeHtml(ops.length)} AI console actions available now</span></div>`
             + `<div class="caps-section-head"><div class="caps-section-title">Available on this Resolve build</div>`
             + `<div class="caps-section-hint">Unavailable actions are disabled. Resolve 21 methods may also require the named Extra from Extras Download Manager.</div></div>`
             + `<div class="ai-caps-grid">${items}</div>`;
@@ -8070,7 +8120,7 @@ HTML = r"""<!doctype html>
       // Slate color dropdown (once).
       const sel = $('aiSlateColor');
       if (sel && !sel.options.length) {
-        sel.innerHTML = AI_MARKER_COLORS.map(c => `<option value="${c}">${c}</option>`).join('');
+        sel.innerHTML = AI_MARKER_COLORS.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
       }
     }
 
@@ -8340,7 +8390,7 @@ HTML = r"""<!doctype html>
       el.innerHTML = (data.events || []).map(e => `
         <div class="caps-refusal-row">
           <span class="reason">${escapeHtml(e.reason || '?')}</span>
-          <span>clip=${escapeHtml(e.clip_id || '—')} job=${escapeHtml(e.job_id || '—')} est=${e.estimated_vision_tokens}</span>
+          <span>clip=${escapeHtml(e.clip_id || '—')} job=${escapeHtml(e.job_id || '—')} est=${escapeHtml(e.estimated_vision_tokens)}</span>
           <span class="when">${escapeHtml(formatVersionDate(e.occurred_at))}</span>
         </div>
       `).join('');
@@ -8527,7 +8577,7 @@ HTML = r"""<!doctype html>
           groups.get(key).push(c);
         }
         for (const [key, items] of groups) {
-          body += `<div class="mpc-row group"><span>${escapeHtml(key)}</span><span class="group-count">${items.length} change${items.length === 1 ? '' : 's'}</span></div>`;
+          body += `<div class="mpc-row group"><span>${escapeHtml(key)}</span><span class="group-count">${escapeHtml(items.length)} change${items.length === 1 ? '' : 's'}</span></div>`;
           body += items.map(renderRow).join('');
         }
       } else {
@@ -8758,7 +8808,7 @@ HTML = r"""<!doctype html>
       card.style.display = '';
       card.innerHTML = `<div class="review-entities-title">Recurring across this bin</div>
         <div class="review-entities-chips">${labeled.map(e =>
-          `<span class="review-chip" title="${escapeHtml(e.description || '')}">${escapeHtml(e.label)} · ${e.kind || 'unknown'} · ${e.shot_count || e.cluster_size || 0} shots</span>`
+          `<span class="review-chip" title="${escapeHtml(e.description || '')}">${escapeHtml(e.label)} · ${escapeHtml(e.kind || 'unknown')} · ${escapeHtml(e.shot_count || e.cluster_size || 0)} shots</span>`
         ).join('')}</div>`;
     }
 
@@ -8794,7 +8844,7 @@ HTML = r"""<!doctype html>
           { label: 'Superseded', value: superseded, kind: superseded ? 'danger' : '' },
           { label: 'Vision pending', value: visionPending, kind: visionPending ? 'warn' : '' },
           { label: 'Warnings', value: warnings, kind: warnings ? 'warn' : '' },
-        ].map(stat => `<div class="readiness-stat ${stat.kind}"><span class="stat-value">${stat.value}</span><span class="stat-label">${escapeHtml(stat.label)}</span></div>`).join('');
+        ].map(stat => `<div class="readiness-stat ${escapeHtml(stat.kind)}"><span class="stat-value">${escapeHtml(stat.value)}</span><span class="stat-label">${escapeHtml(stat.label)}</span></div>`).join('');
       }
       if (details) {
         const TRUST_LABELS = { trusted: 'Trusted source', unknown: 'Unverified source', untrusted: 'Untrusted source' };
@@ -8804,11 +8854,11 @@ HTML = r"""<!doctype html>
         };
         const trustChips = Object.entries(trustDist)
           .sort((a, b) => b[1] - a[1])
-          .map(([k, v]) => `<span class="chip" title="clips by source trust">${escapeHtml(TRUST_LABELS[k] || k)} · ${v}</span>`)
+          .map(([k, v]) => `<span class="chip" title="clips by source trust">${escapeHtml(TRUST_LABELS[k] || k)} · ${escapeHtml(v)}</span>`)
           .join('');
         const layerChips = Object.entries(LAYER_LABELS)
           .filter(([layer]) => layers[layer])
-          .map(([layer, label]) => `<span class="chip" title="clips with this analysis layer">${escapeHtml(label)} · ${layers[layer]}</span>`)
+          .map(([layer, label]) => `<span class="chip" title="clips with this analysis layer">${escapeHtml(label)} · ${escapeHtml(layers[layer])}</span>`)
           .join('');
         details.innerHTML = trustChips + layerChips;
       }
@@ -8824,7 +8874,7 @@ HTML = r"""<!doctype html>
       }
       const sorted = Array.from(bins).sort();
       const current = state.review.binFilter;
-      select.innerHTML = `<option value="">All bins (${data.clips.length})</option>` +
+      select.innerHTML = `<option value="">All bins (${escapeHtml(data.clips.length)})</option>` +
         sorted.map(b => `<option value="${escapeHtml(b)}" ${b === current ? 'selected' : ''}>${escapeHtml(b)}</option>`).join('');
     }
 
@@ -9028,7 +9078,7 @@ HTML = r"""<!doctype html>
         if (selected.size > 0) {
           summary.innerHTML = `<span>${escapeHtml(base)}</span>
             <span class="bin-selection-toolbar">
-              <span class="status-pill pill-info">${selected.size} selected</span>
+              <span class="status-pill pill-info">${escapeHtml(selected.size)} selected</span>
               <button class="secondary" id="binSelectionActionsBtn">Actions ▾</button>
               <button class="secondary" id="binSelectionClearBtn">Clear</button>
             </span>`;
@@ -9041,7 +9091,7 @@ HTML = r"""<!doctype html>
         grid.className = isList ? 'review-list' : 'review-grid';
         grid.innerHTML = clips.map(clip => {
           const thumb = clip.representative_frame_index && clip.clip_id
-            ? `<img class="review-thumb" loading="lazy" src="/api/clips/${encodeURIComponent(clip.clip_id)}/frames/${clip.representative_frame_index}" alt="${escapeHtml(clip.clip_name || '')}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'review-thumb placeholder',textContent:'no thumbnail'}))">`
+            ? `<img class="review-thumb" loading="lazy" src="/api/clips/${encodeURIComponent(clip.clip_id)}/frames/${encodeURIComponent(clip.representative_frame_index)}" alt="${escapeHtml(clip.clip_name || '')}" data-missing="no thumbnail">`
             : `<div class="review-thumb placeholder">no thumbnail</div>`;
           const chip = clip.select_potential
             ? `<span class="review-chip ${selectChipClass(clip.select_potential)}">${escapeHtml(clip.select_potential)}</span>`
@@ -9057,7 +9107,7 @@ HTML = r"""<!doctype html>
             ${thumb}
             <button type="button" class="secondary" data-source-preview="${escapeHtml(clip.clip_id || '')}">Enlarge / review</button>
             <div class="review-clip-card-name">${escapeHtml(clip.clip_name || '')}</div>
-            <div class="review-clip-card-meta"><span>${dur}</span><span>${shots}</span>${primaryUse}${chip}<span class="review-chip">${escapeHtml(clip.user_selection || 'Unreviewed')}</span></div>
+            <div class="review-clip-card-meta"><span>${escapeHtml(dur)}</span><span>${escapeHtml(shots)}</span>${primaryUse}${chip}<span class="review-chip">${escapeHtml(clip.user_selection || 'Unreviewed')}</span></div>
             ${clip.clip_summary_oneliner ? `<div class="review-clip-card-oneliner">${escapeHtml(clip.clip_summary_oneliner)}</div>` : ''}
           </div>`;
         }).join('');
@@ -9123,7 +9173,7 @@ HTML = r"""<!doctype html>
         const fps = row.fps;
         const thumbIndex = row.thumbnail_frame_index;
         const thumb = thumbIndex && clipId
-          ? `<img class="thumb" loading="lazy" src="/api/clips/${encodeURIComponent(clipId)}/frames/${thumbIndex}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'thumb',textContent:''}))">`
+          ? `<img class="thumb" loading="lazy" src="/api/clips/${encodeURIComponent(clipId)}/frames/${encodeURIComponent(thumbIndex)}" alt="" data-missing="">`
           : `<div class="thumb"></div>`;
         const tc = row.start_seconds != null ? smpteFromSeconds(row.start_seconds, fps) : '';
         const isTranscript = String(row.result_type || '') === 'transcript';
@@ -9131,16 +9181,16 @@ HTML = r"""<!doctype html>
           ? (isTranscript
               ? `#analysis/review/clip/${encodeURIComponent(clipId)}/transcript`
               : (shotIndex != null
-                  ? `#analysis/review/clip/${encodeURIComponent(clipId)}/shot/${shotIndex}`
+                  ? `#analysis/review/clip/${encodeURIComponent(clipId)}/shot/${encodeURIComponent(shotIndex)}`
                   : `#analysis/review/clip/${encodeURIComponent(clipId)}`))
           : '#analysis/review';
         const fallbackText = row.summary || row.file_path || '';
         const snippetHtml = renderSearchSnippet(row.snippet)
           || highlightQueryInText(fallbackText, state.review.searchQuery);
-        return `<a class="review-search-card" href="${hash}" data-clip-id="${escapeHtml(clipId || '')}" data-shot-index="${shotIndex != null ? shotIndex : ''}" data-transcript-start="${isTranscript && row.start_seconds != null ? row.start_seconds : ''}">
+        return `<a class="review-search-card" href="${escapeHtml(hash)}" data-clip-id="${escapeHtml(clipId || '')}" data-shot-index="${escapeHtml(shotIndex != null ? shotIndex : '')}" data-transcript-start="${escapeHtml(isTranscript && row.start_seconds != null ? row.start_seconds : '')}">
           ${thumb}
           <div>
-            <div class="meta-row"><span class="type">${escapeHtml(row.result_type || '')}</span>${tc ? `<span class="tc">${escapeHtml(tc)}</span>` : ''}${shotIndex != null ? `<span class="review-chip">shot ${shotIndex}</span>` : ''}</div>
+            <div class="meta-row"><span class="type">${escapeHtml(row.result_type || '')}</span>${tc ? `<span class="tc">${escapeHtml(tc)}</span>` : ''}${shotIndex != null ? `<span class="review-chip">shot ${escapeHtml(shotIndex)}</span>` : ''}</div>
             <div class="clip-name">${escapeHtml(row.clip_name || row.clip_key || '')}</div>
             <div class="summary">${snippetHtml}</div>
           </div>
@@ -9164,30 +9214,31 @@ HTML = r"""<!doctype html>
     }
 
     // FTS5 snippet() wraps matched terms with our sentinel tokens. Convert to
-    // <mark> after escaping the rest of the snippet text — never inject raw
-    // user data into the DOM.
+    // <mark>, escaping each piece on its own — never inject raw user data
+    // into the DOM.
     function renderSearchSnippet(rawSnippet) {
       if (!rawSnippet) return '';
-      const escaped = escapeHtml(String(rawSnippet));
-      return escaped
-        .replace(/\[\[hi\]\]/g, '<mark class="search-hit">')
-        .replace(/\[\[\/hi\]\]/g, '</mark>');
+      return markMatches(String(rawSnippet).split(/\[\[hi\]\]([\s\S]*?)\[\[\/hi\]\]/));
+    }
+
+    // `String.split` with one capture group puts the matches at odd positions.
+    function markMatches(parts) {
+      return parts.map((part, index) => (index % 2
+        ? `<mark class="search-hit">${escapeHtml(part)}</mark>`
+        : escapeHtml(part))).join('');
     }
 
     // Fallback highlighter for results that came back without an FTS snippet
     // (the LIKE-fallback path). Wraps every case-insensitive occurrence of
-    // each whitespace-delimited query token with <mark>, after escaping the
-    // raw text so we never inject HTML.
+    // each whitespace-delimited query token with <mark>. Matching runs on the
+    // raw text, so searching for "amp" does not match inside an escaped "&".
     function highlightQueryInText(text, query) {
       const raw = String(text || '');
       if (!raw) return '';
-      const escaped = escapeHtml(raw);
       const q = String(query || '').trim();
-      if (!q) return escaped;
       const tokens = q.split(/\s+/).filter(Boolean).map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-      if (!tokens.length) return escaped;
-      const re = new RegExp(`(${tokens.join('|')})`, 'gi');
-      return escaped.replace(re, '<mark class="search-hit">$1</mark>');
+      if (!tokens.length) return escapeHtml(raw);
+      return markMatches(raw.split(new RegExp(`(${tokens.join('|')})`, 'gi')));
     }
 
     async function openClipDetail(clipId, opts = {}) {
@@ -9217,7 +9268,7 @@ HTML = r"""<!doctype html>
       const tags = (data.editing_notes && data.editing_notes.search_tags) || [];
       $('reviewClipHeader').innerHTML = `
         <span class="name">${escapeHtml(card.clip_name || '')}</span>
-        <span class="meta">${formatDuration(card.duration_seconds)} · ${shots.length} shots</span>
+        <span class="meta">${escapeHtml(formatDuration(card.duration_seconds))} · ${escapeHtml(shots.length)} shots</span>
         ${cls.primary_use ? `<span class="review-chip">${escapeHtml(cls.primary_use)}</span>` : ''}
         ${cls.select_potential ? `<span class="review-chip ${selectChipClass(cls.select_potential)}">${escapeHtml(cls.select_potential)}</span>` : ''}
         <div class="actions"><button class="secondary" id="reviewClipTranscriptBtn">Transcript</button><button class="secondary" id="reviewClipOpenInResolveBtn">Open in Resolve</button><button class="secondary" data-copy-chat-prompt="${escapeHtml(`Deepen the analysis of clip “${card.clip_name || state.review.currentClipId}”: call media_analysis(action="deepen", params={"clip_id": "${card.clip_id || state.review.currentClipId}"}), show me the cost estimate, and after I confirm, read the frames and commit the per-shot fields via commit_shot_vision.`)}">Deepen analysis</button></div>
@@ -9235,12 +9286,12 @@ HTML = r"""<!doctype html>
         const frameIndices = shot.frame_indices_used || shot.frame_indices || [];
         const repIndex = frameIndices && frameIndices.length ? frameIndices[0] : null;
         const thumb = repIndex && clipId
-          ? `<img class="review-thumb" loading="lazy" src="/api/clips/${encodeURIComponent(clipId)}/frames/${repIndex}" alt="shot ${idx}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'review-thumb placeholder',textContent:'no frame'}))">`
+          ? `<img class="review-thumb" loading="lazy" src="/api/clips/${encodeURIComponent(clipId)}/frames/${encodeURIComponent(repIndex)}" alt="shot ${escapeHtml(idx)}" data-missing="no frame">`
           : `<div class="review-thumb placeholder">no frame</div>`;
         const role = shot.editorial && shot.editorial.editorial_role ? shot.editorial.editorial_role : (shot.editorial_role || '');
-        return `<div class="review-shot-strip-card" data-shot-index="${idx}" tabindex="0" role="button" aria-label="Shot ${idx}">
+        return `<div class="review-shot-strip-card" data-shot-index="${escapeHtml(idx)}" tabindex="0" role="button" aria-label="Shot ${escapeHtml(idx)}">
           ${thumb}
-          <div class="label"><span>#${idx}</span><span class="role">${escapeHtml(role)}</span></div>
+          <div class="label"><span>#${escapeHtml(idx)}</span><span class="role">${escapeHtml(role)}</span></div>
         </div>`;
       }).join('');
       setHtml('reviewClipAnalysisBlocks', renderClipAnalysisBlocks(data));
@@ -9260,7 +9311,7 @@ HTML = r"""<!doctype html>
       return `<div class="chip-row">${values.map(v => {
         const text = formatClipBlockValue(v, { inline: true });
         const tone = toneFn ? ` ${toneFn(v)}` : '';
-        return text == null ? '' : `<span class="review-chip${tone}">${text}</span>`;
+        return text == null ? '' : `<span class="review-chip${escapeHtml(tone)}">${text}</span>`;
       }).join('')}</div>`;
     }
     function clipBlockList(items) {
@@ -9804,40 +9855,40 @@ HTML = r"""<!doctype html>
           // Word-level edit: each word is a contenteditable span. The container
           // is also marked contenteditable so the user can edit boundaries
           // (space splits, backspace at boundary merges).
-          bodyHtml = `<div class="transcript-words editable" contenteditable="true" spellcheck="true" data-words-edit="${draftIndex}">${seg.words.map((w, wi) => {
+          bodyHtml = `<div class="transcript-words editable" contenteditable="true" spellcheck="true" data-words-edit="${escapeHtml(draftIndex)}">${seg.words.map((w, wi) => {
             const ws = w.start_seconds;
             const we = w.end_seconds;
-            return `<span class="transcript-word" data-word-index="${wi}" data-word-start="${ws ?? ''}" data-word-end="${we ?? ''}" title="${escapeAttribute(formatDuration(ws || 0))} → ${escapeAttribute(formatDuration(we || 0))}">${escapeHtml(w.word)}</span>`;
+            return `<span class="transcript-word" data-word-index="${wi}" data-word-start="${escapeHtml(ws ?? '')}" data-word-end="${escapeHtml(we ?? '')}" title="${escapeHtml(formatDuration(ws || 0))} → ${escapeHtml(formatDuration(we || 0))}">${escapeHtml(w.word)}</span>`;
           }).join(' ')}</div>`;
         } else if (isEditing && !hasWords) {
           // No words[]: fall back to a textarea for the segment text.
-          bodyHtml = `<textarea class="segment-text-edit" data-draft-index="${draftIndex}" rows="${Math.max(2, Math.min(6, (seg.text || '').split('\n').length + 1))}">${escapeHtml(seg.text || '')}</textarea>
+          bodyHtml = `<textarea class="segment-text-edit" data-draft-index="${escapeHtml(draftIndex)}" rows="${Math.max(2, Math.min(6, (seg.text || '').split('\n').length + 1))}">${escapeHtml(seg.text || '')}</textarea>
             <div class="segment-text-hint">No word-level timing on this segment — text-only edit. <em>Re-transcribe with words</em> above to enable word editing.</div>`;
         } else {
           // Read mode: plain text (with filter highlighting) + read-only words row when present.
           const textInner = filter ? highlightQueryInText(seg.text, filter) : escapeHtml(seg.text || '');
           const wordsHtml = hasWords
-            ? `<div class="transcript-words" data-words-for="${draftIndex}">${seg.words.map((w, wi) => {
+            ? `<div class="transcript-words" data-words-for="${escapeHtml(draftIndex)}">${seg.words.map((w, wi) => {
                 const ws = w.start_seconds;
                 const we = w.end_seconds;
-                return `<span class="transcript-word" data-word-index="${wi}" data-word-start="${ws ?? ''}" data-word-end="${we ?? ''}" title="${escapeAttribute(formatDuration(ws || 0))} → ${escapeAttribute(formatDuration(we || 0))}">${escapeHtml(w.word)}</span>`;
+                return `<span class="transcript-word" data-word-index="${wi}" data-word-start="${escapeHtml(ws ?? '')}" data-word-end="${escapeHtml(we ?? '')}" title="${escapeHtml(formatDuration(ws || 0))} → ${escapeHtml(formatDuration(we || 0))}">${escapeHtml(w.word)}</span>`;
               }).join(' ')}</div>`
             : '';
           bodyHtml = `<div class="text">${textInner}</div>${wordsHtml}`;
         }
         const actions = isEditing
           ? `<span class="actions transcript-edit-actions">
-              <button class="primary" data-segment-save="${draftIndex}" title="Save changes">Save</button>
-              <button class="secondary" data-segment-cancel="${draftIndex}" title="Cancel">Cancel</button>
-              <button class="secondary" data-structural-op="split" data-draft-index="${draftIndex}" title="Split into two segments">Split</button>
-              <button class="secondary" data-structural-op="merge" data-draft-index="${draftIndex}" title="Merge with next segment">Merge ↓</button>
-              <button class="danger" data-structural-op="delete" data-draft-index="${draftIndex}" title="Delete segment">Delete</button>
+              <button class="primary" data-segment-save="${escapeHtml(draftIndex)}" title="Save changes">Save</button>
+              <button class="secondary" data-segment-cancel="${escapeHtml(draftIndex)}" title="Cancel">Cancel</button>
+              <button class="secondary" data-structural-op="split" data-draft-index="${escapeHtml(draftIndex)}" title="Split into two segments">Split</button>
+              <button class="secondary" data-structural-op="merge" data-draft-index="${escapeHtml(draftIndex)}" title="Merge with next segment">Merge ↓</button>
+              <button class="danger" data-structural-op="delete" data-draft-index="${escapeHtml(draftIndex)}" title="Delete segment">Delete</button>
              </span>`
           : `<span class="actions">
-              <button class="secondary segment-edit-btn" data-segment-edit="${draftIndex}" title="Edit this segment">Edit</button>
-              <button class="secondary" data-transcript-open-resolve="${seg.start_seconds ?? ''}" data-transcript-end="${seg.end_seconds ?? ''}">Open in Resolve</button>
+              <button class="secondary segment-edit-btn" data-segment-edit="${escapeHtml(draftIndex)}" title="Edit this segment">Edit</button>
+              <button class="secondary" data-transcript-open-resolve="${escapeHtml(seg.start_seconds ?? '')}" data-transcript-end="${escapeHtml(seg.end_seconds ?? '')}">Open in Resolve</button>
              </span>`;
-        return `<div class="review-transcript-segment${isMatch ? ' is-match' : ''}${isEditing ? ' editing' : ''}" data-segment-index="${seg.index}" data-draft-index="${draftIndex}" data-start-seconds="${seg.start_seconds ?? ''}" data-end-seconds="${seg.end_seconds ?? ''}" tabindex="0">
+        return `<div class="review-transcript-segment${isMatch ? ' is-match' : ''}${isEditing ? ' editing' : ''}" data-segment-index="${escapeHtml(seg.index)}" data-draft-index="${escapeHtml(draftIndex)}" data-start-seconds="${escapeHtml(seg.start_seconds ?? '')}" data-end-seconds="${escapeHtml(seg.end_seconds ?? '')}" tabindex="0">
           <span class="tc">${escapeHtml(tc)}</span>
           <div class="transcript-segment-body">${bodyHtml}</div>
           ${actions}
@@ -10079,18 +10130,18 @@ HTML = r"""<!doctype html>
         // Each star: bg (grey, full size) + fg (blue, clip-path to reveal left N%)
         const fillPct = Math.max(0, Math.min(1, v - i)) * 100;
         const inset = 100 - fillPct;
-        return `<span class="star" data-star-index="${i}">
+        return `<span class="star" data-star-index="${escapeHtml(i)}">
           <svg class="bg" viewBox="0 0 24 24"><path d="${STAR_PATH}"/></svg>
           <svg class="fg" viewBox="0 0 24 24" style="clip-path: inset(0 ${inset}% 0 0)"><path d="${STAR_PATH}"/></svg>
-          <span class="hit left" data-rating-scope="${scope}" data-rating-value="${i + 0.5}"></span>
-          <span class="hit right" data-rating-scope="${scope}" data-rating-value="${i + 1}"></span>
+          <span class="hit left" data-rating-scope="${escapeHtml(scope)}" data-rating-value="${escapeHtml(i + 0.5)}"></span>
+          <span class="hit right" data-rating-scope="${escapeHtml(scope)}" data-rating-value="${escapeHtml(i + 1)}"></span>
         </span>`;
       }).join('');
       const display = v > 0 ? v.toFixed(v % 1 === 0 ? 0 : 1) : '—';
-      return `<div class="review-rating-row" data-rating-scope="${scope}">
-        <div class="review-stars" data-rating-scope="${scope}" data-saved-rating="${v}">${stars}</div>
-        <span class="review-rating-value" data-rating-display="${scope}">${display}${v > 0 ? ' / 5' : ''}</span>
-        <button class="review-rating-clear" data-rating-clear="${scope}" type="button" title="Clear rating">clear</button>
+      return `<div class="review-rating-row" data-rating-scope="${escapeHtml(scope)}">
+        <div class="review-stars" data-rating-scope="${escapeHtml(scope)}" data-saved-rating="${v}">${stars}</div>
+        <span class="review-rating-value" data-rating-display="${escapeHtml(scope)}">${display}${v > 0 ? ' / 5' : ''}</span>
+        <button class="review-rating-clear" data-rating-clear="${escapeHtml(scope)}" type="button" title="Clear rating">clear</button>
       </div>`;
     }
 
@@ -10131,12 +10182,12 @@ HTML = r"""<!doctype html>
 
     function renderNotesWidget(value, scope) {
       const safe = value == null ? '' : String(value);
-      return `<div class="review-notes-row" data-notes-scope="${scope}">
+      return `<div class="review-notes-row" data-notes-scope="${escapeHtml(scope)}">
         <div class="label">Notes</div>
-        <textarea data-notes-input="${scope}" placeholder="Editorial notes — saved with this clip\u2019s analysis and preserved on re-analysis\u2026">${escapeHtml(safe)}</textarea>
+        <textarea data-notes-input="${escapeHtml(scope)}" placeholder="Editorial notes — saved with this clip\u2019s analysis and preserved on re-analysis\u2026">${escapeHtml(safe)}</textarea>
         <div class="controls">
-          <button class="secondary" data-notes-save="${scope}" type="button">Save notes</button>
-          <span class="saved" data-notes-saved="${scope}" style="opacity:0">Saved</span>
+          <button class="secondary" data-notes-save="${escapeHtml(scope)}" type="button">Save notes</button>
+          <span class="saved" data-notes-saved="${escapeHtml(scope)}" style="opacity:0">Saved</span>
         </div>
       </div>`;
     }
@@ -10265,8 +10316,8 @@ HTML = r"""<!doctype html>
       const tStart = shot.time_seconds_start;
       const tEnd = shot.time_seconds_end;
       $('reviewShotHeader').innerHTML = `
-        <span class="name">Shot ${shotIndex}</span>
-        <span class="meta">${tStart != null ? `${formatDuration(tStart)}` : ''}${tEnd != null ? ` → ${formatDuration(tEnd)}` : ''}</span>
+        <span class="name">Shot ${escapeHtml(shotIndex)}</span>
+        <span class="meta">${escapeHtml(tStart != null ? `${formatDuration(tStart)}` : '')}${escapeHtml(tEnd != null ? ` → ${formatDuration(tEnd)}` : '')}</span>
         <span class="meta">${escapeHtml(shot.description || '')}</span>
         <div class="actions">
           <button class="secondary" id="reviewShotOpenInResolveBtn">Open in Resolve</button>
@@ -10322,7 +10373,7 @@ HTML = r"""<!doctype html>
       }
       if (Array.isArray(shot.frame_indices_used) && shot.frame_indices_used.length) {
         const n = shot.frame_indices_used.length;
-        extrasHtml += `<div class="group"><div class="group-title">Sampled frames</div><div class="value" style="font-size:12px;color:var(--text-secondary)" title="frame indices ${escapeHtml(shot.frame_indices_used.join(', '))}">${n} frame${n === 1 ? '' : 's'} sampled from this shot (shown below)</div></div>`;
+        extrasHtml += `<div class="group"><div class="group-title">Sampled frames</div><div class="value" style="font-size:12px;color:var(--text-secondary)" title="frame indices ${escapeHtml(shot.frame_indices_used.join(', '))}">${escapeHtml(n)} frame${n === 1 ? '' : 's'} sampled from this shot (shown below)</div></div>`;
       }
       const emptyHint = !hasAnyGroup && !editing
         ? `<div class="empty" style="padding:var(--space-3);border:1px dashed var(--border-default);border-radius:var(--radius-md);color:var(--text-tertiary);font-size:12px">Shot-level analysis fields aren't populated in the report. The clip-level analysis blocks (above on the clip detail page) cover this clip. Re-run analysis with a fuller vision pass to fill in per-shot Visual / Content / Editorial fields.</div>`
@@ -10338,11 +10389,11 @@ HTML = r"""<!doctype html>
       };
       $('reviewShotFrames').innerHTML = frames.map(f => {
         const peak = f.motion_peak ? 'peak' : '';
-        const src = clipId ? `/api/clips/${encodeURIComponent(clipId)}/frames/${f.frame_index}` : '';
+        const src = clipId ? `/api/clips/${encodeURIComponent(clipId)}/frames/${encodeURIComponent(f.frame_index)}` : '';
         return `<div class="review-shot-frame-card ${peak}">
-          ${src ? `<img class="review-thumb" loading="lazy" src="${src}" alt="frame ${f.frame_index}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'review-thumb placeholder',textContent:'frame missing'}))">` : ''}
+          ${src ? `<img class="review-thumb" loading="lazy" src="${escapeHtml(src)}" alt="frame ${escapeHtml(f.frame_index)}" data-missing="frame missing">` : ''}
           <div class="label">
-            <span>${f.time_seconds != null ? `${Number(f.time_seconds).toFixed(2)}s` : `#${f.frame_index}`}</span>
+            <span>${escapeHtml(f.time_seconds != null ? `${Number(f.time_seconds).toFixed(2)}s` : `#${f.frame_index}`)}</span>
             <span title="${escapeHtml(f.selection_reason || '')}">${escapeHtml(FRAME_REASON_LABELS[f.selection_reason] || f.selection_reason || '')}</span>
           </div>
         </div>`;
@@ -10768,6 +10819,10 @@ HTML = r"""<!doctype html>
       hintEl.textContent = msg;
     }
 
+    ['prefSamplingMode', 'prefSamplingRate', 'prefSamplingFloor', 'prefSamplingCeiling'].forEach(id => {
+      $(id)?.addEventListener('input', updateSamplingModeHint);
+    });
+
     function setupPreferencePayload() {
       let markerColors = {};
       try {
@@ -10864,7 +10919,7 @@ HTML = r"""<!doctype html>
       wrap.innerHTML = payload.results.map(row => `
         <div class="result">
           <b>${escapeHtml(row.clip_name || row.clip_key || 'Result')}</b>
-          <small>${escapeHtml(row.result_type || '')}${row.start_seconds != null ? ` · ${row.start_seconds}s` : ''}</small>
+          <small>${escapeHtml(row.result_type || '')}${escapeHtml(row.start_seconds != null ? ` · ${row.start_seconds}s` : '')}</small>
           <div>${escapeHtml(row.summary || row.file_path || '')}</div>
         </div>
       `).join('');
@@ -10901,17 +10956,16 @@ HTML = r"""<!doctype html>
       if (options.updateHash !== false) {
         updateRouteHash('docs', state.activeDoc);
       }
-      const rendered = renderMarkdown(payload.content || '', payload.path || '');
-      setHtml('docReader', rendered.html);
-      renderDocSectionNav(rendered.sections);
+      const sections = [];
+      setHtml('docReader', renderMarkdown(payload.content || '', payload.path || '', sections));
+      renderDocSectionNav(sections);
       setText('docSource', payload.path || '');
       applyDocFilters();
     }
 
-    function renderMarkdown(markdown, docPath) {
+    function renderMarkdown(markdown, docPath, sections) {
       const lines = String(markdown || '').split(/\r?\n/);
       const parts = [];
-      const sections = [];
       let inCode = false;
       let codeLines = [];
       const flushCode = () => {
@@ -10965,7 +11019,7 @@ HTML = r"""<!doctype html>
           const text = stripMarkdown(heading[2]);
           const id = `doc-section-${sections.length}`;
           sections.push({ id, text, level });
-          parts.push(`<h${level} id="${id}" class="doc-block" data-md-type="heading">${inlineMarkdown(heading[2])}</h${level}>`);
+          parts.push(`<h${escapeHtml(level)} id="${escapeHtml(id)}" class="doc-block" data-md-type="heading">${inlineMarkdown(heading[2])}</h${escapeHtml(level)}>`);
           continue;
         }
         const linkedImage = line.match(/^\[!\[([^\]]*)\]\(([^)]+)\)\]\(([^)]+)\)$/);
@@ -10986,7 +11040,7 @@ HTML = r"""<!doctype html>
         parts.push(`<p class="doc-block" data-md-type="text">${inlineMarkdown(line)}</p>`);
       }
       if (inCode) flushCode();
-      return { html: parts.join('') || '<div class="empty">Document is empty.</div>', sections };
+      return parts.join('') || '<div class="empty">Document is empty.</div>';
     }
 
     function renderBadgeLine(line) {
@@ -11000,9 +11054,9 @@ HTML = r"""<!doctype html>
         const alt = match.alt || 'badge';
         const src = match.src || '';
         const href = match.href || '';
-        const img = `<img src="${escapeAttribute(src)}" alt="${escapeAttribute(alt)}" loading="lazy">`;
+        const img = `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" loading="lazy">`;
         return href
-          ? `<a href="${escapeAttribute(href)}" target="_blank" rel="noreferrer">${img}</a>`
+          ? `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${img}</a>`
           : `<span>${img}</span>`;
       }).join('');
       return `<div class="doc-badges doc-block" data-md-type="image">${badges}</div>`;
@@ -11063,7 +11117,7 @@ HTML = r"""<!doctype html>
 
     function renderImageBlock(alt, src, docPath) {
       const resolved = resolveDocAsset(src, docPath);
-      return `<figure class="doc-image doc-block" data-md-type="image"><img src="${escapeAttribute(resolved)}" alt="${escapeAttribute(alt || src)}" loading="lazy"></figure>`;
+      return `<figure class="doc-image doc-block" data-md-type="image"><img src="${escapeHtml(resolved)}" alt="${escapeHtml(alt || src)}" loading="lazy"></figure>`;
     }
 
     function renderMarkdownTable(lines) {
@@ -11162,14 +11216,14 @@ HTML = r"""<!doctype html>
       return html;
     }
 
+    // The only escaping helper: every value put into markup goes through it,
+    // numbers included, because an analysis file can hold text where a number
+    // belongs. Attribute values must be quoted. tests/panel_html_lint.py checks
+    // each template and fails on a value it cannot prove safe.
     function escapeHtml(value) {
-      return String(value ?? '').replace(/[&<>"']/g, char => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      return String(value ?? '').replace(/[&<>"'`]/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;'
       }[char]));
-    }
-
-    function escapeAttribute(value) {
-      return escapeHtml(value).replace(/`/g, '&#96;');
     }
 
     function cssToken(value) {
@@ -11502,7 +11556,7 @@ HTML = r"""<!doctype html>
       const payload = await api(`/api/advanced/lineage?op=list&db=${encodeURIComponent(db)}`);
       if (!payload.success) { setHtml('cqMeta', ''); setHtml('cqSnapshots', `<div class="empty">${escapeHtml(payload.error || 'Could not read lineage db.')}</div>`); return; }
       const snaps = (payload.result || {}).snapshots || [];
-      setHtml('cqMeta', `${snaps.length} snapshot${snaps.length === 1 ? '' : 's'}`);
+      setText('cqMeta', `${snaps.length} snapshot${snaps.length === 1 ? '' : 's'}`);
       if (!snaps.length) { setHtml('cqSnapshots', '<div class="empty">No snapshots in this sidecar yet.</div>'); return; }
       const rows = snaps.map((snap, i) => `
         <tr>
@@ -11528,7 +11582,7 @@ HTML = r"""<!doctype html>
       if (!payload.success) { setHtml('cqDetail', `<div class="empty">${escapeHtml(payload.error || 'verdicts unavailable')}</div>`); return; }
       const verdicts = (payload.result || {}).verdicts || [];
       const tallies = payload.tallies || {};
-      const pills = Object.keys(tallies).map(k => `<span class="pill-legend-item"><span class="status-pill ${CQ_VERDICT_TONE[k] || 'pill-mute'}">${escapeHtml(k)}</span> ${tallies[k]}</span>`).join(' ');
+      const pills = Object.keys(tallies).map(k => `<span class="pill-legend-item"><span class="status-pill ${CQ_VERDICT_TONE[k] || 'pill-mute'}">${escapeHtml(k)}</span> ${escapeHtml(tallies[k])}</span>`).join(' ');
       if (!verdicts.length) { setHtml('cqDetail', `<div class="empty">No QC verdicts recorded for <code>${escapeHtml(snapshotId.slice(0, 12))}</code> yet — run conform qc via the MCP tool.</div>`); return; }
       const rows = verdicts.map(v => `
         <tr>
@@ -11704,7 +11758,7 @@ HTML = r"""<!doctype html>
       if (!header || !body) return;
       header.innerHTML = `
         <span class="name">Combined review</span>
-        <span class="meta">${data?.success ? data.clip_count + ' clips · ' + formatDuration(data.total_duration_seconds || 0) : ''}</span>
+        <span class="meta">${escapeHtml(data?.success ? data.clip_count + ' clips · ' + formatDuration(data.total_duration_seconds || 0) : '')}</span>
         <div class="actions">
           <button class="secondary" id="combinedBackBtn">← Back to bin</button>
           <button id="combinedSendToResolveBtn">Send to Resolve (new timeline)</button>
@@ -11718,12 +11772,12 @@ HTML = r"""<!doctype html>
       if (meta) meta.textContent = `${data.clip_count} clips · ${data.shots?.length || 0} shots total · ${data.transcript_segments?.length || 0} transcript segments`;
       const sourcesHtml = (data.sources || []).map(src => {
         const thumb = src.thumbnail_frame_index && src.clip_id
-          ? `<img class="review-thumb" loading="lazy" src="/api/clips/${encodeURIComponent(src.clip_id)}/frames/${src.thumbnail_frame_index}" alt="${escapeHtml(src.clip_name || '')}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'review-thumb placeholder',textContent:'no thumbnail'}))">`
+          ? `<img class="review-thumb" loading="lazy" src="/api/clips/${encodeURIComponent(src.clip_id)}/frames/${encodeURIComponent(src.thumbnail_frame_index)}" alt="${escapeHtml(src.clip_name || '')}" data-missing="no thumbnail">`
           : `<div class="review-thumb placeholder">no thumbnail</div>`;
         return `<a class="review-clip-card" href="#analysis/review/clip/${encodeURIComponent(src.clip_id)}" style="text-decoration:none">
           ${thumb}
           <div class="review-clip-card-name">${escapeHtml(src.clip_name || '')}</div>
-          <div class="review-clip-card-meta"><span>${formatDuration(src.duration_seconds)}</span><span>${src.shot_count != null ? src.shot_count + ' shots' : '—'}</span></div>
+          <div class="review-clip-card-meta"><span>${escapeHtml(formatDuration(src.duration_seconds))}</span><span>${escapeHtml(src.shot_count != null ? src.shot_count + ' shots' : '—')}</span></div>
         </a>`;
       }).join('');
       const summariesHtml = (data.clip_summaries || []).map(s => `
@@ -11750,7 +11804,7 @@ HTML = r"""<!doctype html>
         return `<div class="combined-shot-row">
           <div class="tc"><span>${escapeHtml(tcStart)}</span><span class="tc-end">${escapeHtml(tcEnd)}</span></div>
           <div class="body">
-            <div class="src"><a href="#analysis/review/clip/${encodeURIComponent(shot.source_clip_id || '')}">${escapeHtml(shot.source_clip_name || '')}</a> · shot ${shot.shot_index}</div>
+            <div class="src"><a href="#analysis/review/clip/${encodeURIComponent(shot.source_clip_id || '')}">${escapeHtml(shot.source_clip_name || '')}</a> · shot ${escapeHtml(shot.shot_index)}</div>
             <div class="desc">${escapeHtml(shot.description || '')}</div>
           </div>
         </div>`;
@@ -11923,7 +11977,7 @@ HTML = r"""<!doctype html>
         <div class="context-menu-sub" data-sub="tag">
           <label>Add search tag</label>
           <input type="text" id="ctxTagInput" placeholder="e.g. best-of, mvp, hero">
-          <button class="secondary" type="button" id="ctxTagAdd" style="margin-top:4px">Add tag to ${scope.length} clip${isMulti ? 's' : ''}</button>
+          <button class="secondary" type="button" id="ctxTagAdd" style="margin-top:4px">Add tag to ${escapeHtml(scope.length)} clip${isMulti ? 's' : ''}</button>
         </div>
         <div class="context-menu-divider"></div>
         <button class="context-menu-item" data-action="export-json">Export as JSON</button>
@@ -12181,6 +12235,37 @@ HTML = r"""<!doctype html>
 HTML = HTML.replace("/* CONTROL_PANEL_I18N */", localization_script())
 
 
+def content_security_policy(html: str) -> str:
+    """Only the scripts in the page as shipped may run, each named by its hash.
+
+    Markup built from analysis data can therefore not run script even if a value
+    slips through unescaped: no inline handlers, no injected <script>, no
+    javascript: links, and no requests to anywhere but this panel. Inline styles
+    stay allowed because the page uses style attributes throughout. The two
+    image hosts are the ones the README shown under Docs loads its badges and
+    screenshot from.
+    """
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+    hashes = " ".join(
+        "'sha256-" + base64.b64encode(hashlib.sha256(s.encode("utf-8")).digest()).decode("ascii") + "'"
+        for s in scripts
+    )
+    return "; ".join((
+        "default-src 'none'",
+        f"script-src {hashes}",
+        "style-src 'unsafe-inline'",
+        "img-src 'self' data: https://img.shields.io https://raw.githubusercontent.com",
+        "connect-src 'self'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+    ))
+
+
+PAGE_CSP = content_security_policy(HTML)
+DATA_CSP = "default-src 'none'; frame-ancestors 'none'"
+
+
 def _safe_call(obj: Any, method_name: str, *args: Any) -> Tuple[Any, Optional[str]]:
     if not has_method(obj, method_name):
         return None, f"{method_name} unavailable"
@@ -12207,7 +12292,7 @@ def _safe_id(obj: Any) -> Optional[str]:
 # Resolve with the MCP server, a separate process. So every entry point that
 # talks to it holds the Resolve gate (src/utils/resolve_gate.py) for the full
 # duration of its calls: re-entrant in this process, and a file lock shared with
-# every server instance. Waiting on another process times out into
+# every server instance. Waiting for the calls in front times out into
 # ResolveGateBusy.
 from src.utils import resolve_gate as _resolve_gate  # noqa: E402
 
@@ -12228,7 +12313,7 @@ def _gated_tool_proxy(func):
     """Decorator for panel endpoints that call server tool functions directly.
 
     A direct call skips the server's dispatch wrapper, and with it the gate, so
-    hold it here. A timeout on another process becomes a RESOLVE_BUSY answer.
+    hold it here. A timeout waiting for it becomes a RESOLVE_BUSY answer.
     """
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
@@ -12236,9 +12321,24 @@ def _gated_tool_proxy(func):
             with _RESOLVE_API_LOCK:
                 return func(*args, **kwargs)
         except _resolve_gate.ResolveGateBusy as exc:
-            return {"success": False, "error": str(exc), "code": "RESOLVE_BUSY",
-                    "busy_with": (exc.holder or {}).get("label")}
+            return _busy_payload(exc)
     return wrapper
+
+
+def _busy_payload(exc: "_resolve_gate.ResolveGateBusy") -> Dict[str, Any]:
+    return {"success": False, "error": str(exc), "code": "RESOLVE_BUSY",
+            "busy_with": (exc.holder or {}).get("label")}
+
+
+def _busy_answer(payload: Any) -> Optional[Dict[str, Any]]:
+    """The panel's form of a RESOLVE_BUSY answer (its ``error`` is text), or None."""
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict) and error.get("code") == "RESOLVE_BUSY":
+        return {"success": False, "error": error.get("message") or "Resolve is busy.", "code": "RESOLVE_BUSY",
+                "busy_with": (error.get("state") or {}).get("busy_with")}
+    return payload if payload.get("code") == "RESOLVE_BUSY" else None
 
 
 def _bridge_requested() -> bool:
@@ -12309,6 +12409,9 @@ def _not_connected_message(bridge_on: bool) -> str:
     if bridge_on:
         return ("The in-app bridge is enabled but not answering. In Resolve, run "
                 "Workspace > Scripts > resolve_bridge; launching Resolve cannot start it.")
+    remote = configured_remote_host()
+    if remote:
+        return " ".join(remote_not_answering(remote))
     return ("DaVinci Resolve is not connected. On Studio, enable Preferences > General > "
             "'External scripting using' = Local. On the free edition, install the in-app "
             "bridge and run Workspace > Scripts > resolve_bridge — once running it is used "
@@ -12377,6 +12480,7 @@ def _resolve_ai_features(resolve: Any) -> Dict[str, Any]:
     }
 
 
+@_serialize_resolve
 def _resolve_identity() -> Dict[str, Any]:
     resolve, error = _connect_resolve_read_only()
     if not resolve:
@@ -13217,10 +13321,14 @@ def _resolve_all_project_contexts(base_root: str, *, max_depth: int = 12, max_pr
                 errors.append(open_error or f"Failed to open folder {folder_name}")
                 continue
             visit([*folder_path, folder_name], depth + 1)
-            _, parent_error = _safe_call(pm, "GotoParentFolder")
-            if parent_error:
-                errors.append(f"Failed to return from {folder_name}: {parent_error}")
-                _goto_project_folder(pm, folder_path)
+            returned, parent_error = _safe_call(pm, "GotoParentFolder")
+            if parent_error or not returned:
+                errors.append(f"Failed to return from {folder_name}: {parent_error or 'Resolve refused'}")
+                back, back_error = _goto_project_folder(pm, folder_path)
+                if not back:
+                    # Reading on would list another folder's projects under this one.
+                    errors.append(f"{_project_folder_label(folder_path)} folders: {back_error}")
+                    return
 
     visit([])
     restore_path = active_folder_path if active_folder_path is not None else []
@@ -13335,14 +13443,13 @@ def _load_resolve_project_context(base_root: str, project_name: Any, folder_path
         if not ok:
             return {"success": False, "error": folder_error or "Failed to open Resolve project folder"}
     if current_name != target_name or target_folder:
-        loaded_project, load_error = _safe_call(pm, "LoadProject", target_name)
-        if load_error:
-            return {"success": False, "error": f"LoadProject failed: {load_error}"}
-        if not loaded_project:
-            folder_label = _project_folder_label(target_folder) if target_folder else "current project folder"
-            return {"success": False, "error": f"Resolve project not found in {folder_label}: {target_name}"}
-    project, _ = _safe_call(pm, "GetCurrentProject")
-    project = project or loaded_project
+        folder_label = _project_folder_label(target_folder) if target_folder else "current project folder"
+        loaded = project_switch.switch_project(
+            pm, lambda: pm.LoadProject(target_name), f"load {target_name!r} from {folder_label}", name=target_name)
+        if not loaded.ok:
+            return {"success": False, "error": loaded.text}
+        loaded_project = loaded.project
+    project = loaded_project
     loaded_name = _safe_name(project, target_name)
     project_id = _safe_id(project)
     root = project_root_for_dashboard(
@@ -13618,10 +13725,13 @@ def _v2_clip_summary_card(clip_slug: str, clip_dir: str, report: Dict[str, Any])
         oneliner = summary[:140] + ("…" if len(summary) > 140 else "")
     rep_index = _v2_pick_representative_frame_index(report)
     corrections = _v2_read_corrections_for_dir(clip_dir).get("current", {})
-    selection = corrections.get(f"clip:{clip_block.get('clip_id')}:user.selection", {}).get("value", "Unreviewed")
+    # A clip analyzed from a file path has no Resolve id. The folder name opens
+    # it on every clip route, so the card carries that instead of nothing.
+    clip_id = clip_block.get("clip_id") or clip_slug
+    selection = corrections.get(f"clip:{clip_id}:user.selection", {}).get("value", "Unreviewed")
     return {
         "user_selection": selection,
-        "clip_id": clip_block.get("clip_id"),
+        "clip_id": clip_id,
         "clip_slug": clip_slug,
         "clip_dir": clip_dir,
         "clip_name": clip_block.get("clip_name") or clip_block.get("file_path") or clip_slug,
@@ -14163,6 +14273,13 @@ def apply_clip_correction(project_root: str, clip_id: str, body: Dict[str, Any])
     return _v2_update_field(project_root, params, entity_type=entity_type)
 
 
+def _csv_cell(value: Any) -> Any:
+    """Text a spreadsheet would run as a formula gets a leading apostrophe."""
+    if isinstance(value, str) and re.match(r"[\t\r]|\s*[=+\-@]", value):
+        return "'" + value
+    return value
+
+
 def export_clip_selection(project_root: str, clip_ids: List[str], fmt: str) -> Tuple[bytes, str, str]:
     """Build the export bytes for a selection. Returns (bytes, content_type, filename)."""
     fmt = (fmt or "json").strip().lower()
@@ -14187,7 +14304,7 @@ def export_clip_selection(project_root: str, clip_ids: List[str], fmt: str) -> T
             classification = clip.get("editorial_classification") or {}
             editing_notes = clip.get("editing_notes") or {}
             qc = clip.get("qc") or {}
-            writer.writerow([
+            writer.writerow([_csv_cell(cell) for cell in (
                 card.get("clip_id") or "",
                 card.get("clip_name") or "",
                 card.get("bin_path") or "",
@@ -14201,7 +14318,7 @@ def export_clip_selection(project_root: str, clip_ids: List[str], fmt: str) -> T
                 "|".join(str(w) for w in (qc.get("warnings") or [])),
                 clip.get("clip_summary_oneliner") or "",
                 clip.get("clip_summary") or "",
-            ])
+            )])
         return buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8", f"selection-{timestamp}.csv"
     # JSON: full payload array
     text = json.dumps({"clip_count": len(payloads), "clips": payloads}, indent=2)
@@ -14575,11 +14692,10 @@ def read_clip_corrections(project_root: str, clip_id: str) -> Dict[str, Any]:
 class DashboardState:
     def __init__(self, project_name: str, project_id: str, analysis_root: str):
         self.base_analysis_root = os.path.realpath(os.path.abspath(os.path.expanduser(str(analysis_root))))
-        if project_name == "Dashboard Analysis" and project_id == "dashboard":
-            current = _current_resolve_project_context(self.base_analysis_root)
-            if current:
-                project_name = current["project_name"]
-                project_id = current.get("project_id")
+        # With the default names the active Resolve project is read later, by
+        # load_resolve_context, so the panel can listen without waiting for the
+        # Resolve gate. Until then routes answer "still loading".
+        self.loading = project_name == "Dashboard Analysis" and project_id == "dashboard"
         self.project_name = project_name
         self.project_id = project_id
         root = project_root_for_dashboard(
@@ -14592,6 +14708,31 @@ class DashboardState:
         self.output_root = root
         self.project_root = root["project_root"]
         self.lock = threading.Lock()
+
+    def load_resolve_context(self) -> None:
+        """Adopt the active Resolve project, if any. Never raises; always ends loading.
+
+        Resolve closed, or busy past the gate's timeout, leaves the default context.
+        """
+        if not self.loading:
+            return
+        try:
+            current = _current_resolve_project_context(self.base_analysis_root)
+            if current:
+                root = project_root_for_dashboard(
+                    project_name=current["project_name"],
+                    project_id=current.get("project_id"),
+                    analysis_root=self.base_analysis_root,
+                )
+                if root.get("success"):
+                    self.project_name = current["project_name"]
+                    self.project_id = current.get("project_id")
+                    self.output_root = root
+                    self.project_root = root["project_root"]
+        except Exception:  # noqa: BLE001 - a failed read keeps the default context
+            pass
+        finally:
+            self.loading = False
 
     def context(self) -> Dict[str, Any]:
         return _context_payload(self.project_name, self.project_id, self.output_root, source="active")
@@ -14709,12 +14850,19 @@ def _request_is_loopback(handler: BaseHTTPRequestHandler) -> bool:
 #      satisfy it, and a cross-site fetch() with that header needs a CORS
 #      preflight, which this server never answers.
 #   4. Everything except the static shell at "/" needs the panel bearer token
-#      (Authorization header, or the HttpOnly cookie set by POST /api/session
-#      so <img> loads work). The token is generated per launch and handed to
+#      (Authorization header). The token is generated per launch and handed to
 #      the browser in the URL fragment, which never reaches the server.
+#      <img> loads cannot send that header, so POST /api/session also sets an
+#      HttpOnly cookie. Browsers send a cookie to every port of the same host,
+#      other local servers included, so it is not the token and cannot be
+#      turned into it, and it opens only the image routes.
 PANEL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 PANEL_PUBLIC_GET_PATHS = frozenset({"/"})
-PANEL_COOKIE_NAME = "davinci_panel_token"
+PANEL_COOKIE_NAME = "davinci_panel_session"
+PANEL_OLD_COOKIE_NAME = "davinci_panel_token"    # held the token itself; cleared on sight
+PANEL_IMAGE_PATH = re.compile(
+    r"/api/(?:clips/[^/]+/frames/[^/]+|timeline_thumbnail/.+|doc_asset/.+)"
+)
 PANEL_TOKEN_ENV = "DAVINCI_PANEL_TOKEN"
 
 
@@ -14784,14 +14932,21 @@ def _same_secret(provided: str, expected: str) -> bool:
     )
 
 
-def _request_presents_token(handler: BaseHTTPRequestHandler, token: str) -> bool:
+def panel_session_value(token: str) -> str:
+    """The image cookie. Derived, so it survives a panel restart with a pinned token."""
+    return hmac.new(token.encode("utf-8"), b"control panel image session", hashlib.sha256).hexdigest()
+
+
+def _request_is_authorized(handler: BaseHTTPRequestHandler, token: str) -> bool:
     if not token:
         return False
     auth = handler.headers.get("Authorization") or ""
     if auth.startswith("Bearer ") and _same_secret(auth[len("Bearer "):].strip(), token):
         return True
+    if handler.command != "GET" or not PANEL_IMAGE_PATH.fullmatch(urlparse(handler.path).path):
+        return False
     cookie = _cookie_value(handler.headers.get("Cookie"), PANEL_COOKIE_NAME)
-    return bool(cookie) and _same_secret(cookie, token)
+    return bool(cookie) and _same_secret(cookie, panel_session_value(token))
 
 
 def _launch_claude_code_terminal() -> Dict[str, Any]:
@@ -14948,8 +15103,9 @@ def _resolve_mcp_paths() -> Dict[str, Any]:
     """
     installer, error = _load_installer_module()
     repo = _repo_root()
-    # Server entrypoint — same one the installer wires up.
-    server_path = os.path.join(repo, "src", "resolve_mcp_server.py")
+    # Server entrypoint — same one the installer wires up. It installs the
+    # safety layer (safe mode, audit log, timeline locks) and takes --transport.
+    server_path = os.path.join(repo, "src", "server.py")
     # Prefer the repo venv python so the configured client launches the
     # MCP server with all dependencies available.
     candidates = [
@@ -15079,18 +15235,24 @@ def _transport_start() -> Dict[str, Any]:
 
 
 def _transport_stop() -> Dict[str, Any]:
-    """Stop the running networked MCP instance via its state-file PID."""
-    import signal as _sig
+    """Stop the running networked MCP instance via its state-file PID.
+
+    Only when the live process still has the start time and command line the
+    server recorded for itself: a pid alone may since belong to another program.
+    """
     from src.utils.mcp_transport import read_transport_state, clear_transport_state
+    from src.utils.proc import terminate_recorded_process
     state = read_transport_state()
     if not state:
         return {"success": True, "note": "No networked transport running."}
     pid = state.get("pid")
-    if isinstance(pid, int):
-        try:
-            os.kill(pid, _sig.SIGTERM)
-        except (OSError, ProcessLookupError):
-            pass
+    outcome = terminate_recorded_process(pid, state.get("process_start"), state.get("process_command"))
+    if outcome == "not_ours":
+        return {
+            "success": False,
+            "error": (f"PID {pid} could not be confirmed as the networked server that recorded it, "
+                      "so it was left running. Stop that server where it was started."),
+        }
     # Only the record of the server just signalled: a second server that wrote
     # the file meanwhile keeps its entry.
     clear_transport_state(pid=pid if isinstance(pid, int) else None)
@@ -15269,8 +15431,7 @@ def _write_restart_marker(repo_root: str, update_result: Dict[str, Any]) -> None
             "to_sha": update_result.get("to_sha"),
             "applied_at": _now_iso_safe(),
         }
-        with open(os.path.join(log_dir, ".mcp_restart_needed"), "w", encoding="utf-8") as fh:
-            json.dump(marker, fh, indent=2)
+        write_json_atomically(os.path.join(log_dir, ".mcp_restart_needed"), marker, indent=2)
     except OSError:
         pass
 
@@ -15509,23 +15670,85 @@ def _advanced_capabilities_payload() -> Dict[str, Any]:
     return payload
 
 
-def _advanced_lineage_payload(op: str, params: Mapping[str, str]) -> Dict[str, Any]:
+LINEAGE_FOLDERS_ENV = "DAVINCI_PANEL_LINEAGE_DIRS"
+
+
+def _in_known_folder(path: str, folders: Sequence[str]) -> bool:
+    """`path` is inside one of `folders`, links followed on both sides."""
+    real = os.path.realpath(path)
+    for folder in folders:
+        root = os.path.realpath(os.path.abspath(os.path.expanduser(folder)))
+        try:
+            if os.path.commonpath([os.path.normcase(real), os.path.normcase(root)]) == os.path.normcase(root):
+                return True
+        except ValueError:    # another drive on Windows
+            continue
+    return False
+
+
+def _copy_lineage_db(db: str, copy: str) -> Optional[str]:
+    """Copy a lineage store with SQLite's own backup, reading `db` read-only.
+
+    Returns a message when `db` is not a lineage store. The Node library that
+    answers the browser's questions opens its file for writing and adds missing
+    tables, so it is only ever given the copy.
+    """
+    slashed = os.path.abspath(db).replace(os.sep, "/")
+    uri = "file://" + quote(slashed if slashed.startswith("/") else "/" + slashed, safe="/:") + "?mode=ro"
+    wal = db + "-wal"
+    if not (os.path.isfile(wal) and os.path.getsize(wal) > 0):
+        # No unsaved pages beside it: immutable keeps SQLite from creating its
+        # -wal and -shm files next to a store that uses them.
+        uri += "&immutable=1"
+    try:
+        source = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error as exc:
+        return f"could not open {db} read-only: {exc}"
+    try:
+        tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"snapshots", "cuts"} <= tables:
+            return f"not a conform lineage database: {db}"
+        target = sqlite3.connect(copy)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    except sqlite3.Error as exc:
+        return f"could not read {db}: {exc}"
+    finally:
+        source.close()
+    return None
+
+
+def _advanced_lineage_payload(op: str, params: Mapping[str, str],
+                              folders: Sequence[str] = ()) -> Dict[str, Any]:
     if op not in _ADVANCED_LINEAGE_OPS:
         return {"success": False, "error": f"unknown lineage op '{op}' (read-only: list|show|diff|verdicts)"}
     db = str(params.get("db") or "").strip()
     if not db:
         return {"success": False, "error": "db (path to the lineage SQLite sidecar) is required"}
     db = os.path.abspath(os.path.expanduser(db))
+    known = [f for f in (*folders, *os.environ.get(LINEAGE_FOLDERS_ENV, "").split(os.pathsep)) if f]
+    if not _in_known_folder(db, known):
+        return {"success": False,
+                "error": "The panel only opens lineage databases inside the analysis folder"
+                         + (f" ({known[0]})" if known else "")
+                         + f". Move the file there, or start the panel with {LINEAGE_FOLDERS_ENV} set to its folder."}
     # Never create a store from a browse UI — the sidecar must already exist.
     if not os.path.isfile(db):
         return {"success": False, "error": f"lineage db not found: {db}"}
-    args: Dict[str, Any] = {"lineageDb": db}
+    args: Dict[str, Any] = {}
     for src, dst in (("reel", "reel"), ("snapshot", "snapshotId"),
                      ("a", "aId"), ("b", "bId"), ("ref", "referenceRef")):
         value = str(params.get(src) or "").strip()
         if value:
             args[dst] = value
-    payload = _run_advanced_bridge("lineage", op, args)
+    with tempfile.TemporaryDirectory(prefix="resolve-mcp-lineage-") as scratch:
+        copy = os.path.join(scratch, "lineage.db")
+        problem = _copy_lineage_db(db, copy)
+        if problem:
+            return {"success": False, "error": problem}
+        payload = _run_advanced_bridge("lineage", op, {"lineageDb": copy, **args})
     if op == "verdicts" and payload.get("success"):
         verdicts = ((payload.get("result") or {}).get("verdicts")) or []
         tallies: Dict[str, int] = {}
@@ -15537,9 +15760,13 @@ def _advanced_lineage_payload(op: str, params: Mapping[str, str]) -> Dict[str, A
 
 
 def _setup_defaults(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The panel's settings routes. The person at the machine is the operator, so
+    these may also change the settings an MCP tool may not weaken."""
     from src.server import setup as server_setup
+    from src.utils.operator_settings import operator_context
 
-    return server_setup(action, params or {})
+    with operator_context():
+        return server_setup(action, params or {})
 
 
 def _inventory_prefs() -> Tuple[int, Optional[set]]:
@@ -15568,7 +15795,18 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
+    def end_headers(self) -> None:
+        sent = b"".join(getattr(self, "_headers_buffer", []))
+        if b"Content-Security-Policy:" not in sent:
+            self.send_header("Content-Security-Policy", DATA_CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
     def _json(self, payload: Dict[str, Any], status: int = 200) -> None:
+        busy = _busy_answer(payload)
+        if busy is not None:
+            payload, status = busy, HTTPStatus.SERVICE_UNAVAILABLE
         raw = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -15619,6 +15857,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = HTML.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Security-Policy", PAGE_CSP)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -15652,6 +15891,20 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return payload if isinstance(payload, dict) else {}
 
+    def _discard_body(self) -> None:
+        """Read what a refused request still sends. Closing with it unread makes
+        Windows drop the connection, and the refusal with it."""
+        try:
+            left = min(int(self.headers.get("Content-Length") or 0), 1024 * 1024)
+            self.connection.settimeout(1)
+            while left > 0:
+                chunk = self.rfile.read1(min(left, 65536))
+                if not chunk:
+                    return
+                left -= len(chunk)
+        except (OSError, ValueError):
+            pass
+
     def _gate(self) -> bool:
         """Run the request through the panel security gate; False = already answered."""
         path = urlparse(self.path).path
@@ -15679,10 +15932,12 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         if self.command == "GET" and path in PANEL_PUBLIC_GET_PATHS:
             return True
-        if _request_presents_token(self, getattr(self, "token", "") or ""):
+        if _request_is_authorized(self, getattr(self, "token", "") or ""):
             return True
         # The launcher probes this on 401 to recognise a live panel + its version
-        # without a token, so the payload names itself.
+        # without a token, so the payload names itself. token_id is a one-way
+        # fingerprint: it tells the launcher this is the panel it just started,
+        # before the token goes anywhere.
         self._json(
             {
                 "success": False,
@@ -15691,40 +15946,65 @@ class Handler(BaseHTTPRequestHandler):
                          "and use the returned URL.",
                 "panel": "davinci-resolve-mcp",
                 "mcp_version": _mcp_version(),
+                "token_id": token_fingerprint(getattr(self, "token", "") or ""),
             },
             HTTPStatus.UNAUTHORIZED,
         )
         return False
 
     def _set_session_cookie(self) -> None:
-        """POST /api/session (bearer-authenticated) → HttpOnly cookie for <img> loads."""
+        """POST /api/session (token-authenticated) → HttpOnly cookie for <img> loads."""
         raw = json.dumps({"success": True}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Set-Cookie", f"{PANEL_OLD_COOKIE_NAME}=; Path=/; Max-Age=0")
         self.send_header(
             "Set-Cookie",
-            f"{PANEL_COOKIE_NAME}={self.token}; Path=/; HttpOnly; SameSite=Strict",
+            f"{PANEL_COOKIE_NAME}={panel_session_value(self.token)}; Path=/api/; HttpOnly; SameSite=Strict",
         )
         self.end_headers()
         self.wfile.write(raw)
 
+    def _answered_loading(self) -> bool:
+        """While the project context loads, every API route but the session handshake says so."""
+        path = urlparse(self.path).path
+        if getattr(self.state, "loading", False) is not True or not path.startswith("/api/") \
+                or path == "/api/session":
+            return False
+        self._json(
+            {
+                "success": False,
+                "loading": True,
+                "error": "Project details are still loading. Retry in a moment.",
+                "panel": "davinci-resolve-mcp",
+                "mcp_version": _mcp_version(),
+            },
+            HTTPStatus.SERVICE_UNAVAILABLE,
+        )
+        return True
+
     def do_GET(self) -> None:
         try:
-            if not self._gate():
+            if not self._gate() or self._answered_loading():
                 return
             self._route_get()
+        except _resolve_gate.ResolveGateBusy as exc:
+            self._json(_busy_payload(exc))
         except Exception as exc:  # pragma: no cover - runtime safety for dashboard users
             self._json({"success": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_POST(self) -> None:
         try:
-            if not self._gate():
+            if not self._gate() or self._answered_loading():
+                self._discard_body()
                 return
             if urlparse(self.path).path == "/api/session":
                 self._set_session_cookie()
                 return
             self._route_post()
+        except _resolve_gate.ResolveGateBusy as exc:
+            self._json(_busy_payload(exc))
         except Exception as exc:  # pragma: no cover
             self._json({"success": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -15779,7 +16059,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/advanced/lineage":
             op = (query.get("op") or [""])[0]
             params = {k: (query.get(k) or [""])[0] for k in ("db", "reel", "snapshot", "a", "b", "ref")}
-            self._json(_advanced_lineage_payload(op, params))
+            folders = [self.state.base_analysis_root, self.state.project_root]
+            self._json(_advanced_lineage_payload(op, params, folders))
             return
         if path == "/api/mcp/status":
             self._json(_mcp_status_payload())
@@ -16419,6 +16700,10 @@ class _PanelHTTPServer(ThreadingHTTPServer):
     what it would have been on a machine where the lookup fails quickly.
     """
 
+    # The page sends dozens of requests at once. The standard queue of 5 makes the
+    # system reset some of them, which the page shows as failed loads.
+    request_queue_size = 128
+
     def server_bind(self) -> None:
         import socketserver
 
@@ -16480,16 +16765,28 @@ def main() -> None:
     args = parse_args()
     state = DashboardState(args.project_name, args.project_id, args.analysis_root)
     Handler.state = state
+    given_token = bool(os.environ.get(PANEL_TOKEN_ENV))
     Handler.token = resolve_panel_token()
+    os.environ.pop(PANEL_TOKEN_ENV, None)    # programs the panel starts must not inherit it
     server = make_panel_server(args.host, args.port, Handler)
     # The token rides in the URL fragment: browsers keep fragments client-side,
     # so it never appears in a request line, proxy log, or Referer.
     url = f"http://{panel_url_host(args.host)}:{args.port}/#token={Handler.token}"
-    # flush: under --no-open the URL (with its token) is the only handle the
-    # operator gets, and a piped/redirected stdout would otherwise hold it back.
-    print(f"DaVinci Resolve MCP: {url}", flush=True)
-    print(f"Project analysis root: {state.project_root}", flush=True)
-    threading.Thread(target=_warm_inventory_cache, args=(state.project_root,), daemon=True).start()
+    # Standard output is often a log file, so the token is printed only when this
+    # line is the one way to learn it: nobody passed it in, and either a person
+    # is reading the terminal or no browser is being opened with it. flush,
+    # because a piped stdout would otherwise hold the line back.
+    if not given_token and (sys.stdout.isatty() or not args.open):
+        print(f"DaVinci Resolve MCP: {url}", flush=True)
+    else:
+        print(f"DaVinci Resolve MCP: {url.split('#', 1)[0]} (the access token is not shown here)", flush=True)
+    print(f"Analysis root: {state.base_analysis_root}", flush=True)
+
+    def load_then_warm() -> None:
+        state.load_resolve_context()
+        _warm_inventory_cache(state.project_root)
+
+    threading.Thread(target=load_then_warm, daemon=True).start()
     if args.open:
         webbrowser.open(url)
     try:

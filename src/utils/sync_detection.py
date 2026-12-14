@@ -16,7 +16,8 @@ from array import array
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from src.utils.multicam import frames_to_timecode, timecode_to_frames
+from src.utils.local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
+from src.utils.multicam import exact_frame_rate, frames_to_timecode, timecode_to_frames
 
 
 SYNC_EVENT_TYPES = ("two_pop", "slate_clap")
@@ -24,6 +25,10 @@ DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_HEAD_SCAN_SECONDS = 30.0
 DEFAULT_TAIL_SCAN_SECONDS = 30.0
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 180
+# The scan holds a window whole and looks at every sample of it.
+MAX_SAMPLE_RATE = 192000
+MAX_WINDOWS = 100
+MAX_SCAN_SAMPLES = 4 * 3600 * DEFAULT_SAMPLE_RATE  # four hours at the default rate, 460 MB
 
 
 def _err(message: str, **extra: Any) -> Dict[str, Any]:
@@ -46,9 +51,10 @@ def _coerce_float(value: Any, default: Optional[float] = None) -> Optional[float
     if value in (None, ""):
         return default
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _coerce_int(value: Any, default: Optional[int] = None) -> Optional[int]:
@@ -56,7 +62,7 @@ def _coerce_int(value: Any, default: Optional[int] = None) -> Optional[int]:
         return default
     try:
         return int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -175,6 +181,10 @@ def _run_json(args: List[str], timeout: int) -> Tuple[int, Dict[str, Any], str]:
 
 
 def _probe_media(path: str, ffprobe_path: str, timeout: int) -> Dict[str, Any]:
+    try:
+        source = ffprobe_input(path, "media path")
+    except MediaInputRefused as exc:
+        return _err(str(exc), code=exc.code)
     code, raw, stderr = _run_json(
         [
             ffprobe_path,
@@ -184,7 +194,7 @@ def _probe_media(path: str, ffprobe_path: str, timeout: int) -> Dict[str, Any]:
             "json",
             "-show_format",
             "-show_streams",
-            path,
+            *source,
         ],
         timeout,
     )
@@ -371,6 +381,10 @@ def _decode_audio_window(
     sample_rate: int,
     timeout: int,
 ) -> Tuple[Optional[array], Optional[str]]:
+    try:
+        source = ffmpeg_input(path, "media path")
+    except MediaInputRefused as exc:
+        return None, str(exc)
     args = [
         ffmpeg_path,
         "-hide_banner",
@@ -381,8 +395,7 @@ def _decode_audio_window(
     if window["start"] > 0:
         args.extend(["-ss", f"{window['start']:.6f}"])
     args.extend([
-        "-i",
-        path,
+        *source,
         "-t",
         f"{window['duration']:.6f}",
         "-map",
@@ -670,6 +683,14 @@ def detect_sync_events_for_file(record: Dict[str, Any], params: Dict[str, Any], 
     fps = _record_fps(record, probe, params)
     start_tc = _start_timecode(record, probe, params)
     windows, warnings = _analysis_windows(probe.get("duration_seconds"), params)
+    scan_samples = sample_rate * sum(window["duration"] for window in windows)
+    for found, limit, what in (
+        (sample_rate, MAX_SAMPLE_RATE, "sample_rate"),
+        (len(windows), MAX_WINDOWS, "number of windows"),
+        (scan_samples, MAX_SCAN_SAMPLES, "number of audio samples to scan"),
+    ):
+        if found > limit:
+            return _err(f"The {what} is {found:.0f}; the limit is {limit}", path=path, clip_name=record.get("clip_name"))
 
     all_events = []
     for window in windows:
@@ -768,7 +789,10 @@ def _alignment_suggestions(file_results: List[Dict[str, Any]], params: Dict[str,
         event_frame = event.get("frame")
         if event_frame is None:
             event_frame = int(round(float(event.get("time_seconds") or 0.0) * fps))
-        choices.append((index, result, event, int(event_frame), fps))
+        event_seconds = event.get("time_seconds")
+        if event_seconds is None:
+            event_seconds = int(event_frame) / exact_frame_rate(fps)
+        choices.append((index, result, event, int(event_frame), fps, float(event_seconds)))
 
     if not choices:
         return {
@@ -792,14 +816,24 @@ def _alignment_suggestions(file_results: List[Dict[str, Any]], params: Dict[str,
             if choice[0] == reference_index:
                 reference = choice
                 break
+    reference_substituted = reference is None and bool(reference_path or reference_index is not None)
     if reference is None:
         reference = choices[0]
 
-    _, reference_result, reference_event, reference_frame, reference_fps = reference
+    _, reference_result, reference_event, reference_frame, _, reference_seconds = reference
+    mixed_frame_rates = len({round(exact_frame_rate(choice[4]), 3) for choice in choices}) > 1
     suggestions = []
-    for index, result, event, event_frame, fps in choices:
-        offset_frames = reference_frame - event_frame
-        offset_seconds = offset_frames / float(fps or reference_fps or 24.0)
+    for index, result, event, event_frame, fps, event_seconds in choices:
+        if mixed_frame_rates:
+            # Frame numbers at different rates cannot be subtracted, so the
+            # offset is a time, turned into frames once at the end.
+            offset_seconds = reference_seconds - event_seconds
+            offset_frames = int(round(offset_seconds * exact_frame_rate(fps)))
+        else:
+            # One rate: land the two event frames (and any markers on them) on
+            # the same record frame.
+            offset_frames = reference_frame - event_frame
+            offset_seconds = offset_frames / fps
         suggestions.append({
             "index": index,
             "clip_id": result.get("clip_id"),
@@ -809,9 +843,35 @@ def _alignment_suggestions(file_results: List[Dict[str, Any]], params: Dict[str,
             "event_time_seconds": event.get("time_seconds"),
             "event_frame": event_frame,
             "confidence": event.get("confidence"),
+            "matches_reference_event_type": event.get("type") == reference_event.get("type"),
+            "frame_rate": fps,
             "suggested_record_offset_frames": offset_frames,
             "suggested_record_offset_seconds": round(offset_seconds, 6),
         })
+
+    notes = [
+        "Use suggested_record_offset_frames as per-angle record_offset values with "
+        "media_pool.setup_multicam_timeline(sync_mode='record_frame').",
+        "Offsets are advisory; verify sync visually and audibly in Resolve before converting to a native multicam clip.",
+    ]
+    if mixed_frame_rates:
+        notes[0] = (
+            "These clips have different frame rates. suggested_record_offset_frames is counted at each "
+            "clip's own frame_rate, but record_offset is counted in timeline frames: pass "
+            "suggested_record_offset_seconds as per-angle record_offset_seconds to "
+            "media_pool.setup_multicam_timeline(sync_mode='record_frame') instead."
+        )
+    if reference_substituted:
+        notes.append(
+            "The requested reference has no detected sync event, so offsets are measured from "
+            f"{reference_result.get('clip_name') or reference_result.get('path')} instead."
+        )
+    if not all(row["matches_reference_event_type"] for row in suggestions):
+        notes.append(
+            "Some clips were matched on a different kind of event than the reference (see "
+            "matches_reference_event_type). Those are unlikely to be the same moment; "
+            "set prefer_event_type or align them by hand."
+        )
 
     return {
         "success": True,
@@ -824,12 +884,10 @@ def _alignment_suggestions(file_results: List[Dict[str, Any]], params: Dict[str,
             "event_frame": reference_frame,
             "confidence": reference_event.get("confidence"),
         },
+        "reference_substituted": reference_substituted,
+        "mixed_frame_rates": mixed_frame_rates,
         "suggestions": suggestions,
-        "notes": [
-            "Use suggested_record_offset_frames as per-angle record_offset values with "
-            "media_pool.setup_multicam_timeline(sync_mode='record_frame').",
-            "Offsets are advisory; verify sync visually and audibly in Resolve before converting to a native multicam clip.",
-        ],
+        "notes": notes,
     }
 
 

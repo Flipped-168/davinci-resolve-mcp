@@ -78,7 +78,7 @@ export async function measureBWPoints(pngPath, opts = {}) {
  * YRGB / Rec709 render): wire offset −0.1 shifts output by exactly −0.02 normalized
  * (−5/255), i.e. norm = wire × 0.2. Recalibrate for other color sciences (ACEScct) on
  * real-footage validation before trusting large offsets there. */
-export const OFFSET_WIRE_PER_NORM = 5;
+export const OFFSET_WIRE_PER_NORM = require('../vendor/drx-parameters').OFFSET_STORED_PER_NORM;
 
 /** Generate a gain+offset DRX and THROW if a non-identity affine decodes empty.
  * `gain`/`offset` are INTENT in display-normalized units: out = gain·in + offset (0..1).
@@ -168,7 +168,7 @@ export async function computeContrastNormalize(clips, opts = {}) {
       }
       const corr = Math.max(...['r', 'g', 'b'].map((k) => Math.max(Math.abs(gain[k] - 1), Math.abs(offset[k]))));
       maxCorr = Math.max(maxCorr, corr);
-      const drxPath = outputFileIn(opts.outDir, { group, id: c.id }, '_contrast.drx');
+      const drxPath = outputFileIn(opts.outDir, { group, id: c.id }, '_contrast.drx', opts);
       await generateAssertedAffineDRX(gain, offset, provenanceLabel('contrast_normalize', { source: `hero:${hero.id}`, gist: gist('gain', gain) }), drxPath, warnings);
       grades.push({ id: c.id, group, gain, offset, correctionPct: +(100 * corr).toFixed(2), drxPath, isHero: c === hero });
     }

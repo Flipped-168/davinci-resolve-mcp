@@ -11,6 +11,7 @@
 const { spawnSync } = require('child_process');
 const { FrameSampler } = require('./frame-sampler');
 const { decodeGrayNormalized } = require('../compare/decode');
+const { ffmpegInput } = require('../../local-media.js');
 
 /** Simple prefix-remap MediaResolver (e.g. /Volumes/TURNOVER/PROJECT → /Volumes/ONLINE/PROJECT). */
 class PrefixRemapMediaResolver {
@@ -20,7 +21,10 @@ class PrefixRemapMediaResolver {
   }
 
   resolve(p) {
-    return this.from && p.startsWith(this.from) ? this.to + p.slice(this.from.length) : p;
+    if (!this.from || !p.startsWith(this.from)) return p;
+    const rest = p.slice(this.from.length);
+    // `/Volumes/A` is not a prefix of `/Volumes/AB/x`.
+    return /[\\/]$/.test(this.from) || rest === '' || /^[\\/]/.test(rest) ? this.to + rest : p;
   }
 }
 
@@ -37,7 +41,7 @@ class RenderNodeFrameSampler extends FrameSampler {
     const ts = (Math.max(0, frame) / this.frameRate).toFixed(6);
     const r = spawnSync(
       this.ffmpegPath,
-      ['-v', 'error', '-ss', ts, '-i', realPath, '-frames:v', '1', '-f', 'image2pipe', '-c:v', 'png', '-'],
+      ['-nostdin', '-v', 'error', '-ss', ts, ...ffmpegInput(realPath, 'mediaRef'), '-frames:v', '1', '-f', 'image2pipe', '-c:v', 'png', '-'],
       { encoding: 'buffer', maxBuffer: 256 * 1024 * 1024, timeout: 120000 },
     );
     if (r.status !== 0 || !r.stdout || r.stdout.length === 0) {
