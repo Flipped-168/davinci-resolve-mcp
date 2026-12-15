@@ -67,9 +67,11 @@ def _world(tmp: str):
     item.GetMediaPoolItem.return_value = clip
     item.GetLinkedItems.return_value = []
     item.GetFusionCompCount.return_value = 0
+    item.GetTakesCount.return_value = 0
     hero = mock.MagicMock(name="hero")
     hero.GetUniqueId.return_value = "hero-1"
     hero.GetName.return_value = "hero"
+    hero.GetMediaPoolItem.return_value.GetUniqueId.return_value = "hero-media"
     tl.GetItemListInTrack.return_value = [hero, item]
     proj.GetTimelineCount.return_value = 1
     proj.GetTimelineByIndex.return_value = tl
@@ -103,18 +105,22 @@ def _base_params(tmp: str):
 _PLAN = {
     "plan_id": "p1", "timeline_name": "TL", "kind": None,
     "keep_ranges": [{"track_type": "video", "start": 0, "end": 5}],
-    "alternates": [{"clip_id": "clip-1"}], "item": {},
+    "alternates": [{"resolve_clip_id": "clip-1", "source_frame_range": [0, 5]}],
+    "item": {"timeline_start_frame": 0, "timeline_end_frame": 10, "track_index": 1},
 }
 
 
-def _plan_of(kind):
-    return mock.patch.object(s._edit_engine_mod, "load_plan", return_value={**_PLAN, "kind": kind})
+def _plan_of(kind, tmp):
+    """A plan made on the fake world's own timeline, so it still fits it."""
+    tl = _world(tmp)[2].GetCurrentTimeline()
+    bound = s._edit_inventory_mod.binding(tl, s._edit_inventory_mod.read_state(tl))
+    return mock.patch.object(s._edit_engine_mod, "load_plan", return_value={**_PLAN, **bound, "kind": kind})
 
 
 #: (tool, action) -> (param overrides, list of patch factories taking tmp)
 CASES = {
     ("timeline", "delete_track"): ({}, []),
-    ("timeline", "delete_clips"): ({}, []),
+    ("timeline", "delete_clips"): ({"clip_ids": ["item-1"]}, []),
     ("timeline", "apply_cuts"): (
         {"cuts": [{"action": "ripple_delete", "span": {"start": 0, "end": 5}, "kind": "filler"}]}, []),
     ("timeline", "ripple_insert"): (
@@ -141,10 +147,11 @@ CASES = {
         lambda tmp: mock.patch.object(s._timeline_versioning, "plan_prune", return_value={
             "to_prune": [{"name": "TL__v1", "version": 1}], "kept": []}),
     ]),
-    ("edit_engine", "execute_selects"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("selects")]),
-    ("edit_engine", "execute_tighten"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("tighten")]),
-    ("edit_engine", "execute_silence_ripple"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("silence_ripple")]),
-    ("edit_engine", "execute_swap"): ({"plan_id": "p1", "alternate_index": 0}, [lambda tmp: _plan_of("swap")]),
+    ("edit_engine", "execute_selects"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("selects", tmp)]),
+    ("edit_engine", "execute_tighten"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("tighten", tmp)]),
+    ("edit_engine", "execute_silence_ripple"): ({"plan_id": "p1"}, [lambda tmp: _plan_of("silence_ripple", tmp)]),
+    ("edit_engine", "execute_swap"): ({"plan_id": "p1", "alternate_index": 0, "inherit_properties": False},
+                                    [lambda tmp: _plan_of("swap", tmp)]),
     ("graph", "apply_grade_from_drx"): ({}, [
         lambda tmp: mock.patch.object(s, "_refuse_empty_track_grade", return_value=None)]),
     ("graph", "reset_all_grades"): ({}, []),
@@ -153,7 +160,7 @@ CASES = {
         lambda tmp: mock.patch.object(s, "_resolve_trace_plan", return_value=[{
             "status": "apply", "reason": None, "ambiguous": False, "live": {"id": "item-1"},
             "target": {"name": "item", "start": 0}, "source": "src", "method": "exact",
-            "confidence": 1.0, "drx": os.path.join(tmp, "g.drx")}]),
+            "confidence": 1.0, "drx_path": os.path.join(tmp, "g.drx")}]),
     ]),
     ("timeline_item_color", "bulk_match_to_hero"): ({"method": "copy_grade", "min_source_trust": None}, [
         lambda tmp: mock.patch.object(s, "_grade_evidence_base", return_value={
@@ -168,6 +175,11 @@ CASES = {
         "frame_paths": ["/a.png", "/b.png"], "operation_class": "opaque",
         "cdl_delta_or_artifact": {"copy_source": "hero-1"}, "execute": True,
     }, []),
+    ("resolve_control", "quit"): ({"discard_untitled": True}, [
+        lambda tmp: mock.patch.object(s.project_switch, "leave_unsaved_default", return_value=s.project_switch.SwitchResult(
+            True, name="Untitled Project", project=mock.Mock(**{"GetTimelineCount.return_value": 1}))),
+        lambda tmp: mock.patch.object(s.app_control, "quit_resolve_app", return_value={"success": True}),
+    ]),
 }
 
 
@@ -225,7 +237,7 @@ class _Harness(unittest.TestCase):
 
 class EveryGatedActionTest(_Harness):
     def test_cases_cover_every_gated_action(self):
-        gated = set(s._TOKEN_GATED_DESTRUCTIVE_ACTIONS) | {("timeline", "delete_clips")}
+        gated = set(s._TOKEN_GATED_DESTRUCTIVE_ACTIONS) | {("timeline", "delete_clips"), ("resolve_control", "quit")}
         self.assertEqual(set(CASES), gated)
 
     #: Token action keys that do not spell "<tool>.<action>".
@@ -437,6 +449,8 @@ class NoHandRolledTokenTestGuard(unittest.TestCase):
         ("src/cli.py", 'token = result["confirm_token"]'),
         ("src/utils/color_grade_live_probe.py", 'token = result.get("confirm_token")'),
         ("src/utils/extension_authoring_live_probe.py", 'token = first.get("confirm_token")'),
+        # Hands the caller's value on as it is; the compound handler decides.
+        ("src/granular/compound.py", 'params["confirm_token"] = confirm_token'),
         # media_analysis deepen: a cost estimate confirmed by an equality check
         # against a token derived from the shots; a blank value just re-previews.
         ("src/server.py", 'confirm_token=p.get("confirm_token") or p.get("confirmToken"),'),

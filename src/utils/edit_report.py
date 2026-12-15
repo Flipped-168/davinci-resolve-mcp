@@ -33,6 +33,8 @@ from __future__ import annotations
 
 from typing import Any, List, Mapping, Optional, Sequence
 
+from src.utils.frame_math import frames_to_timecode
+
 
 def _plural(count: int, singular: str, plural: Optional[str] = None) -> str:
     """"1 item" / "2 items". A report that cannot count reads as careless."""
@@ -57,6 +59,11 @@ def confidence_band(value: Optional[str]) -> str:
     return "unknown"
 
 
+def _entry_band(entry: Mapping[str, Any]) -> str:
+    """One entry's confidence; "unknown" when nothing in it states one."""
+    return confidence_band(entry.get("confidence") or (entry.get("evidence") or {}).get("confidence"))
+
+
 def _fmt_seconds(value: Any) -> str:
     try:
         total = float(value)
@@ -72,17 +79,9 @@ def _fmt_seconds(value: Any) -> str:
     return f"{minutes}m {rest / 10:04.1f}s"
 
 
-def _fmt_tc(frame: Any, fps: float) -> str:
+def _fmt_tc(frame: Any, fps: float, drop_frame: bool = False) -> str:
     """Frames → HH:MM:SS:FF. Editors navigate by timecode, not frame counts."""
-    try:
-        f = int(frame)
-    except (TypeError, ValueError):
-        return "??:??:??:??"
-    rate = int(round(fps)) if fps and fps > 0 else 24
-    hours, rem = divmod(f, rate * 3600)
-    minutes, rem = divmod(rem, rate * 60)
-    seconds, frames = divmod(rem, rate)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}:{frames:02d}"
+    return frames_to_timecode(frame, fps or 24.0, drop_frame=drop_frame) or "??:??:??:??"
 
 
 def _section(title: str, lines: Sequence[str]) -> List[str]:
@@ -159,13 +158,9 @@ def _cut_rows(plan: Mapping[str, Any], fps: float, limit: int) -> List[str]:
             or entry.get("classification_reason")
             or "—"
         )
-        band = confidence_band(
-            entry.get("confidence")
-            or (entry.get("evidence") or {}).get("confidence")
-            or "high"
-        )
+        band = _entry_band(entry)
         rows.append(
-            f"| `{_fmt_tc(start, fps)}` | {_fmt_seconds(length)} | {band} | "
+            f"| `{_fmt_tc(start, fps, bool(plan.get('timeline_drop_frame')))}` | {_fmt_seconds(length)} | {band} | "
             f"{str(reason).replace('|', '/').strip()} |"
         )
     if len(ordered) > limit:
@@ -228,7 +223,7 @@ def _needs_a_human_section(plan: Mapping[str, Any]) -> List[str]:
             f"media at the join. {handles.get('note', '').strip()}"
         )
     entries = list(plan.get("lifts") or []) + list(plan.get("markers") or [])
-    low = [e for e in entries if confidence_band(e.get("confidence")) == "low"]
+    low = [e for e in entries if _entry_band(e) == "low"]
     if low:
         lines.append(
             f"- **{_plural(len(low), 'low-confidence call')}** — review before accepting."

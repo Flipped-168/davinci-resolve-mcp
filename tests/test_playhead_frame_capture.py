@@ -63,7 +63,9 @@ class _SettlingResolve(_FakeResolve):
 def _fake_timeline(resolve, width=4, height=2, name="TL"):
     """A timeline whose thumbnail exists only while Resolve is on the Color page."""
     tl = mock.Mock()
+    tl.GetSetting.side_effect = {"timelineFrameRate": "24"}.get
     tl.GetName.return_value = name
+    tl.GetUniqueId.return_value = f"id-{name}"
     tl.current_tc = "01:00:00:00"
     tl.GetCurrentTimecode.side_effect = lambda: tl.current_tc
 
@@ -208,7 +210,7 @@ class CapturePreviewTest(unittest.TestCase):
 
 
 class CaptureFullTest(unittest.TestCase):
-    def _capture(self, params, ffmpeg=None, export_ok=True):
+    def _capture(self, params, ffmpeg=None, export_ok=True, neighbour=None):
         resolve = _FakeResolve(page="color")
         tl = _fake_timeline(resolve)
         still = object()
@@ -227,6 +229,10 @@ class CaptureFullTest(unittest.TestCase):
             with open(path, "wb") as handle:
                 handle.write(b"\x89PNG\r\n\x1a\nfake")
             written["path"] = path
+            if neighbour:
+                written["neighbour"] = os.path.join(folder, neighbour)
+                with open(written["neighbour"], "wb") as handle:
+                    handle.write(b"someone else's frame")
             return True
 
         album.ExportStills.side_effect = _export
@@ -241,6 +247,13 @@ class CaptureFullTest(unittest.TestCase):
         out, _, _, _ = self._capture({})
         self.assertIsInstance(out, Image)
         self.assertTrue(out.data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_a_file_another_capture_writes_meanwhile_is_neither_returned_nor_removed(self):
+        import os
+        out, _, _, written = self._capture({}, neighbour="playhead-0-other.png")
+        self.addCleanup(os.remove, written["neighbour"])
+        self.assertTrue(out.data.startswith(b"\x89PNG"), out.data)
+        self.assertTrue(os.path.exists(written["neighbour"]))
 
     def test_grabbed_still_is_removed_from_the_gallery(self):
         # A capture is a read; it must not leave stills in the user's gallery.
@@ -831,6 +844,56 @@ class CaptureTeardownReportTest(_RenderCapture, unittest.TestCase):
         self.assertEqual(out["error"]["code"], "RENDER_SETTINGS_REFUSED")
         self.assertEqual(len(teardown), 1)
         self.assertIn("render mode", teardown[0])
+
+    def _unfinished(self, stops=True, deletes=True):
+        """A capture whose render never ends by itself. Returns (result, calls, teardown)."""
+        resolve = _FakeResolve(page="color")
+        tl = _fake_timeline(resolve)
+        tl.GetStartFrame.return_value = 86400
+        tl.GetEndFrame.return_value = 86544
+        tl.GetMarkInOut.return_value = {}
+        calls, rendering = [], []
+        proj = mock.Mock()
+        proj.IsRenderingInProgress.side_effect = lambda: bool(rendering)
+        proj.GetCurrentRenderMode.return_value = 1
+        proj.GetCurrentRenderFormatAndCodec.return_value = {"format": "mov", "codec": "H.264"}
+        proj.GetRenderCodecs.return_value = {"JPEG": "YUV420_8"}
+        proj.SetCurrentRenderFormatAndCodec.return_value = True
+        proj.SetRenderSettings.return_value = True
+        proj.AddRenderJob.return_value = "job-1"
+        proj.GetRenderJobList.return_value = []
+        proj.GetRenderJobStatus.return_value = {"JobStatus": "Rendering", "CompletionPercentage": 40}
+        proj.StartRendering.side_effect = lambda jobs, interactive: rendering.append(1) or True
+        proj.StopRendering.side_effect = lambda: (calls.append("stop"), rendering.clear() if stops else None)[0]
+        proj.DeleteRenderJob.side_effect = lambda job: calls.append("delete") or deletes
+        base = os.path.join(tempfile.mkdtemp(prefix="capture-test-"), "resolve-frame-captures")
+        self.addCleanup(shutil.rmtree, os.path.dirname(base), True)
+        clock = iter(range(100000))
+        teardown = []
+        with mock.patch.object(s, "get_resolve", return_value=resolve), \
+             mock.patch.object(s, "_resolve_safe_dir", return_value=base), \
+             mock.patch.object(s, "_render_target_dir", return_value="/user/renders"), \
+             mock.patch.object(s.logger, "warning"), \
+             mock.patch.object(s.time, "sleep"), \
+             mock.patch.object(s.time, "monotonic", side_effect=lambda: next(clock)):
+            out = s._playhead_frame_render(proj, tl, {"frame": 86424}, teardown)
+        return out, calls, teardown
+
+    def test_a_render_that_runs_out_of_time_is_stopped_before_its_job_is_deleted(self):
+        out, calls, teardown = self._unfinished()
+        self.assertEqual(out["error"]["code"], "RENDER_FAILED")
+        self.assertEqual(calls, ["stop", "delete"])
+        self.assertEqual([note for note in teardown if "render job" in note], [])
+
+    def test_a_render_that_will_not_stop_and_a_job_that_stays_are_reported(self):
+        _out, _calls, teardown = self._unfinished(stops=False, deletes=False)
+        notes = " ".join(teardown)
+        self.assertIn("may still be running", notes)
+        self.assertIn("still in the render queue", notes)
+
+    def test_a_finished_render_is_not_stopped(self):
+        _out, proj, _ = self._capture({"frame": 86424})
+        proj.StopRendering.assert_not_called()
 
     def test_teardown_reports_a_playhead_that_was_not_put_back(self):
         resolve = _FakeResolve(page="color")

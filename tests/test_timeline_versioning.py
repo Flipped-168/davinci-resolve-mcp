@@ -12,6 +12,7 @@ import tempfile
 import unittest
 
 from src.utils import timeline_brain_db, timeline_versioning
+from tests._fake_drt import write_drt
 
 
 class _MockMediaPoolItem:
@@ -44,10 +45,9 @@ class _MockTimeline:
     def GetUniqueId(self) -> str: return self._unique_id
     def DuplicateTimeline(self, new_name: str) -> "_MockTimeline":
         self.duplicates.append(new_name)
-        return _MockTimeline(new_name, unique_id=f"{self._unique_id}_dup")
+        return _MockTimeline(new_name, unique_id=f"{self._unique_id}_dup{len(self.duplicates)}")
     def Export(self, path: str, export_type: int) -> bool:
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(f"FAKE DRT for {self._name}")
+        write_drt(path, self._name, [(kind, len(items)) for (kind, _index), items in self._tracks.items()])
         return True
 
     # Track surface (only present if tracks were provided)
@@ -442,7 +442,7 @@ class DiffTimelinesTests(unittest.TestCase):
         self.assertEqual(
             rows[0],
             {"media_pool_item_id": "a", "track_type": "video", "track_index": 1,
-             "in_frame": 0, "out_frame": 100},
+             "in_frame": 0, "out_frame": 100, "source_in": None, "source_out": None},
         )
 
     def test_diff_timelines_added_removed_trimmed(self) -> None:

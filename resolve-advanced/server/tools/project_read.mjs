@@ -15,7 +15,8 @@
  */
 
 import { z } from 'zod';
-import { resolveDbPath, openGuarded } from '../db-patch.mjs';
+import { resolveResponsiveDbPath, openGuarded } from '../db-patch.mjs';
+import { describeRetime } from '../retime-window.mjs';
 
 const dbTarget = {
   projectDb: z.string().optional().describe('Path to a Project.db (a copy is fine)'),
@@ -38,8 +39,7 @@ const timelineClipsSchema = z.object({ ...dbTarget, timeline: z.string().describ
 // Identity columns for color_trace (2026-09-08): MediaRef → Sm2MpMedia gives the
 // pool item's UniqueMediaPoolItemId (poolId); the version table's pActive names
 // the ACTIVE grade version, so an item carrying several corrected versions
-// reads back ONE row — the active one (or the first corrected one when the
-// active version has no correction). Measured on a 21k-item show DB: no item
+// reads back ONE row — the active one, with no grade when the active version is clean. Measured on a 21k-item show DB: no item
 // held two corrected versions, but the dedupe below is what keeps that from
 // becoming a duplicate-clip bug the day one does.
 const TIMELINE_CLIPS_SQL = `
@@ -48,6 +48,8 @@ const TIMELINE_CLIPS_SQL = `
  i.MediaFilePath AS mediaPath,
  m.UniqueMediaPoolItemId AS poolId,
  i.Sm2TiTrack_id AS trackId,
+ i.MediaTimemapBA AS timemap,
+ i.pLmVerTable AS versionTable, vt.pActive AS activeVersion,
  v.Name AS gradeVersion,
  CASE WHEN vt.pActive IS NOT NULL AND v."ListMgt::LmVersion_id" = vt.pActive THEN 1 ELSE 0 END AS gradeIsActive,
  lower(hex(v.Body)) AS gradeBody
@@ -84,8 +86,8 @@ const MAX_COUNTED_ROWS = 200000;
 
 const READ_ONLY_RE = /^\s*(SELECT|WITH|PRAGMA)\b/i;
 
-function open(opts) {
-  return openGuarded(resolveDbPath(opts), { writable: false });
+async function open(opts) {
+  return openGuarded(await resolveResponsiveDbPath(opts), { writable: false });
 }
 function tableExists(db, t) {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t);
@@ -127,7 +129,11 @@ export function readTimelineClips(dbPath, timeline, trackType = 'all', includeGr
     else if (trackType === 'audio') rows = rows.filter((r) => r.trackType !== 0);
     rows.sort((a, b) => a.trackType - b.trackType || Number(a.start) - Number(b.start));
     // grade Body is large + only needed for ColorTrace — strip it by default to avoid bloat.
+    markActiveGrades(db, rows);
     for (const r of rows) {
+      if (r.gradeActive === false) { r.gradeVersion = null; r.gradeBody = null; } // the version in use is clean
+      r.retime = describeRetime(r.timemap); // with a retime, sourceIn counts record frames
+      delete r.timemap;
       r.hasGrade = !!r.gradeBody;
       if (!includeGrade) delete r.gradeBody;
       delete r.gradeIsActive;
@@ -136,6 +142,27 @@ export function readTimelineClips(dbPath, timeline, trackType = 'all', includeGr
     return rows;
   } finally {
     db.close();
+  }
+}
+
+/**
+ * gradeActive: true when the row's grade is the version in use, false when the item uses
+ * another version (which then has no correction), null when the database does not say.
+ */
+function markActiveGrades(db, rows) {
+  let counts = null;
+  for (const r of rows) {
+    r.gradeActive = null;
+    if (r.gradeBody && r.activeVersion) r.gradeActive = !!r.gradeIsActive;
+    else if (r.gradeBody) {
+      // No active version recorded: an item's only version is the one in use.
+      counts ||= new Map(
+        db.prepare('SELECT "ListMgt::LmVersionTable_id" AS id, COUNT(*) AS n FROM "ListMgt::LmVersion" GROUP BY 1').all().map((v) => [v.id, v.n]),
+      );
+      if (counts.get(r.versionTable) === 1) r.gradeActive = true;
+    }
+    delete r.versionTable;
+    delete r.activeVersion;
   }
 }
 
@@ -164,8 +191,8 @@ export const projectReadTool = {
   async handler({ action, args }) {
     if (action === 'introspect') {
       const p = introspectSchema.parse(args);
-      const dbPath = resolveDbPath(p);
-      const db = open(p);
+      const dbPath = await resolveResponsiveDbPath(p);
+      const db = openGuarded(dbPath, { writable: false });
       try {
         const projectVersion = tableExists(db, 'SM_Project') ? (db.prepare('SELECT ProjectVersion v FROM SM_Project LIMIT 1').get()?.v ?? null) : null;
         const tls = tableExists(db, 'Sm2Timeline') ? db.prepare('SELECT Name, OfflineClip FROM Sm2Timeline ORDER BY Name').all() : [];
@@ -184,14 +211,14 @@ export const projectReadTool = {
 
     if (action === 'timeline_clips') {
       const p = timelineClipsSchema.parse(args);
-      const rows = readTimelineClips(resolveDbPath(p), p.timeline, p.trackType || 'all');
+      const rows = readTimelineClips(await resolveResponsiveDbPath(p), p.timeline, p.trackType || 'all');
       if (!rows.length) throw new Error(`no timeline named "${p.timeline}" (or it has no clips)`);
       return { timeline: p.timeline, clipCount: rows.length, clips: rows };
     }
 
     if (action === 'tables') {
       const p = tablesSchema.parse(args);
-      const db = open(p);
+      const db = await open(p);
       try {
         const names = db
           .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -206,7 +233,7 @@ export const projectReadTool = {
 
     if (action === 'report') {
       const p = reportSchema.parse(args);
-      const db = open(p);
+      const db = await open(p);
       try {
         const per = db.prepare(PER_TIMELINE_SQL).all();
         const totalVideo = per.reduce((a, r) => a + (r.video || 0), 0);
@@ -225,7 +252,7 @@ export const projectReadTool = {
 
     if (action === 'audit') {
       const p = auditSchema.parse(args);
-      const db = open(p);
+      const db = await open(p);
       try {
         const per = db.prepare(PER_TIMELINE_SQL).all();
         const issues = [];
@@ -242,7 +269,7 @@ export const projectReadTool = {
       const p = querySchema.parse(args);
       if (!READ_ONLY_RE.test(p.sql)) throw new Error('query: only read-only statements allowed (SELECT / WITH / PRAGMA)');
       if (/;\s*\S/.test(p.sql.trim().replace(/;\s*$/, ''))) throw new Error('query: a single statement only (no ";")');
-      const db = open(p);
+      const db = await open(p);
       try {
         const limit = p.limit ?? 1000;
         const rows = [];

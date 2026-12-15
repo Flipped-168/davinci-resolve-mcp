@@ -22,13 +22,16 @@ def get_gallery_album_name() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
     if not gallery:
         return {"error": "Failed to get Gallery"}
-    name = gallery.GetAlbumName()
+    album = gallery.GetCurrentStillAlbum()
+    if not album:
+        return {"error": "No current gallery album"}
+    name = gallery.GetAlbumName(album)
     return {"album_name": name if name else ""}
 
 
@@ -43,46 +46,48 @@ def set_gallery_album_name(name: str) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
     if not gallery:
         return {"error": "Failed to get Gallery"}
-    result = gallery.SetAlbumName(name)
-    return {"success": bool(result)}
+    album = gallery.GetCurrentStillAlbum()
+    if not album:
+        return {"error": "No current gallery album"}
+    return _write(gallery, "SetAlbumName", album, name)
 
 
 @mcp.tool()
 def get_gallery_still_albums() -> Dict[str, Any]:
-    """Get list of all gallery still albums."""
+    """Get list of all gallery still albums, by name, in the order album_index counts."""
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
     if not gallery:
         return {"error": "Failed to get Gallery"}
     albums = gallery.GetGalleryStillAlbums()
-    return {"albums": [str(a) for a in albums] if albums else []}
+    return {"albums": [gallery.GetAlbumName(a) or "" for a in (albums or [])]}
 
 
 @mcp.tool()
 def get_gallery_power_grade_albums() -> Dict[str, Any]:
-    """Get list of all gallery power grade albums."""
+    """Get list of all gallery power grade albums, by name, in the order album_index counts."""
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
     if not gallery:
         return {"error": "Failed to get Gallery"}
     albums = gallery.GetGalleryPowerGradeAlbums()
-    return {"albums": [str(a) for a in albums] if albums else []}
+    return {"albums": [gallery.GetAlbumName(a) or "" for a in (albums or [])]}
 
 
 @mcp.tool()
@@ -91,7 +96,7 @@ def get_current_still_album() -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
@@ -112,7 +117,7 @@ def set_current_still_album(album_index: int) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
@@ -121,8 +126,7 @@ def set_current_still_album(album_index: int) -> Dict[str, Any]:
     albums = gallery.GetGalleryStillAlbums()
     if not albums or album_index < 0 or album_index >= len(albums):
         return {"error": f"No album at index {album_index}"}
-    result = gallery.SetCurrentStillAlbum(albums[album_index])
-    return {"success": bool(result)}
+    return _write(gallery, "SetCurrentStillAlbum", albums[album_index])
 
 
 @mcp.tool()
@@ -135,17 +139,19 @@ def create_gallery_still_album(album_name: str = "") -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
     if not gallery:
         return {"error": "Failed to get Gallery"}
-    if album_name:
-        album = gallery.CreateGalleryStillAlbum(album_name)
-    else:
-        album = gallery.CreateGalleryStillAlbum()
-    return {"success": album is not None}
+    album = gallery.CreateGalleryStillAlbum()
+    if not album:
+        return {"success": False, "error": "Resolve did not create the album"}
+    if album_name and not _write(gallery, "SetAlbumName", album, album_name)["success"]:
+        return {"success": False, "error": f"The album was created but could not be named {album_name!r}; "
+                                          f"it is called {gallery.GetAlbumName(album)!r}"}
+    return {"success": True, "album_name": gallery.GetAlbumName(album) or ""}
 
 
 @mcp.tool()
@@ -158,17 +164,19 @@ def create_gallery_power_grade_album(album_name: str = "") -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
     if not gallery:
         return {"error": "Failed to get Gallery"}
-    if album_name:
-        album = gallery.CreateGalleryPowerGradeAlbum(album_name)
-    else:
-        album = gallery.CreateGalleryPowerGradeAlbum()
-    return {"success": album is not None}
+    album = gallery.CreateGalleryPowerGradeAlbum()
+    if not album:
+        return {"success": False, "error": "Resolve did not create the album"}
+    if album_name and not _write(gallery, "SetAlbumName", album, album_name)["success"]:
+        return {"success": False, "error": f"The album was created but could not be named {album_name!r}; "
+                                          f"it is called {gallery.GetAlbumName(album)!r}"}
+    return {"success": True, "album_name": gallery.GetAlbumName(album) or ""}
 
 
 @mcp.tool()
@@ -181,7 +189,7 @@ def get_album_stills(album_index: int = 0) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
@@ -205,7 +213,7 @@ def get_still_label(album_index: int, still_index: int) -> Dict[str, Any]:
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
@@ -232,7 +240,7 @@ def set_still_label(album_index: int, still_index: int, label: str) -> Dict[str,
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
@@ -242,8 +250,7 @@ def set_still_label(album_index: int, still_index: int, label: str) -> Dict[str,
     stills = albums[album_index].GetStills()
     if not stills or still_index < 0 or still_index >= len(stills):
         return {"error": f"No still at index {still_index}"}
-    result = albums[album_index].SetLabel(stills[still_index], label)
-    return {"success": bool(result)}
+    return _write(albums[album_index], "SetLabel", stills[still_index], label)
 
 
 @mcp.tool()
@@ -257,15 +264,14 @@ def import_stills_to_album(album_index: int, file_paths: List[str]) -> Dict[str,
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
     albums = gallery.GetGalleryStillAlbums()
     if not albums or album_index < 0 or album_index >= len(albums):
         return {"error": f"No album at index {album_index}"}
-    result = albums[album_index].ImportStills(file_paths)
-    return {"success": bool(result)}
+    return _write(albums[album_index], "ImportStills", file_paths)
 
 
 @mcp.tool()
@@ -282,7 +288,7 @@ def export_stills_from_album(album_index: int, folder_path: str, file_prefix: st
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
@@ -315,7 +321,7 @@ def delete_stills_from_album(album_index: int, still_indices: List[int]) -> Dict
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    project = resolve.GetProjectManager().GetCurrentProject()
+    project = current_project_of(resolve)
     if not project:
         return {"error": "No project open"}
     gallery = project.GetGallery()
@@ -332,5 +338,4 @@ def delete_stills_from_album(album_index: int, still_indices: List[int]) -> Dict
     if invalid:
         return {"error": f"still_indices out of range for {len(stills)} stills: {invalid}"}
     to_delete = [stills[i] for i in still_indices]
-    result = albums[album_index].DeleteStills(to_delete)
-    return {"success": bool(result)}
+    return _write(albums[album_index], "DeleteStills", to_delete)

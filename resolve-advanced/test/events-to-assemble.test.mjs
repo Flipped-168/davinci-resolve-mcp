@@ -700,8 +700,8 @@ test('verifyRoundtrip is fade-aware: black legs merge out, reshaped edges excuse
   ];
   const exported = [
     { track: 'V', source: 'Solid Color', recIn: 0, recOut: 12, srcIn: 0 },
-    { track: 'V', source: 'cut_src.mp4', recIn: 12, recOut: 108, srcIn: 12 },
-    { track: 'V', source: 'Solid Color', recIn: 108, recOut: 144, srcIn: 0 },
+    { track: 'V', source: 'cut_src.mp4', recIn: 12, recOut: 108, srcIn: 12, transition: { type: 'Cross Dissolve', duration: 24, inOffset: 12 } },
+    { track: 'V', source: 'Solid Color', recIn: 108, recOut: 144, srcIn: 0, transition: { type: 'Cross Dissolve', duration: 24, inOffset: 12 } },
   ];
   const res = verifyRoundtrip(input, exported, { sourceAliases: { TAPE1: 'cut_src' } });
   assert.equal(res.pass, true, JSON.stringify(res.mismatches));
@@ -1674,4 +1674,17 @@ test('verifyRoundtrip fits a source offset from the majority of its cuts, so two
   const ok = verifyRoundtrip(input, rebased, { exportedFormat: 'drt' });
   assert.equal(ok.pass, true);
   assert.equal(ok.srcOffsets['s'], 500);
+});
+
+test('handles are measured in timeline frames whatever the rate of the source', () => {
+  // 120 frames at 60 fps are two seconds: 48 timeline frames, so the dissolve has no tail to use.
+  const at = (frameCount) => eventsToAssembleSpec([
+    { trackType: 'video', track: 1, source: 'TAPE1', recIn: 0, recOut: 48, srcIn: 0, srcOut: 48, fps: 24 },
+    { trackType: 'video', track: 1, source: 'TAPE2', recIn: 48, recOut: 96, srcIn: 24, srcOut: 72, fps: 24, transition: { type: 'D', duration: 12 } },
+  ], { sourceMap: { ...MAP, TAPE1: { mediaFilePath: '/m/a.mp4', spec: { width: 640, height: 360, frameCount, fps: 60 } } } });
+  const short = at(120);
+  const long = at(600);
+  assert.equal((short.spec.transitions || []).length, 0);
+  assert.match(JSON.stringify(short.report), /insufficient handles/);
+  assert.equal((long.spec.transitions || []).length, 1);
 });

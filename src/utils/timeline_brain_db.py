@@ -31,7 +31,7 @@ from typing import Callable, Dict, Iterator, Optional, Set, Tuple
 
 logger = logging.getLogger("resolve-mcp.timeline-brain-db")
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 18
 DB_FILENAME = "timeline_brain.sqlite"
 SOUL_DIRNAME = "_soul"
 
@@ -51,9 +51,40 @@ _CONNECTION_LOCK = threading.Lock()
 # serialises writers through the file lock (busy_timeout + transaction()'s
 # retries). Outer key: realpath'd DB path; inner key: thread ident, with a weak
 # reference to the thread so a dead thread's connection can be closed.
-_CONNECTIONS: Dict[str, Dict[int, Tuple["weakref.ref[threading.Thread]", sqlite3.Connection]]] = {}
+_CONNECTIONS: Dict[str, Dict[int, Tuple["weakref.ref[threading.Thread]", sqlite3.Connection, Optional[Tuple[int, int]]]]] = {}
 # DB paths whose schema and migrations have run in this process.
 _SCHEMA_READY: Set[str] = set()
+# The file each path named when it was opened. Another process may replace or
+# delete the file; a cached connection would go on writing to the old one.
+_OPENED_FILE: Dict[str, Tuple[int, int]] = {}
+
+
+class _Connection(sqlite3.Connection):
+    """A connection whose executescript stays inside an open transaction.
+
+    sqlite3's own executescript commits first, which would end the transaction
+    that keeps a second server out while migrations run.
+    """
+
+    def executescript(self, script: str) -> sqlite3.Cursor:
+        if not self.in_transaction:
+            return super().executescript(script)
+        cursor = self.cursor()
+        statement = ""
+        for piece in script.split(";"):
+            statement += piece + ";"
+            if sqlite3.complete_statement(statement):
+                cursor.execute(statement)
+                statement = ""
+        return cursor
+
+
+def _file_identity(path: str) -> Optional[Tuple[int, int]]:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
 
 
 def db_path_for_project(project_root: str) -> str:
@@ -86,10 +117,32 @@ def _ensure_parent_dir(path: str) -> None:
 
 
 def _init_pragmas(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode=WAL")
+    # First, so the switch to WAL waits for another server instead of failing.
+    conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    _retry_while_locked(lambda: conn.execute("PRAGMA journal_mode=WAL"))
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+
+
+def _retry_while_locked(call: Callable[[], object]) -> None:
+    """Run `call`, waiting and trying again while another process holds the lock."""
+    for delay in (*_BUSY_RETRY_BACKOFF_SECONDS, None):
+        try:
+            call()
+            return
+        except sqlite3.OperationalError as exc:
+            if delay is None or "locked" not in str(exc).lower():
+                raise
+            logger.debug("database busy (%s), retrying in %.2fs", exc, delay)
+            time.sleep(delay)
+
+
+def _rollback_quietly(conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
 
 
 # ── Migration registry ───────────────────────────────────────────────────────
@@ -163,8 +216,25 @@ def _run_pending_migrations(conn: sqlite3.Connection) -> None:
         logger.info("Running timeline_brain_db migration: v%d -> v%d", target - 1, target)
         migration(conn)
         _write_schema_version(conn, target)
-        conn.commit()
         current = target
+
+
+def _prepare_schema(conn: sqlite3.Connection) -> None:
+    """Create or upgrade the tables in one transaction that only one server can hold.
+
+    The version is read again once the lock is held, so a second server finds
+    the work done. A migration that fails leaves the database as it was.
+    """
+    if _read_schema_version(conn) >= SCHEMA_VERSION:
+        return
+    _retry_while_locked(lambda: conn.execute("BEGIN IMMEDIATE"))
+    try:
+        _create_schema(conn)
+        _run_pending_migrations(conn)
+        conn.execute("COMMIT")
+    except BaseException:
+        _rollback_quietly(conn)
+        raise
 
 
 def _create_schema(conn: sqlite3.Connection) -> None:
@@ -244,7 +314,6 @@ def _create_schema(conn: sqlite3.Connection) -> None:
     # would block every migration by making the DB always look up-to-date.
     if _read_schema_version(conn) == 0:
         _write_schema_version(conn, 1)
-    conn.commit()
 
 
 def _close_quietly(conn: sqlite3.Connection) -> None:
@@ -254,9 +323,9 @@ def _close_quietly(conn: sqlite3.Connection) -> None:
         pass
 
 
-def _prune_dead_threads(per_thread: Dict[int, Tuple["weakref.ref[threading.Thread]", sqlite3.Connection]]) -> None:
+def _prune_dead_threads(per_thread: Dict[int, Tuple["weakref.ref[threading.Thread]", sqlite3.Connection, Optional[Tuple[int, int]]]]) -> None:
     """Close connections whose owning thread has exited. Caller holds the lock."""
-    for ident, (ref, conn) in list(per_thread.items()):
+    for ident, (ref, conn, _file) in list(per_thread.items()):
         owner = ref()
         if owner is None or not owner.is_alive():
             del per_thread[ident]
@@ -269,7 +338,8 @@ def connect(project_root: str) -> sqlite3.Connection:
     Each thread gets its own connection to a project's DB; the same thread gets
     the same connection back. On the first open in this process: creates the
     tables if missing, then runs any pending migrations to bring the schema up to
-    SCHEMA_VERSION.
+    SCHEMA_VERSION. A database file replaced or deleted since it was opened is
+    opened again, except in the middle of a transaction.
     """
     if not project_root:
         raise ValueError("project_root is required")
@@ -278,20 +348,33 @@ def connect(project_root: str) -> sqlite3.Connection:
     with _CONNECTION_LOCK:
         per_thread = _CONNECTIONS.setdefault(path, {})
         entry = per_thread.get(me.ident)
+        identity = _file_identity(path)
+        replaced = identity is None or _OPENED_FILE.get(path) != identity
         if entry is not None and entry[0]() is me:
-            return entry[1]
+            if entry[2] == identity or entry[1].in_transaction:
+                return entry[1]
+            del per_thread[me.ident]
+            _close_quietly(entry[1])
+        if replaced:
+            _SCHEMA_READY.discard(path)
         _prune_dead_threads(per_thread)
         _ensure_parent_dir(path)
         # check_same_thread=False only so close_all()/close() may close another
         # thread's connection; each connection is used by its own thread.
-        conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        _init_pragmas(conn)
-        if path not in _SCHEMA_READY:
-            _create_schema(conn)
-            _run_pending_migrations(conn)
-            _SCHEMA_READY.add(path)
-        per_thread[me.ident] = (weakref.ref(me), conn)
+        conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None, factory=_Connection)
+        try:
+            conn.row_factory = sqlite3.Row
+            _init_pragmas(conn)
+            if path not in _SCHEMA_READY:
+                _prepare_schema(conn)
+                _SCHEMA_READY.add(path)
+        except BaseException:
+            _close_quietly(conn)
+            raise
+        opened = _file_identity(path)
+        if opened is not None:
+            _OPENED_FILE[path] = opened
+        per_thread[me.ident] = (weakref.ref(me), conn, opened)
         return conn
 
 
@@ -299,7 +382,7 @@ def close_all() -> None:
     """Close every cached connection, on every thread. Intended for tests + shutdown."""
     with _CONNECTION_LOCK:
         for per_thread in _CONNECTIONS.values():
-            for _ref, conn in per_thread.values():
+            for _ref, conn, _file in per_thread.values():
                 _close_quietly(conn)
         _CONNECTIONS.clear()
         _SCHEMA_READY.clear()
@@ -318,7 +401,7 @@ def close(project_root: str) -> None:
     with _CONNECTION_LOCK:
         per_thread = _CONNECTIONS.pop(path, None) or {}
         _SCHEMA_READY.discard(path)
-    for _ref, conn in per_thread.values():
+    for _ref, conn, _file in per_thread.values():
         _close_quietly(conn)
 
 
@@ -351,14 +434,12 @@ def transaction(project_root: str) -> Iterator[sqlite3.Connection]:
         raise last_exc
     try:
         yield conn
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except sqlite3.OperationalError:
-            pass
-        raise
-    else:
         conn.execute("COMMIT")
+    except BaseException:
+        # The connection is kept for this thread: a transaction left open here
+        # would swallow every later write.
+        _rollback_quietly(conn)
+        raise
 
 
 def reset_for_test(project_root: str) -> None:
@@ -1007,6 +1088,73 @@ def _migrate_v15_events_span_index(conn: sqlite3.Connection) -> None:
     )
 
 
+@register_migration(16)
+def _migrate_v16_timeline_ids(conn: sqlite3.Connection) -> None:
+    """Record which timeline a version was taken from, and which one is its archive.
+
+    Two timelines can share a name, so the names alone cannot say. Rows from
+    before this column keep NULL and are matched by name, when only one has it.
+    """
+    for column in ("timeline_id", "archived_timeline_id"):
+        if not _column_exists(conn, "timeline_versions", column):
+            conn.execute(f"ALTER TABLE timeline_versions ADD COLUMN {column} TEXT")
+
+
+@register_migration(17)
+def _migrate_v17_corrections_and_requests(conn: sqlite3.Connection) -> None:
+    """Keep human transcript corrections and issued vision requests in their own tables.
+
+    - ``transcript_corrections``: an editor's whole corrected transcript for a
+      clip. The machine transcript is rewritten by every ingest; the row with
+      ``superseded_at IS NULL`` is laid over it last. No foreign key: nothing
+      that rebuilds the clip may take a correction with it.
+    - ``vision_requests``: one row per payload handed to the host, so an answer
+      is matched to the shots that payload showed.
+    - ``analysis_reports.machine_only``: 1 when the stored report holds no human
+      values. Rows written before this version may hold some (0).
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS transcript_corrections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            clip_uuid TEXT NOT NULL,
+            segments_json TEXT NOT NULL,
+            author TEXT,
+            corrected_at TEXT NOT NULL,
+            superseded_at TEXT
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_transcript_corrections_current
+            ON transcript_corrections(clip_uuid) WHERE superseded_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS vision_requests (
+            token TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            clip_uuid TEXT,
+            payload_json TEXT NOT NULL,
+            issued_at TEXT NOT NULL,
+            committed_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS ix_vision_requests_clip
+            ON vision_requests(kind, clip_uuid);
+        """
+    )
+    if not _column_exists(conn, "analysis_reports", "machine_only"):
+        conn.execute("ALTER TABLE analysis_reports ADD COLUMN machine_only INTEGER NOT NULL DEFAULT 0")
+
+
+@register_migration(18)
+def _migrate_v18_clip_usage_source_frames(conn: sqlite3.Connection) -> None:
+    """Record which source frames a placement shows, so a slipped clip can be told from an untouched one.
+
+    Rows from before these columns keep NULL: what they showed is not known.
+    """
+    for column in ("source_in", "source_out"):
+        if not _column_exists(conn, "timeline_clip_usage", column):
+            conn.execute(f"ALTER TABLE timeline_clip_usage ADD COLUMN {column} INTEGER")
+
+
 def latest_version(conn: sqlite3.Connection, timeline_name: str) -> Optional[int]:
     """Return the highest archived version number for `timeline_name`, or None."""
     row = conn.execute(
@@ -1018,12 +1166,24 @@ def latest_version(conn: sqlite3.Connection, timeline_name: str) -> Optional[int
     return int(row["v"])
 
 
-def run_archived_for_run(conn: sqlite3.Connection, timeline_name: str, analysis_run_id: str) -> bool:
-    """Has an archive already happened for this (timeline, run) pair?"""
+def run_archived_for_run(
+    conn: sqlite3.Connection,
+    timeline_name: str,
+    analysis_run_id: str,
+    *,
+    timeline_id: Optional[str] = None,
+    after_row: int = 0,
+) -> bool:
+    """Has an archive already happened for this (timeline, run) pair?
+
+    With a `timeline_id` the timeline is matched by id, since another one may
+    share its name. Rows up to `after_row` are too old to count.
+    """
     if not analysis_run_id:
         return False
     row = conn.execute(
-        "SELECT 1 FROM timeline_versions WHERE timeline_name = ? AND analysis_run_id = ? LIMIT 1",
-        (timeline_name, analysis_run_id),
+        f"SELECT 1 FROM timeline_versions WHERE {'timeline_id' if timeline_id else 'timeline_name'} = ? "
+        "AND analysis_run_id = ? AND id > ? LIMIT 1",
+        (timeline_id or timeline_name, analysis_run_id, after_row),
     ).fetchone()
     return row is not None

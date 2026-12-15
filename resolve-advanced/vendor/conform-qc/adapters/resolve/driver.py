@@ -41,11 +41,45 @@ def connect():
     return r
 
 
+def nothing_in(project):
+    folder = project.GetMediaPool().GetRootFolder()
+    return not project.GetTimelineCount() and not folder.GetClipList() and not folder.GetSubFolderList()
+
+
 def get_project(pm, name):
-    p = pm.LoadProject(name)
+    """The driver's own project. Loading it closes the open one, unsaved work and all."""
+    current = pm.GetCurrentProject()
+    if current is not None:
+        opened = current.GetName()
+        if opened == name:
+            return current
+        if opened != "Untitled Project" or not nothing_in(current):
+            out({"ok": False, "error": "project %r is open in Resolve; save and close it first" % opened})
+    p = pm.LoadProject(name) or pm.CreateProject(name)
     if p is None:
-        p = pm.CreateProject(name)
+        out({"ok": False, "error": "could not open or create project %r" % name})
     return p
+
+
+def timeline_ids(proj):
+    ids = set()
+    for i in range(1, (proj.GetTimelineCount() or 0) + 1):
+        existing = proj.GetTimelineByIndex(i)
+        ids.add(existing.GetUniqueId() if existing else None)
+    return ids
+
+
+def delete_own_import(mp, tl, before):
+    """Delete `tl` only if its id was absent before the import; else say why it stays.
+
+    Resolve can hand back a timeline that was already in the project.
+    """
+    if None in before or tl.GetUniqueId() in before:
+        return "the import did not create this timeline, so it was not deleted"
+    try:
+        return None if mp.DeleteTimelines([tl]) else "Resolve did not delete the imported timeline"
+    except Exception as exc:
+        return f"deleting the imported timeline failed: {exc}"
 
 
 def import_timeline(proj, xml, tl_name):
@@ -76,16 +110,17 @@ def cmd_readback(r, xml, proj_name, tl_name):
     pm = r.GetProjectManager()
     proj = get_project(pm, proj_name)
     mp = proj.GetMediaPool()
+    before = timeline_ids(proj)
     tl = import_timeline(proj, xml, tl_name)
     if not tl:
         out({"ok": False, "error": "import failed"})
     clips = readback_clips(tl)
     # Clean up the temp timeline we created (leave the rest of the project alone).
-    try:
-        mp.DeleteTimelines([tl])
-    except Exception:
-        pass
-    out({"ok": True, "count": len(clips), "clips": clips})
+    kept = delete_own_import(mp, tl, before)
+    result = {"ok": True, "count": len(clips), "clips": clips}
+    if kept:
+        result["timeline_kept"] = kept
+    out(result)
 
 
 def cmd_export_drp(r, xml, out_path, proj_name):
@@ -93,7 +128,8 @@ def cmd_export_drp(r, xml, out_path, proj_name):
     import zipfile
     pm = r.GetProjectManager()
     proj = get_project(pm, proj_name)
-    import_timeline(proj, xml, "cqc_drp")
+    if not import_timeline(proj, xml, "cqc_drp"):
+        out({"ok": False, "error": "import failed, so there is nothing to export"})
     ok_export = pm.ExportProject(proj_name, out_path)
     # Validate it "opens clean" WITHOUT polluting the DB: a .drp is a zip archive —
     # confirm it exists, is non-trivial, and is a well-formed archive. (A full
@@ -124,6 +160,7 @@ def cmd_readback_online(r, xml, from_prefix, to_prefix, proj_name, tl_name):
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(remapped)
     try:
+        before = timeline_ids(proj)
         tl = mp.ImportTimelineFromFile(tmp, {"importSourceClips": True, "timelineName": tl_name})
         if not tl:
             out({"ok": False, "error": "import (online) failed"})
@@ -136,11 +173,11 @@ def cmd_readback_online(r, xml, from_prefix, to_prefix, proj_name, tl_name):
             if is_online:
                 online += 1
             clips.append({"seqstart": it.GetStart() - base, "source_start": it.GetLeftOffset(), "online": is_online})
-        try:
-            mp.DeleteTimelines([tl])
-        except Exception:
-            pass
-        out({"ok": True, "count": len(clips), "online": online, "clips": clips})
+        kept = delete_own_import(mp, tl, before)
+        result = {"ok": True, "count": len(clips), "online": online, "clips": clips}
+        if kept:
+            result["timeline_kept"] = kept
+        out(result)
     finally:
         os.unlink(tmp)
 

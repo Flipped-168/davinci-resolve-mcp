@@ -139,7 +139,12 @@ Each dispatches on an `action`. Highlights:
   Either side is a `Project.db` (`…ProjectDb` / `…ProjectName`) **or an exported `.drp`**
   (`sourceDrp` / `targetDrp`) — the `.drp` route is how a Postgres / network / cloud library
   is read, since `ProjectManager.ExportProject` works on any project by name without loading
-  it. Emits one lossless `.drx` per graded match plus a `plan.json`; the live server's
+  it. Emits one lossless `.drx` per unique graded match plus a `plan.json`. Matches that are
+  not safe to hand over get no `.drx` and say why in `gradeApply.status`: `ambiguous` (clips
+  with different grades fit), `partial-overlap` (less than half of the shorter clip in common),
+  `inactive-source-grade` / `active-version-unknown` (the grade is not on the version in use,
+  or the project does not say). Retimed clips are compared in source frames at a constant
+  speed, and otherwise only with a clip that has the same speed map. The live server's
   `timeline_item_color.apply_trace_plan` applies it (dry-run resolution table, one
   confirm_token for the batch, timeline archived first, full per-clip report to a file).
   Live-validated 2026-09-08: 878-clip conform, 254 grades carried, 0 failures.
@@ -172,7 +177,9 @@ Each dispatches on an `action`. Highlights:
   (texted/textless/stems/slate/leader entities), `spec_from_authored` (authored deliverable vocabulary —
   codec display names, `"1920x1080"`, `"-16 LUFS"`, naming templates — into a `deliverable_qc` spec plus a
   `loudness_qc` target, reporting anything it could not map). Report-only (`gate: review` — never
-  auto-pass-clear).
+  auto-pass-clear): each check answers with a `verdict` of `verified`, `contradicted`, or `unknown` when
+  nothing was checked or something asked for could not be, and `pass` is true only for `verified`.
+  `loudness_qc` checks every audio stream unless `target.streams` names some (counted from 0).
 - **`media`** — media front-end / AE: `ingest_verify` (hash seal/verify/dupes-by-hash), `media_inventory`
   (fps/codec/colorspace/TC + card gaps), `sync` (TC picture↔sound + drift/MOS), `relink_manifest`,
   `rename_plan` (refuses camera originals) / `reel_normalize`, `turnover_package`, `project_hygiene`.
@@ -184,8 +191,11 @@ Each dispatches on an `action`. Highlights:
   imports, from events or a parsed source — **the .prproj→Resolve conform bridge**, no Premiere needed;
   editorial timing/cuts/transitions carry, per-clip effects/color do not; speed/reverse carry on
   the `otio` and `edl` targets only — this flat `drt` target has no per-clip speed field and reports
-  every retime it flattens in `flattened`; for a `.drt` that AUTHORS retimes (plus dissolves,
-  multi-track, audio) use `drt.assemble_from_interchange` instead),
+  every retime it flattens in `flattened`; an EDL gets unique 8-character reel names, mapped back to the
+  sources in `reels`; for a `.drt` that AUTHORS retimes (plus dissolves,
+  multi-track, audio) use `drt.assemble_from_interchange` instead). A file with several sequences that hold
+  events is never merged: name one with `sequenceName` or `sequenceIndex`. What a reader or writer cannot
+  carry is named in `dropped` and counted in `droppedCount`. FCPXML is not read. Also
   `turnover_changelist` (moved/retimed/trimmed/replaced/new/gone PLUS the junction diff —
   `transition_added`/`transition_dropped`/`transition_changed` with fade in/out, outgoing/incoming, span and
   duration/type/pre-roll deltas; CMX carrier lines and BL fade legs fold into the junctions instead of
@@ -200,6 +210,9 @@ Each dispatches on an `action`. Highlights:
 Frame-stats → arithmetic → `.drx` grade. Frame extraction and grade **apply** are the caller's job;
 these compute the grade offline. Each carries guards that refuse to fabricate a match rather than emit
 a silent no-op.
+A frame with nothing to measure (a black channel, no contrast, no colour) is listed in `skipped` with the reason.
+A `heroId` that is missing or cannot be measured stops its group; no other clip stands in. Every matcher takes
+`intentTags` (`{clipId: tags[]}`): clips ratified as an intentional look get no grade, though they may still lead.
 
 | Action | What |
 |---|---|
@@ -228,7 +241,11 @@ A canonical local **SQLite project DB** is the source of truth; **YAML authoring
 (4-layer inheritance: type → series → episode → deliverable, with validation); a **runner** reads the
 resolved `pipeline:` and executes stages with gates + provenance; **readback** records decoded actual
 state and flags intent↔actual **drift**. Deterministic stages run in Node; Resolve-apply stages emit an
-action plan for the live agent (Node can't drive Resolve). Actions: `compile`, `list_entities`,
+action plan for the live agent (Node can't drive Resolve). `plan` always makes a new run, which keeps
+the settings and `profile` it was planned with; plan again after changing the spec. A stage is `done`
+only when its own tool's result is right, otherwise `contradicted` or `unknown`, and it can be executed
+again. `mark_applied` takes a Resolve-apply stage whose plan was handed out, with `result`: what the
+live calls answered. Actions: `compile`, `list_entities`,
 `get_entity`, `ancestry`, `catalog`, `plan`, `execute_stage`, `approve_gate`, `mark_applied`,
 `readback`, `get_run`, `list_runs`, `provenance`, `drift`.
 

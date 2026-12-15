@@ -33,6 +33,9 @@ class _Project:
         self.switch_works = switch_works
         self.switches = []
 
+    def GetTimelineCount(self):
+        return len(self.timelines)
+
     def GetCurrentTimeline(self):
         return self.current
 
@@ -70,7 +73,7 @@ class ProbeRestoresCurrentTimelineTest(unittest.TestCase):
                 return {"success": False, "error": "import refused"}
             proj.timelines.append(self.imported)
             proj.current = self.imported
-            return {"success": True, "id": "A roundtrip"}
+            return {"success": True, "id": "A roundtrip", "created_new": True}
 
         patches = [
             mock.patch.object(server, "_render_temp_path_ok", return_value=True),
@@ -96,7 +99,7 @@ class ProbeRestoresCurrentTimelineTest(unittest.TestCase):
         out = self._run(project)
 
         self.assertTrue(out["success"])
-        self.assertEqual(out["cleanup"], {"success": True})
+        self.assertEqual(out["cleanup"], {"success": True, "verified": True})
         self.assertNotIn(self.imported, project.timelines)
         self.assertIs(project.current, self.a)
         self.assertEqual(out["current_timeline"], {"restored": True})

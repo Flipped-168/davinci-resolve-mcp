@@ -2207,7 +2207,7 @@ class LauncherTemplateTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 imported.add(node.module.split(".")[0])
         # `resolve_bridge*` come from the installed runtime directory, not a package.
-        allowed = {"base64", "importlib", "os", "sys", "traceback",
+        allowed = {"base64", "importlib", "os", "sys", "threading", "traceback",
                    "DaVinciResolveScript", "resolve_bridge", "resolve_bridge_ops"}
         self.assertFalse(imported - allowed, f"launcher imports {imported - allowed}")
 
@@ -2648,6 +2648,9 @@ class ServerReachesTheBridgeTests(unittest.TestCase):
         import importlib
 
         module = importlib.import_module("src.server")
+        # A connection made here is a stand-in: the next test must not find it.
+        self.addCleanup(setattr, module, "resolve", module.resolve)
+        self.addCleanup(setattr, module, "_connected_build_seen", module._connected_build_seen)
         return module
 
     def test_a_missing_scripting_module_no_longer_blocks_the_bridge(self) -> None:

@@ -18,6 +18,7 @@
  */
 import { createRequire } from 'node:module';
 import boundedRead from '../vendor/bounded-read.js';
+import { drop, pickSequence, trimSource } from './interchange-common.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -51,9 +52,12 @@ const nodeName = (node) => {
   return childText(node?.Node?.Properties, 'Name');
 };
 
+/** A tick value, or NaN when the file has none: Number(null) is 0, which would read as a real position. */
+const ticksOf = (v) => (v == null || v === '' ? NaN : Number(v));
+
 /** ticks → whole frames at fps. */
 function ticksToFrames(ticks, fps) {
-  const t = Number(ticks);
+  const t = ticksOf(ticks);
   if (!Number.isFinite(t) || !fps) return null;
   return Math.round(t / (TICKS_PER_SECOND / fps));
 }
@@ -222,8 +226,8 @@ function clipEvent(clipNode, byId, track, fps, index) {
   // Speed from tick geometry: |source span| / |timeline span|. Reverse when in > out.
   let speed = 100;
   let reverse = false;
-  const srcSpan = Number(outPt) - Number(inPt);
-  const recSpan = Number(end) - Number(start);
+  const srcSpan = ticksOf(outPt) - ticksOf(inPt);
+  const recSpan = ticksOf(end) - ticksOf(start);
   if (Number.isFinite(srcSpan) && Number.isFinite(recSpan) && recSpan !== 0) {
     speed = +(Math.abs(srcSpan / recSpan) * 100).toFixed(2);
     reverse = srcSpan < 0;
@@ -276,7 +280,7 @@ function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
   for (const { trackKind, refs: trackRefs } of trackLists) {
     for (const tref of trackRefs) {
       const tEntry = byId.get(refId(tref));
-      if (!tEntry) continue;
+      if (!tEntry) { drop(dropped, { kind: 'track', track: trackKind, reason: 'the project refers to a track that is not in the file' }); continue; }
       laneCount[trackKind] += 1;
       const laneNum = laneCount[trackKind];
       const trackLabel = laneNum === 1 ? trackKind : `${trackKind}${laneNum}`;
@@ -294,9 +298,16 @@ function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
       for (const iref of itemRefs) {
         spend();
         const cEntry = byId.get(refId(iref));
-        if (!cEntry) continue;
+        if (!cEntry) {
+          drop(dropped, { kind: 'track item', track: trackLabel, reason: 'the project refers to a clip that is not in the file' });
+          continue;
+        }
         if (/ClipTrackItem$/.test(cEntry.tag)) {
           const ev = clipEvent(cEntry.node, byId, trackLabel, fps, idx++);
+          if (ev.recIn == null || ev.recOut == null) {
+            drop(dropped, { kind: 'clip', name: ev.source, track: trackLabel, reason: 'it has no position in the sequence' });
+            continue;
+          }
           const nested = ev.__nested;
           delete ev.__nested;
           const nestedKey = nested ? String(nested.node['@_ObjectUID'] ?? nested.node['@_ObjectID'] ?? '') : '';
@@ -323,6 +334,12 @@ function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
           const tti = asArray(cEntry.node.TransitionTrackItem)[0] || {};
           const type = childText(tti, 'DisplayName') || childText(tti, 'MatchName') || childText(cEntry.node, 'DisplayName') || null;
           transitions.push({ recIn: ticksToFrames(ti.start, fps), duration: dur || 0, type });
+        } else {
+          const ti = itemTiming(cEntry.node);
+          drop(dropped, {
+            kind: 'track item', name: cEntry.tag, track: trackLabel,
+            recIn: ticksToFrames(ti.start, fps), recOut: ticksToFrames(ti.end, fps), reason: 'not a clip or a transition',
+          });
         }
       }
       // Attach each transition to the INCOMING clip whose record-in falls
@@ -346,13 +363,58 @@ function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
           const outgoing = clipEvents.find((e) => e.recOut > tr.recIn - 1 && e.recOut <= end);
           if (outgoing) {
             clipEvents.push({ index: idx++, track: trackLabel, source: 'BL', srcIn: 0, srcOut: 0, recIn: outgoing.recOut, recOut: outgoing.recOut, speed: 100, reverse: false, transition: trans, fps });
+          } else {
+            drop(dropped, { kind: 'transition', name: trans.type, track: trackLabel, recIn: tr.recIn, recOut: end, reason: 'no clip starts or ends inside it' });
           }
         }
       }
       events.push(...clipEvents);
     }
   }
-  return expandNestedPlaceholders(events, byId, fps, depth, spend);
+  return expandNestedPlaceholders(events, byId, fps, depth, spend, dropped);
+}
+
+/**
+ * One cut of a nested sequence, as the clip `ev` that uses the sequence plays it: cut to the used
+ * window, at the two speeds combined, in the parent's frames. Null when the window misses it.
+ */
+function placeNested(e, ev, fps, dropped) {
+  const rate = fps / (e.fps || fps); // both are real time, so the true rates, not the timecode bases
+  const use = Math.abs(ev.speed) / 100;
+  const winStart = ev.srcIn ?? 0;
+  const winEnd = winStart + (ev.recOut - ev.recIn) * use;
+  const inner = { speed: e.speed, reverse: e.reverse, srcIn: e.srcIn * rate, srcOut: e.srcOut * rate };
+  const from = e.recIn * rate, to = e.recOut * rate;
+  const head = Math.max(0, winStart - from), tail = Math.max(0, to - winEnd);
+  if (to - tail <= from + head) return null;
+  const at = (frame) => (ev.reverse ? ev.recOut - (frame - winStart) / use : ev.recIn + (frame - winStart) / use);
+  const [recIn, recOut] = [at(from + head), at(to - tail)].sort((a, b) => a - b).map(Math.round);
+  if (recOut <= recIn) return null;
+  const out = { ...e, recIn, recOut, fps, speed: +(e.speed * use).toFixed(2), reverse: e.reverse !== ev.reverse, fromCompound: ev.source };
+  if (e.srcIn != null && e.srcOut != null) {
+    const src = trimSource(inner, head, tail);
+    out.srcIn = Math.round(src.srcIn);
+    out.srcOut = Math.round(src.srcOut);
+  }
+  if (e.srcInTicks != null && e.srcOutTicks != null && (head || tail)) {
+    const perFrame = TICKS_PER_SECOND / fps;
+    const src = trimSource({ ...inner, srcIn: e.srcInTicks, srcOut: e.srcOutTicks }, head * perFrame, tail * perFrame);
+    out.srcInTicks = Math.round(src.srcIn);
+    out.srcOutTicks = Math.round(src.srcOut);
+  }
+  if (e.transition) {
+    if (head || ev.reverse) {
+      drop(dropped, {
+        kind: 'transition', name: e.transition.type, track: ev.track, recIn, recOut,
+        reason: ev.reverse ? `inside ${ev.source}, which plays backwards` : `cut off by the part of ${ev.source} that is used`,
+      });
+      out.transition = null;
+    } else {
+      out.transition = { ...e.transition, duration: Math.round((e.transition.duration * rate) / use) };
+      if (e.transition.recStart != null) out.transition.recStart = Math.round(at(e.transition.recStart * rate));
+    }
+  }
+  return out;
 }
 
 /**
@@ -361,7 +423,7 @@ function walkSequence(seqEntry, byId, depth = 0, seen = new Set()) {
  * it, shifted up by the smallest offset at which none of the block's cuts
  * overlap what the parent (or an earlier block) already holds on those lanes.
  */
-function expandNestedPlaceholders(events, byId, fps, depth, spend) {
+function expandNestedPlaceholders(events, byId, fps, depth, spend, dropped) {
   const laneOf = (t) => parseInt(String(t).replace(/\D/g, '') || '1', 10);
   const label = (kind, n) => (n === 1 ? kind : `${kind}${n}`);
   // lane label → the taken spans, in order and not overlapping, so a lookup is a binary search:
@@ -395,17 +457,18 @@ function expandNestedPlaceholders(events, byId, fps, depth, spend) {
     if (!ph) { out.push({ ...ev, index: idx++ }); continue; }
     delete ev.__nestedExpand;
     const { nested, laneNum, trackKind, seenHere } = ph;
-    const inner = walkSequence(nested, byId, spend, depth + 1, seenHere).filter((e) => e.track.charAt(0) === trackKind && e.recIn != null && e.recOut != null);
-    const winStart = ev.srcIn ?? 0;
-    const winLen = (ev.recOut ?? 0) - (ev.recIn ?? 0);
+    // A freeze of a sequence, or one whose position is unknown, has no cuts to lay out: it stays one
+    // named compound.
+    if (ev.speed === 0 || ev.reverseOriginUnknown) { out.push({ ...ev, index: idx++, compound: ev.source }); continue; }
+    const lost = [];
+    const inner = walkSequence(nested, byId, spend, lost, depth + 1, seenHere).filter((e) => e.track.charAt(0) === trackKind);
+    for (const d of lost) if (!d.track || d.track.charAt(0) === trackKind) drop(dropped, { ...d, inSequence: d.inSequence || ev.source });
     const block = [];
     for (const e of inner) {
-      const a = e.recIn - winStart, b = e.recOut - winStart;
-      const a2 = Math.max(0, a), b2 = Math.min(winLen, b);
-      if (b2 <= a2) continue;
-      const k = ((e.speed ?? 100) / 100) * (e.reverse ? -1 : 1);
-      block.push({ ...e, recIn: ev.recIn + a2, recOut: ev.recIn + b2, srcIn: e.srcIn != null ? Math.round(e.srcIn + (a2 - a) * k) : e.srcIn, srcOut: e.srcOut != null ? Math.round(e.srcOut - (b - b2) * k) : e.srcOut, fromCompound: ev.source, __innerLane: laneOf(e.track) });
+      const placed = placeNested(e, ev, fps, dropped);
+      if (placed) block.push({ ...placed, __innerLane: laneOf(e.track) });
     }
+    if (ev.reverse) block.sort((a, b) => a.__innerLane - b.__innerLane || a.recIn - b.recIn);
     // First-fit: the smallest upward shift at which every cut of the block finds its lane free.
     let shift = 0;
     for (; shift < 64; shift += 1) {
@@ -461,7 +524,7 @@ function markerFromObject(node, fps) {
   };
 }
 
-function collectMarkers(seqEntry, byId, fps) {
+function collectMarkers(seqEntry, byId, fps, dropped) {
   const owner = asArray(seqEntry.node.MarkerOwner)[0];
   const container = owner ? byId.get(ref(owner, 'Markers') || '') : null;
   if (!container) return [];
@@ -472,6 +535,7 @@ function collectMarkers(seqEntry, byId, fps) {
     if (!mk || mk.tag !== 'Marker') continue;
     const m = markerFromObject(mk.node, fps);
     if (m && m.frame != null) markers.push(m);
+    else drop(dropped, { kind: 'marker', name: m?.name || '', reason: 'its position is missing or unreadable' });
   }
   return markers.sort((a, b) => a.frame - b.frame);
 }
@@ -484,7 +548,7 @@ function sequenceEntries(byId) {
 
 /**
  * Parse a .prproj into per-sequence structure.
- * @returns {{projectVersion:number|null, sequences:Array<{id,name,fps,eventCount,events,markers}>, mediaPaths:string[]}}
+ * @returns {{projectVersion:number|null, sequences:Array<{id,name,fps,eventCount,events,markers,dropped}>, mediaPaths:string[]}}
  */
 export function parsePrprojDoc(pathOrBuffer) {
   const xml = readPrprojXml(pathOrBuffer);
@@ -499,7 +563,8 @@ export function parsePrprojDoc(pathOrBuffer) {
       fps,
       eventCount: events.length,
       events,
-      markers: collectMarkers(entry, byId, fps),
+      markers: collectMarkers(entry, byId, fps, dropped),
+      dropped,
     };
   });
   const mediaPaths = [...new Set(collectMediaPaths(byId))].sort();
@@ -517,12 +582,9 @@ function collectMediaPaths(byId) {
   return paths;
 }
 
-/** FLAT normalized-event list across every sequence (mirrors parseEDL/parseOTIO output). */
-export function parsePrproj(pathOrBuffer) {
-  const { sequences } = parsePrprojDoc(pathOrBuffer);
-  const events = [];
-  for (const s of sequences) for (const e of s.events) events.push(e);
-  return events;
+/** One sequence's normalized events (mirrors parseEDL/parseOTIO output); `pick` chooses when several hold any. */
+export function parsePrproj(pathOrBuffer, pick = {}) {
+  return pickSequence(parsePrprojDoc(pathOrBuffer).sequences, pick)?.events ?? [];
 }
 
 /** Enumerate sequences for the picker. */

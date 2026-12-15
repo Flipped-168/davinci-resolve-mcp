@@ -325,7 +325,6 @@ class PanelTest(_Base):
                 ("GET", "/api/boot", None),
                 ("GET", "/api/projects/all", None),
                 ("GET", "/api/resolve/media", None),
-                ("GET", "/api/caps", None),
                 ("POST", "/api/resolve/open_clip", {"clip_id": "c"}),
                 ("POST", "/api/timeline_versions/action", {"action": "archive"}),
                 ("POST", "/api/resolve_ai/run", {"op": "transcribe_audio"}),
@@ -338,8 +337,10 @@ class PanelTest(_Base):
                     self.assertIn("timeline.export", payload["error"])
                     self.assertEqual(payload["code"], "RESOLVE_BUSY")
             # Control: a route that needs no Resolve is not held up by it.
-            status, _, payload = panel.request("GET", "/api/setup/defaults", headers=auth)
-            self.assertEqual((status, payload["success"]), (200, True))
+            for path in ("/api/setup/defaults", "/api/caps", "/api/resolve_ai/governance"):
+                with self.subTest(path=path):
+                    status, _, payload = panel.request("GET", path, headers=auth)
+                    self.assertEqual((status, payload["success"]), (200, True))
 
 
 class CommandLineTest(_Base):
@@ -382,7 +383,6 @@ class PageLockLimitTest(_Base):
         self.assertEqual(self.refused(), "entered")  # Control: free again.
         self.assertEqual(page_lock._depth, 0)
 
-    @unittest.skipUnless(page_lock._HAS_FCNTL, "the page lock spans processes only where fcntl exists")
     def test_another_process_holding_the_page_is_a_bounded_wait(self):
         code = textwrap.dedent(f"""
             import sys, time
@@ -438,8 +438,13 @@ THREAD_SITES = {
     "src/utils/media_analysis_jobs.py:start_batch_job_runner": "ffmpeg and transcription on files, no Resolve",
     "src/utils/media_analysis.py:execute_plan": "ffmpeg and transcription on files, no Resolve",
     "src/utils/analysis_caps.py:run_with_timeout": "analysis on files, no Resolve",
+    "src/utils/running_servers.py:start": "reads the process table, no Resolve",
     "src/utils/update_check.py:start_background_update_check": "asks GitHub, no Resolve",
     "src/utils/resolve_bridge.py:start": "runs inside Resolve itself",
+    "src/utils/resolve_isolated.py:ready": "reads one line from the child process; the caller holds the gate and waits",
+    "src/utils/resolve_isolated_child.py:start": "the child serves calls whose sender holds the gate",
+    "src/utils/resolve_isolated_child.py:main": "waits for the server to go, no Resolve",
+    "src/utils/resolve_observer.py:_ask_disk": "stats a disk that may never answer, no Resolve",
     "src/analysis_dashboard.py:_probe_paths_exist": "stats files, no Resolve",
     "src/analysis_dashboard.py:main": "reads the project through the gated panel functions",
 }

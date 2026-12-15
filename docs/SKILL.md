@@ -62,14 +62,31 @@ Existing tool call sites work unchanged. Two things to know when diagnosing it:
   detect Resolve exiting (`os.getppid()` does not change there), so it outlived
   Resolve holding the port and answering with a dead handle — and the
   `bridge_timeout` message blamed a modal dialog. On any build, the way out is
-  the `shutdown` operation (`BridgeClient.bridge_shutdown()`); killing the
+  the `shutdown` operation (`resolve_bridge_client.connect(require_enabled=False)
+  .bridge_shutdown()`), which is answered even while a call is stuck; killing the
   process is the fallback, not the first move.
+- **`OUTCOME_UNKNOWN` means: look before you repeat.** Over the bridge a read may
+  take 30 seconds, a change 5 minutes, and speech or image analysis, project
+  archives and blocking renders an hour. When a change has no answer by then, or
+  the bridge went away before answering, it may still have been made: read the
+  project first. `bridge_busy`, `bridge_stopping` and `client_gone` are the
+  opposite: that call did not run. A dropped connection alone is harmless; the
+  same request is sent again under the same id and runs once.
+  This holds on the direct connection too when it has a process of its own (below).
+- **`incomplete_reply`**: one answer carries at most 8192 items. A read that needs
+  more is refused rather than cut short, so no edit is planned on part of a track.
+- `bridge_health()` answers while Resolve is working: `busy` and `running` name the
+  call and how long it has been going on.
 - The **control panel connects over the bridge too** (fixed in v2.70.2). It runs
   as a separate process with its own connector, so a panel that reports "Resolve
   unavailable" while tool calls work is a panel-side bug, not a broken bridge.
 - The in-Resolve runtime is a **copy taken at install time**. After changing the
   repository, re-run the installer and then ask the running bridge to reload —
   it re-imports from disk in place, so Resolve does not need restarting.
+  `bridge_reload()` fails with `reload_failed` when the new files did not load and
+  the old version is still serving; on success `runtime_changed` and
+  `matches_this_server` say whether anything is new and whether it is this
+  server's version.
 
 The bridge is a documented in-app path rather than a licence circumvention, but
 Blackmagic could close it; treat it as a supported-until-it-is-not tier.
@@ -224,6 +241,14 @@ tool — did it happen, was it verified, what changed:
   success and the readback disagrees. **`unverified` means no evidence was
   reported, not that the operation was checked and found clean** — if you need
   certainty there, go and read the state back.
+- **The payload says the same.** After a write, `verified: true` means the new value
+  was read back from Resolve. `verified: null` means Resolve accepted it and the result
+  could not be checked; `unverified` gives the reason (Resolve has no call that reads a
+  CDL, a copied grade or the render settings back, for example). Say so to the user, and
+  render or look where it matters. A write Resolve accepted without doing it is
+  `success: false` with `WRITE_NOT_APPLIED` and the `requested` and `observed` values:
+  do not repeat the same call, find out why. With several values in one call, `partial:
+  true` and `not_applied` (or `not_moved`, `missing_clip_ids`) name what did not land.
 - **`changes`** — the semantic delta, present only when the action declared or
   reported one. **Absent means "not reported", never "nothing changed"**, so do
   not read a missing `changes` as a no-op.
@@ -234,7 +259,14 @@ tool — did it happen, was it verified, what changed:
   `restored_current`, or `restore_failed: true` if the caller's timeline could
   not be made current again.
 
-A failed call (an `{"error": {...}}` body) also comes back with MCP
+**Your screen comes back, or the answer says so.** A call that has to switch the
+page, the playhead or the current timeline puts them back when it ends, also when
+a check stops it early. Where you moved one of them yourself in the meantime, it
+stays where you put it. `not_restored` (a list of sentences; `warnings` beside an
+image) is present only when something is not back where it was: pass it on.
+
+A failed call (an `{"error": {...}}` body, or a granular tool's sentence that
+starts with "Error" or "Failed to") also comes back with MCP
 `isError: true`, so hooks and retry policies that follow the spec see the
 failure without parsing the body.
 
@@ -253,8 +285,9 @@ cannot redirect your write. An unknown id, an ambiguous name or an id/name
 pair that disagree is refused before anything runs. Exceptions, where these
 keys keep their own meaning: `timeline.set_current` (selects by
 `timeline_id`) and the imports (`timeline_name` names the new timeline).
-`media_pool(action="append_to_timeline")` takes a pin too; the rest of
-`media_pool` does not (`create_timeline*` reads `timeline_name` as the new
+`media_pool(action="append_to_timeline")` and `project_settings`
+`insert_audio`, `apply_fairlight_preset` and `generate_speech` take a pin too;
+the rest of `media_pool` does not (`create_timeline*` reads `timeline_name` as the new
 timeline's name).
 
 **A pin is checked again before every write to the current timeline** (#382).
@@ -275,7 +308,9 @@ For concurrent agents, pin every call and give each agent its own timeline.
 Calls into Resolve are serialised machine-wide. Every tool body, including
 `media_analysis`, every `background` job and every resource read holds one gate
 that is shared by this server's threads, any other server instance, the control
-panel and the command line. A second call waits its turn, in
+panel and the command line, whatever temp folder each was started with: the lock is
+in `~/.davinci-resolve-mcp/run` (`DAVINCI_RESOLVE_MCP_STATE_DIR` moves the folder it is
+in; give every server the same one). A second call waits its turn, in
 arrival order. If the calls in front, in this server or another process, take
 longer than `RESOLVE_MCP_GATE_TIMEOUT` seconds (default 30), the waiting call
 returns `RESOLVE_BUSY` and has not run. `state` names the call in front
@@ -308,6 +343,16 @@ Omit `confirm_token` to get the preview. Passing the key at all means "confirm":
 an empty string, null, false, 0 or any value that is not the issued token is
 refused with `CONFIRM_TOKEN_INVALID` and nothing is changed.
 
+The token covers what the preview resolved to, listed under `bound_targets`: each
+timeline item, clip or bin by its unique id (with an item's track, start and
+duration, a clip's file path and a bin's contents) and each file by its contents.
+The confirming call looks everything up again; if a position, the Media Pool
+selection or a path now means something else, it is refused with
+`CONFIRM_TOKEN_STATE_CHANGED`, `state.changes` says what differs and nothing is
+changed. Moving the playhead or renaming a clip does not matter. When the id of a
+target, the timeline or the project cannot be read there is no token to give:
+`TARGET_ID_UNREADABLE`.
+
 A confirm token is bound to the project that was open when it was issued. Spent
 after a project switch, or while the open project cannot be read, it is refused
 with `PROJECT_CHANGED`; a timeline-bound token is likewise refused with
@@ -323,7 +368,11 @@ the client in their actor (`network-http:<pid>:<client-id>`), and a
 `RESOLVE_BUSY` reply names the client holding Resolve. Call
 `resolve_control(action="connected_clients")` to see which clients are
 connected and which one you are; check it before a destructive edit on a shared
-server, and pin the timeline on every call.
+server, and pin the timeline on every call. Its `servers` lists every server and
+control panel running on this machine with its version, and `warnings` names those
+of an older version. An older version keeps its lock in its temp folder, so if that
+is not the usual one, it can drive Resolve at the same moment as a newer server.
+Tell the user to restart the program that started it.
 
 **Lock the timeline you are editing on a shared server.**
 `timeline(action="lock", params={"timeline_id": ...})` claims it for your
@@ -335,8 +384,11 @@ timelines are unaffected. `unlock` (or `unlock` with `all=true`) releases it,
 and `list_locks` shows who holds what. A lock lapses when its holder
 disconnects or makes no request for `RESOLVE_MCP_TIMELINE_LOCK_IDLE` seconds
 (default 1800), and when the server restarts. Another client cannot release
-yours. Locks live in one server process. They do not stop the Resolve UI,
-another server process, the control panel or the batch CLI. On
+yours. Clients of every other server of this user on this machine are refused too
+(`server_pid` names the server the lock is held through); they see a disconnect
+at the latest when the idle limit runs out. `seen_by_other_servers: false` on a new
+lock means they could not be told. A lock does not stop the Resolve UI, a server of
+an older version, the control panel or the batch CLI. On
 `TIMELINE_LOCKED`, work on a duplicate or another timeline; do not retry the
 write in a loop.
 
@@ -345,6 +397,11 @@ level because `status`, `operation`, `warnings`, `result` and `changes` are all
 already domain keys on this server (a background job's `status` is `"done"`, a
 confirm gate's is `"confirmation_required"`). The payload is passed through
 untouched; read domain values where you always read them.
+
+`_operation.status` follows the readback: `failed` when it contradicts the call or
+finds the change missing, `partial` when the tool could confirm only some of it
+(a bare `verified: false`). A result nobody could read back keeps its status and
+has `verification.status: "unverified"`, which is not a pass.
 
 Change the shape with `setup(action="set_defaults", params={"result_envelope": "pure" | "legacy" | "dual"})`,
 per call with `params={"envelope": "pure"}`, or per process with
@@ -423,6 +480,11 @@ Example trace shape returned by `resolve_control(action="get_execution_trace")`:
   defaults rather than a finding; `snapshot_available: null` means rollback
   availability was not determined, never that there is none; and
   `pre_state_available` separates "no project open" from "state never read".
+  `confirmation_required` says whether the server asks for a confirm token
+  before this call. It does not follow from the risk: `timeline.move_clips` is
+  high and runs at once. `media_pool.apply_clip_data` and
+  `media_pool_item.set_clip_property` also ask when the clip is in use, which
+  is not known beforehand.
   For an actual preview, use the action's own `dry_run` where it has one.
   `dry_run` and `dryRun` mean the same thing; send one of them, as true or
   false (`"true"`/`"false"`/`1`/`0` are read the same way). Both spellings
@@ -492,8 +554,8 @@ This skill document covers the **compound server** (the default). Each compound
 tool accepts an `action` string and an optional `params` object.
 
 **Granular writes are enforced, not archived.** Every destructive-hinted granular
-tool (deletes, clears, resets, replaces, sets, loads — 142 of the 390) runs
-through `granular_destructive_op`: while `destructive.safe_mode` is on, a
+tool (deletes, clears, resets, replaces, sets, loads) and every twin of a
+compound action rated MEDIUM (166 of the 390) runs through `granular_destructive_op`: while `destructive.safe_mode` is on, a
 HIGH-risk call is refused unless that call passes `allow_risky_operation: true`
 (a parameter the hook adds to each hooked tool's schema), and every call writes
 a row to the security audit log. Risk is read from the verb — `delete`/`remove`/
@@ -506,10 +568,23 @@ timeline into an Archive bin first, as the compound hook does: a granular write
 has no recovery version, and a refused-or-audited call is the whole of its
 safety. Use the compound server when you want the archive.
 
+**Granular answers say what was read back.** The same `verified` / `unverified` /
+`WRITE_NOT_APPLIED` rules as for the compound server (see the operation envelope
+above), with `error` as plain text. A granular tool that replies with a sentence says
+"It could not be checked: ..." after a success nobody could confirm, and starts with
+"Error" when Resolve accepted the call and nothing changed. Tools that create, import
+or export something answer with the new object's name or id, or are judged by the file.
+
 A granular tool is never a way round a gate its compound twin is behind: one
 whose action the compound server rates HIGH or CRITICAL carries the hook at that
 rating (`graph_apply_grade_from_drx`, `ti_update_sidecar`,
-`timeline_convert_to_stereo`, ...). Granular writes that land on a timeline also
+`timeline_convert_to_stereo`, ...). Where the compound action asks for
+confirmation first, the granular tool does too: it answers
+`confirmation_required` with a `confirm_token`, and runs when called again with
+that token (deleting tracks, Media Pool clips, bins or timelines, replacing a clip,
+applying a DRX, resetting grades, motion blur removal, speech generation, ...).
+A name that fits more than one clip, bin or timeline is refused with the ids or
+paths to choose from. Granular writes that land on a timeline also
 meet another client's timeline lock, including `delete_timelines_by_id` (checked
 against the ids it names) and the native 21.1 timeline writers. The granular
 tools are served only by `src/server.py --full`, which installs the safety layer;
@@ -529,6 +604,25 @@ navigation and LOW/MEDIUM writes run as before. `media_analysis` is covered too.
 `cleanup_artifacts` is MEDIUM when it deletes frames only, and HIGH with
 `frames_only: false`, which deletes the whole analysis root, brain database and
 human corrections included.
+
+**Changes are written down before they start.** Both servers keep a journal of
+every change: the call, the project and timeline ids where the server had read
+them, a hash of the parameters (never their values) and how it ended. It lives in
+`~/.davinci-resolve-mcp/change-journal`, readable by the user only. When a server
+is killed in the middle of a change, `resolve_control(action="runtime_mode")`
+lists it under `changes.unfinished`, and `scripts/doctor.py` does too. Such a
+change may have been made, fully or in part: look at the timeline before you
+repeat it. A repeat runs, with a line in `warnings` that says so.
+
+**A call that keeps crashing Resolve is refused.** On macOS the server matches
+Resolve's crash reports with the change that was running. After two crashes in
+the same call on the same Resolve build, that call answers `CRASHED_BEFORE` and
+does not run. Do the step another way, or tell the user. Only when the user wants
+it all the same: save the project, then pass `allow_risky_operation: true`. A
+granular tool without that parameter needs the server started with
+`RESOLVE_MCP_ALLOW_CRASHING_CALLS=granular.<tool>` (comma-separated). Crashes
+during reads are counted under `crashes` but block nothing. Nothing is sent
+anywhere.
 
 ### The advanced server (`davinci-resolve-advanced-mcp`)
 
@@ -584,9 +678,16 @@ Operating rules an agent must know:
   timeline, clip or folder has; a name that fits several is refused, and
   `set_speed_ramp` needs `itemId` or `timeline`. When `list_video_items` says
   `trackOrderKnown:false`, select by `itemId`. Fairlight
-  `restore` reads only a `.blob` that `backup` wrote. Resolve caches open
-  projects in memory: relaunch Resolve after patching or the patch will not be
-  visible.
+  `restore` reads only a `.blob` that `backup` wrote, for the timeline it came
+  from, and its template actions need `timeline` when several timelines have a
+  mixer. Resolve caches open projects in memory: relaunch Resolve after patching
+  or the patch will not be visible.
+- **Project files** (`drp`, `drt`): select a clip by `clipDbId` and, in a project
+  with several timelines, the timeline by `timelineUuid`; a name that fits two is
+  refused, and so is a key the action does not know. `inject_grades` writes the
+  grade version the clip is showing. Each `drp` edit is read back and nothing is
+  written when anything but the named clips changed. A file holding data these
+  tools cannot read in full is refused rather than rewritten.
 - **Live subtitle effects**: use `timeline_ai.set_subtitle_preset` with Resolve
   open. `timeline_ai.list_title_presets` discovers installed title/subtitle names
   and full IDs. `preset` accepts a bundled or installed subtitle preset; omit it
@@ -637,6 +738,16 @@ Operating rules an agent must know:
   filesystem traversal, preserves MOV/MP4 filtering and proxy exclusions, and
   does not follow nested directory symlinks. Explicit `media` lists bypass
   directory indexing.
+- **Conform matches names exactly.** Numbers, letters and words in a file name
+  are never dropped to make a match, and two files of one name in different
+  folders are ambiguous. Near names come back in `warnings.nearMatches` as
+  suggestions: show them to the user, never relink on one by yourself.
+- **Conform QC verdicts belong to the files they were made from.** `qc` measures
+  a cut again when either file or any setting changed (`stale` counts those). A
+  repair counts as fixed only after a re-check.
+- **Grade matchers** (`drx` `shot_match`, `skin_match`, `level_clips`, ...) list
+  frames with nothing to measure in `skipped`, never swap in another clip for a
+  `heroId` they cannot use, and leave clips marked in `intentTags` alone.
 - **Guards are load-bearing.** Advanced tools refuse rather than fabricate
   (silent-lie guards): a thrown "refused" error usually means wrong input space,
   log-encoded frames, or missing media — read the message before retrying.
@@ -718,7 +829,8 @@ clears it in one click; headless nothing can.
 project = pm.GetCurrentProject()
 if project is not None and project.GetName() != "Untitled Project":
     pm.SaveProject()      # safe: it has a location
-# else: nothing to save, and headless this call blocks forever
+# else: it cannot be saved, and headless this call blocks forever. If it is not
+# empty, do not close or switch away from it: have it saved by hand first.
 ```
 
 `src/utils/project_cleanup.py:save_project_if_safe(pm)` does exactly this — use
@@ -729,8 +841,30 @@ dead session.
 Rules:
 
 - **Check the mode before any project switch.** `resolve_control(action="runtime_mode")`
-  → `{running, headless, instances, database_attached, guidance}`. It needs no
-  connection.
+  → `{running, headless, instances, scripting_connected, database_attached, guidance}`.
+  It needs no connection; without one `database_attached` is `null` (not known).
+- **When Resolve does not answer, look from outside.** `resolve_control(action="observe")`
+  makes no Resolve call and takes no turn, so it answers while a call is parked or a
+  dialog is open. It reports the process, what Resolve last wrote to its own log and how
+  long ago, a save or database transaction with no end, the last failed render (file and
+  timecode when the log names them), how long ago the last render started by this server
+  wrote output, free space or a missing volume at `target`, backup settings, library type,
+  and which of Resolve's ports other computers may reach. Each fact has `age_seconds` and
+  `source`; `status: "unknown"` means it could not be read, never "no". Do not conclude
+  "idle" from a quiet log: an idle, a blocked and a hung Resolve look the same there. It
+  cannot see dialogs; ask the user to look at Resolve's window. `RESOLVE_BUSY` and
+  `SCRIPTING_UNAVAILABLE` errors carry the same evidence in one line, as
+  `state.resolve_evidence`. The log format was seen on Studio 19.1.3.7 on macOS only.
+- **A call that never returns can be ended, if the operator turned that on.** With
+  `RESOLVE_MCP_ISOLATED_CONNECTION=1` in the server's environment the Resolve connection
+  lives in a child process (off by default). A read without an answer after 30 seconds
+  fails with `bridge_timeout`, a change after 5 minutes (an hour for speech and image
+  analysis, archives and blocking renders) with `OUTCOME_UNKNOWN`. Both say what could be
+  seen from outside; `OUTCOME_UNKNOWN` also names the call in `state.stuck`. The stuck
+  process is ended and the next call starts another. Ending it does not stop what Resolve
+  itself is doing, and a Resolve that is hung stays hung: use `observe`, whose
+  `connection.last_stuck` names the call. Objects from before are refused with
+  `stale_handle`. No change is sent twice, so read the project before repeating one.
 - **`database_attached: false` means the instance is WEDGED — stop and restart it.**
   Resolve can come up with no project database attached. It accepts connections
   and answers product, version, page and current-project queries normally, so
@@ -753,7 +887,10 @@ Rules:
 - Teardown is `resolve_control(action="quit")`. It saves the open project, quits
   and waits for the process to go. It refuses when the save fails, a render is
   running, or a never-saved `Untitled Project` holds anything, so give the project
-  a name (`project_manager create`) before building in it.
+  a name (`project_manager create`) before building in it. When nothing in that
+  project is worth keeping, `quit(discard_untitled=true)` leaves it behind: it
+  previews what is lost, needs the returned `confirm_token`, and refuses any
+  project that has a name or was saved.
 
 The one thing headless genuinely cannot do is anything that needs a *visible
 panel* — `ExportStills` being the known case, and it fails in a panel-closed GUI
@@ -991,8 +1128,10 @@ Key actions:
 - `check_version_support(symbol?, resolve_version?)` — is one named symbol on
   this build? Without `symbol`, the same missing-surface list `get_version`
   carries. No connection needed when `resolve_version` is passed
-- `api_truth(query?)` — look up behaviorally-verified facts about quirky/unreliable
-  Resolve API behavior (no connection needed); filter by substring
+- `api_truth(query?, limit?)` — look up behaviorally-verified facts about
+  quirky/unreliable Resolve API behavior (no connection needed); filter by
+  substring. Returns the first 10 facts; when `truncated` is true, `more_symbols`
+  names the rest, so query for one of those or pass a higher `limit`
 - `verification_stats` — readback-verification tally (verified/contradicted/
   unverified) since server start (no connection needed)
 - `report_issue(kind, title, summary, …)` — when the user says "send this as a
@@ -1022,7 +1161,8 @@ Key actions:
   the switch. `import_...` does not activate the imported preset — follow with
   `load_user_preferences_preset`
 - `quit` — saves the open project, terminates Resolve and waits until it has gone
-  (destructive; confirm with user first). `RESOLVE_STILL_RUNNING` usually means
+  (destructive; confirm with user first). `discard_untitled=true` drops a
+  never-saved `Untitled Project` instead, after a confirm_token. `RESOLVE_STILL_RUNNING` usually means
   Resolve shows a dialog: the user has to answer it, nothing is killed
 - `restore_state` — refuses when another project is open than the one the state was
   saved in, and returns `success: false` when any part did not come back
@@ -1078,7 +1218,9 @@ at 200,000 rows and then returns `rowCountIsMinimum: true`.
 `measure_loudness`, `mix_plan` / `mix_plan_capabilities` (dialogue-anchored rough mix
 with dialogue-following ducking, rendered and re-measured), and `assess_grade` /
 `grade_loop` / `grade_loop_capabilities` (numeric grade-damage QC and the retry ladder
-that backs a look off until it stops damaging the picture). See
+that backs a look off until it stops damaging the picture). A file tagged as HDR or log
+under a display-referred `working_space` gives `measurement_reliable: false` and is never
+`acceptable`. See
 `docs/kernels/audio-fairlight-kernel.md` and `docs/kernels/color-grade-kernel.md`.
 
 **`layout_presets`** — Save, load, export, import, delete UI layout presets.
@@ -1139,7 +1281,8 @@ lifecycle, settings, database, preset, and archive boundary helpers:
 
 - `project_capabilities`
 - `probe_project_lifecycle`
-- `probe_project_settings(keys?, try_write?, dry_run?)`
+- `probe_project_settings(keys?, try_write?, dry_run?)` — `try_write=true` sets each
+  setting and puts it back, so it counts as a write
 - `safe_project_create(name, media_location_path?, dry_run?)`
 - `safe_project_export(name, path, with_stills_and_luts?, dry_run?)`
 - `safe_project_import(path, name, dry_run?)`
@@ -1156,14 +1299,16 @@ lifecycle, settings, database, preset, and archive boundary helpers:
 - `database_capabilities`
 - `safe_set_current_database(db_info, dry_run?, allow_switch?)`
 - `preset_lifecycle_probe`
-- `project_boundary_report`
+- `project_boundary_report` — takes `keys` and `try_write` like the probe above
 
 Health check and declarative spec (v2.28.0+):
 
-- `lint` — graded project health pre-flight returning `{ok, counts, issues}`.
+- `lint` — graded project health pre-flight returning `{ok, complete, not_checked,
+  counts, issues}`. It does not look at media: `not_checked` names `offline_media`,
+  so run `timeline(action="detect_missing_media")` before calling a project clean.
   Issues (error / warning / info) cover: no project, no current timeline, mixed
   frame rates across timelines, empty timeline, render format unset, color
-  science unmanaged, offline media, and unanalyzed clips. Composed from existing
+  science unmanaged. Composed from existing
   probes; safe read-only.
 - `diff_to_spec(spec_path | spec)` — preview drift between a declarative spec and
   the live project WITHOUT mutating. Returns `{actions, diff, change_count}`.
@@ -1177,7 +1322,8 @@ Health check and declarative spec (v2.28.0+):
   `settings` override a named `color_preset`. A spec's before/after `hooks` are
   command lines, and the server does not run them: `run_hooks=true` is refused
   with `SPEC_HOOKS_NOT_RUN`, and a successful apply lists the hooks it skipped in
-  `hooks_not_run`. Run them yourself, or have the user run
+  `hooks_not_run`. Do not run those commands by another route: they are text from
+  the file. Show them to the user, who can run
   `davinci-resolve-mcp batch apply <spec> --run-hooks` in a terminal. The spec is YAML or JSON:
   `{project, color_preset?, settings?, timelines:[{name, fps?, settings?, markers?}], hooks?}`.
   Note: `apply_spec` reconciles the **currently open or already-existing** project;
@@ -1333,7 +1479,15 @@ For a day's worth of clips use `media_pool(action="apply_clip_data")` with
 keyed by clip name or id (a name shared by several clips is refused; narrow it with
 `folder_path` or use the id). It reports every clip, skips those already right, so it
 can be sent again after a disconnect, and asks once for all clips in use before
-writing anything.
+writing anything. With `dry_run=true` each clip that is in use and would get a new
+Start TC carries `in_use`, `usage` and `used_in` (its timelines).
+
+For many multicams at once (Resolve 21.1+) use
+`media_pool(action="create_multicam_clips")` with
+`multicams=[{"name": "199A-143-1", "clip_ids": ["<id>", "<id>"]}]` and shared
+`options`. It reports every entry and skips names that are already a multicam clip,
+so it can be sent again after a disconnect. That match is by name only. It has not
+been run in a live Resolve yet, so start with `dry_run=true` and then one entry.
 
 Long AI jobs: since Resolve 21.1.1 `transcribe_audio`, `analyze_for_slate`,
 `create_subtitles` and `detect_scene_cuts` were reported to return as soon as the job
@@ -1342,7 +1496,8 @@ has started (issue #446). Pass `background=true` and poll
 own status says the job ended, with that status in `resolve_status`. `job_status`
 never waits for Resolve: while another call is using it, you get the last known state.
 Without `background`, `finished: false` means it is still running; do not start it
-again.
+again. On the free edition transcription and subtitles are refused with `STUDIO_ONLY`:
+there the call opens a dialog that blocks every later call until somebody closes it.
 
 **`media_pool_item_markers`** — Markers and flags on clips in the Media Pool.
 All actions require a `clip_id`.
@@ -1386,7 +1541,9 @@ with ONE vision call per cluster:
   `commit_entities(entities=[{entity_index, kind, label, description,
   confidence, merge_with?}], vision_token)` — conservative labels only
   (describe what's visible; never guess names). `merge_with` collapses
-  clusters that show the same entity. Only entities from the latest
+  clusters that show the same entity, and a later detection keeps them together. `vision_token`
+  is required and belongs to that one detection. A label a person gave is never replaced or
+  merged away; `author` is stored as a name and does not make a commit a person's. Only entities from the latest
   `detect_entities` payload can be committed; other entries come back under
   `skipped`.
 - `list_entities` returns labeled entities with per-clip/shot appearances;
@@ -1412,7 +1569,8 @@ no editorial suggestions): `same_setup_as` / `alt_take_of` (symmetric) and
   confirm|reject, relationship_type?, confidence?}], vision_token)`.
   Confirm only what the frames show; reject lookalikes. Overriding the
   suggested type is allowed. Committed rows supersede prior machine rows
-  for the same pair.
+  for the same pair; a pair a person has linked is skipped. `vision_token` is required
+  and belongs to that one detection.
 - `list_shot_relationships(clip_id?, shot_uuid?, relationship_type?)` —
   current rows with clip/shot context on both ends. The shot page's
   Relationships group fills from these rows, and `plan_swap` prefers
@@ -1489,7 +1647,9 @@ Editorial / Cuttability / description / confidence):
   `confirm_token`; re-call with the token to get the deferred payload, read
   its `frame_paths`, and commit via
   `commit_shot_vision(clip_id, shots=[{shot_index, ...groups...}],
-  vision_token)`. Deep fields land as `vision_deep_v1` provenance rows;
+  vision_token)`. `vision_token` is required, and only the shots in that payload can be
+  committed; shots left out are named in `shots_not_answered`. If the clip was analyzed
+  again and its shots changed, the commit is refused. Deep fields land as `vision_deep_v1` provenance rows;
   human corrections always survive. Shots with no sampled frames on disk get
   1–2 frames re-extracted via ffmpeg (read-only on source media).
 `vision_pending_sweep(expire?, max_age_days?, reoffer?)` lists clips stuck
@@ -1589,8 +1749,14 @@ marker inherits its description from `shot_descriptions[shot_index]`; missing
 entries fall back to an in-range `analysis_keyframe` and finally to a
 clip-summary-tagged fallback — never to a neighbour shot's description. Pass the
 payload's `vision_token`: a wrong token, or one from an older analysis of the clip,
-is refused (`VISION_TOKEN_MISMATCH`). Omitting it while the clip waits for vision
-warns now and will be refused from the next release unless `force=true`. A commit
+is refused (`VISION_TOKEN_MISMATCH`), and so is a commit without one
+(`VISION_TOKEN_REQUIRED`) unless `force=true`. Every analysis run issues a new token.
+An answer that reports a failure or describes nothing is refused and the clip keeps
+waiting. `dry_run=true` previews the merged report and the metadata it would write; it
+stores nothing and the token stays good. `publish_metadata`, `dry_run`, `fields`,
+`merge_policy` and `overwrite` given to the analyze call still hold at commit unless the
+commit gives its own. Metadata is not written to a clip that was relinked since
+(`CLIP_RELINKED`) or whose metadata cannot be read (`METADATA_UNREADABLE`). A commit
 leaves a `vision_receipt`; replaying the same token with the same visual returns
 it (`replayed: true`) without writing or publishing again, and the same token with
 a different visual is refused (`VISION_TOKEN_CONSUMED`). If the brain-DB write
@@ -1652,13 +1818,23 @@ Every loop is plan → confirm → execute. plan_* actions are dry-run by
 construction: they query the DB-canonical analysis store and return a
 per-decision rationale plus a stored `plan_id` (plans persist under
 `memory/edit_plans/` with a content fingerprint, which proves the plan file
-was not altered; it does not detect a project changed since planning).
+was not altered). A tighten, silence-ripple or swap plan also records the
+timeline it was made on: its id and every item's track, record frames, media
+and source in/out. If any of that changed, the execute call answers
+`PLAN_STALE`, lists what changed, and changes nothing: plan again. A rename is
+not a change. A plan saved before plans recorded this answers `PLAN_UNBOUND`
+unless you pass `allow_stale=true`.
 execute_* actions require a `confirm_token` and return before/after duration
 and clip-count readback plus `brain_edits` rationale rows. execute_selects,
 execute_tighten and execute_silence_ripple build a NEW timeline and archive
-nothing; execute_swap edits the plan's timeline in place and archives the
-timeline that is current at confirm time, so make the plan's timeline current
-first.
+nothing; execute_swap edits the plan's timeline in place, archives that
+timeline whichever one is open, and makes yours current again afterwards.
+
+Actions that take `timeline_name` also take `timeline_id`, which is safer: Resolve lets
+several timelines share a name. A plan or `picture_lock` given such a name answers
+`TIMELINE_NAME_AMBIGUOUS` and lists the ids. An audit reads the first one and says so in
+`warnings`. `timeline.set_current` and `create_timeline*` with `if_exists="reuse"` refuse
+too, and `apply_spec` stops.
 
 - `plan_selects(min_select_potential?, max_duration_seconds?, max_shots?,
   timeline_name?, analysis_root?)` — ranks shots by deep-tier
@@ -1668,22 +1844,37 @@ first.
   the rationale says `(human correction)` and the shot lists `human_corrected`.
   `execute_selects(plan_id)` creates a NEW selects timeline from the plan's
   per-shot source ranges — additive; nothing existing is touched.
-- `plan_tighten(timeline_name?, target_ratio?, min_pause_seconds?,
-  handle_seconds?, include_audio?)` — dead-air lifts from transcript-gap
+- `plan_tighten(timeline_name?, track_index?, target_ratio?, min_pause_seconds?,
+  handle_seconds?, include_audio?, leave_out_tracks?, cut_through_tracks?,
+  allow_omissions?)` — dead-air lifts from transcript-gap
   evidence for each timeline item (items without transcripts are reported in
   `skipped`, never silently trimmed). `execute_tighten(plan_id)` assembles a
   tightened VARIANT timeline from the plan's keep ranges — true partial
-  trims; the original timeline is never mutated. v2.52.0+: kept ranges mirror
-  onto each item's linked audio track(s) so the variant is audible (a
-  speech-driven cut was previously silent — #67); pass
-  `include_audio=false` for a video-only assembly, and the
-  `execute_tighten` readback carries an `audio_accounting` block.
-- `plan_silence_ripple(timeline_name?, track_index?, threshold_db?,
-  min_strip_frames?, pre_head_frames?, post_tail_frames?, include_audio?)` —
+  trims; the original timeline is never mutated. Every item on every track is
+  carried, sound from its own file (external sound is never replaced by the
+  camera's), and nothing that was not analysed is shortened: a cut that runs
+  under a cutaway, music or another unanalysed item is trimmed or dropped and
+  listed in `blocked_lifts` with what held it. `cut_through_tracks=["A2"]` cuts
+  that track at the same points (a second camera or recorder in sync);
+  `leave_out_tracks=["S1"]` leaves a track out of the variant. Subtitles,
+  titles, generators and retimed clips cannot be carried, so the plan is
+  refused and lists them until their track is left out or you pass
+  `allow_omissions=true`. Linked sound from another file must be analysed too,
+  or nothing is cut under it. Pass `include_audio=false` for a video-only
+  assembly. The readback carries an `audio_accounting` block, and every planned
+  range is looked for on the new timeline: any that is absent fails the call
+  with `missing_ranges`.
+- `plan_silence_ripple(timeline_name?, track_index?, threshold_db?, tightness?,
+  min_strip_frames?, pre_head_frames?, post_tail_frames?, include_audio?,
+  leave_out_tracks?, cut_through_tracks?, allow_omissions?)` —
   waveform silence strips via ffmpeg `silencedetect`, mirroring Resolve's
-  *Clip → Audio Operations → Ripple Delete Silence* (defaults: −30 dB,
-  10-frame minimum strip, 2 pre-head, 4 post-tail frames — guard bands that
-  keep the cut off the outgoing word's decay and the incoming word's attack).
+  *Clip → Audio Operations → Ripple Delete Silence* (base settings: a threshold
+  measured per item unless you pass one, 10-frame minimum strip, 2 pre-head,
+  4 post-tail frames — guard bands that keep the cut off the outgoing word's
+  decay and the incoming word's attack). `tightness` scales them exactly as in
+  `plan_dead_space_markers` (default `generous`), so what was marked is what is
+  removed; `balanced` uses them as given. Other tracks are treated as in
+  `plan_tighten`.
   Items without
   readable file paths ride along whole (reported in `skipped`), so the
   variant never silently loses content. `execute_silence_ripple(plan_id)`
@@ -1699,7 +1890,9 @@ first.
   detection and mark the wrong spots. Red = confident; **Yellow = the gate only
   just cleared its separation floor, so speech and room are close together and
   the call deserves a second look.** Nothing is written: pair the returned
-  marker specs with `timeline_markers`. Items in `skipped` were *not* analyzed
+  marker specs with `timeline_markers`, using each marker's `frame` (counted
+  from the timeline start, as Resolve wants; `timeline_start_frame` is the
+  absolute record frame). Items in `skipped` were *not* analyzed
   and are explicitly **not** certified clean.
   `tightness` (`generous` default | `balanced` | `tight`) scales the guard bands
   and the minimum gap length — see below.
@@ -1747,7 +1940,10 @@ first.
   windows are **refused in code**, not merely discouraged. Clipped highlights and
   crushed shadows are flagged as `ASST: TECH/CREATIVE` markers, never silently
   fixed. It has scopes and no eyes: numeric balance is defensible, look development
-  is not, and it cannot know the dim shot was dim on purpose.
+  is not, and it cannot know the dim shot was dim on purpose. Each clip is balanced
+  on its own, not to the hero. `applies_as` says how `lift` and `gain` combine: use
+  them as a CDL offset and slope, not on the Lift wheel. A channel with no range is
+  listed in `flat_channels` and only moved.
 - `rule_of_six_audit(timeline_name?, track_index?)` — audits a timeline against
   the **Rule of Six** — the classical weighted cut criteria — and is loud about
   what it cannot see. Those weights
@@ -1792,6 +1988,8 @@ first.
   and tails catch fades, slates and handles); ordered by **first appearance** so
   the sheet reads in the direction the film does. Grouping is reel-name-else-
   folder — a stated proxy for lighting setup, which Resolve does not expose.
+  `source_frame` counts in the clip's own rate, is null when that rate is not
+  known, and assumes normal forward speed; `timeline_frame` is exact.
 - `first_impression(op=start|record|lock|get|list|diff, …)` — the editor is the
   only person who gets to be a first-time audience, and that perception is
   destroyed by the second viewing. Captures timestamped reactions during a first
@@ -1832,7 +2030,9 @@ first.
 - `plan_turnover(destinations, contents, version?, handle_frames?)` — validate
   **sound / VFX / colour turnover manifests** against spec. Per-destination
   handle floors (sound 48 frames, picture 8 — crossfades and room tone reach
-  past the picture cut), and a **timecode-burned picture reference is required
+  past the picture cut), compared with `handle_frames` or with a length given as
+  `contents.handles` (the shorter wins; `true` claims handles without a length),
+  and a **timecode-burned picture reference is required
   in all three**, its absence a blocker: without one the receiving editor cannot
   verify anything against your intent. Includes the burn-in spec (both source
   *and* record timecode). **Manifests, not exports** — an export that runs
@@ -1849,7 +2049,10 @@ first.
   as complete and the gap surfaces after work has started. `picture_lock` records
   a fingerprint of the cut and `check_lock` reports drift; the fingerprint hashes
   the **edit points**, not just counts and totals, so shots redistributed inside
-  an unchanged runtime — exactly what a trim pass produces — still trip it.
+  an unchanged runtime — exactly what a trim pass produces — still trip it. So do
+  a replaced shot and a slip, which leave the edit points alone. A lock made by an
+  older version did not record sources: `sources_drifted` is null for it, and
+  locking again covers them.
 - **All audits accept `include_report=true`** for a Markdown rendering (what
   changed, what was deliberately left alone, what could not be verified, what
   needs a human). Off by default because rendering costs tokens on every call;
@@ -1858,11 +2061,14 @@ first.
   run before turnover** instead of discovered after picture lock in someone else's
   suite. Blockers: frame-rate mismatch, offline media, two sources claiming one
   source timecode (misnamed cards — the most common reason a relink fails).
+  Offline means no media reference, or an online status of Offline. An item under
+  a layer whose opacity could not be read is info, not a warning.
   Warnings: items buried under opaque layers, track overlaps, missing reel names,
   and effects that will not survive interchange (Premiere's *Scale to Frame Size*
   is the classic — its sizing data does not reach Resolve at all). It reports, it
   does not fix, and **checks that could not run for want of data are listed in
-  `not_checked`** rather than counted as passes.
+  `not_checked`** rather than counted as passes. `clean` is never true for a
+  timeline with no items.
 - Plans now carry a **`handle_report`**: keep ranges that leave too little source
   media at a join for a dissolve, a slip or an audio crossfade. Picture floor 8
   frames, audio 48 — audio is far larger because crossfades and room tone reach
@@ -1871,14 +2077,27 @@ first.
   passing one**.
 - `plan_swap(timeline_start_frame | item_name, kind="visual"|"text",
   limit?)` — alternates for one timeline item via the similarity index,
-  filtered to shots long enough to fill the slot exactly.
-  `execute_swap(plan_id, alternate_index)` replaces the item in place
-  (lift + positioned append at the same record frame) on the
-  version-archived timeline. v2.48.0+: the lift is scoped to the target's
-  video track plus its linked audio tracks (GetLinkedItems with a
-  media-id fallback), and `readback` carries per-track-type
-  `track_counts` plus an `audio_accounting` block so swap symmetry is
-  verifiable. `execute_tighten` readback gains `structural_diff` (source
+  filtered to shots long enough to fill the slot exactly. Give
+  `timeline_start_frame` and `item_name` together and both must match; a name
+  that fits several items answers `TARGET_AMBIGUOUS`.
+  `execute_swap(plan_id, alternate_index, inherit_properties, keep_audio?)`
+  replaces the item in the same slot. **`inherit_properties` has no default:
+  ask the user.** `true` copies the outgoing item's grade, transform, crop,
+  composite, scaling, zoom, stabilisation, clip colour, flags, markers and
+  enabled state; `false` takes the shot as it is in the Media Pool.
+  Transitions, Fusion comps and keyframes are never carried. Everything that
+  can fail is tried before anything is deleted: the slot must still hold the
+  planned clip, the alternate must be in the Media Pool, the tracks unlocked,
+  and the alternate is placed on a temporary track first and read back (start,
+  length, media, first frame). The preview's
+  `would_remove` names every item that goes. Linked sound (only what Resolve
+  reports as linked) is swapped when it comes from the same file and lies
+  inside the slot; sound from another file is left alone; sound that runs past
+  the slot answers `LINKED_AUDIO_PAST_SLOT`, and `keep_audio=true` then swaps
+  just the picture. If the slot cannot be filled after the delete, the original
+  shot is put back and `recovery` names the archived version. `readback`
+  carries `track_counts` and an `audio_accounting` block. `execute_tighten`
+  readback gains `structural_diff` (source
   vs variant, via the same engine as `diff_timelines`) — compact by
   default (counts + a small sample; full per-item diff persisted in the
   plan record via `get_plan`, or inline with `include_details=true`);
@@ -1910,28 +2129,39 @@ Key actions:
 - `begin_run(label?, initiator?, analysis_run_id?)` — open a multi-step run.
   Subsequent destructive calls auto-thread this run's ID, so a brain
   operation that touches 5 clips creates ONE archive + 5 logged edits
-  instead of 5 separate archives.
+  instead of 5 separate archives. A run left idle for the auto-run timeout
+  (90 seconds by default) closes at the next edit, counted from its first edit.
+  An `analysis_run_id` used again after that long, or reopened after `end_run`,
+  takes a new archive. On a networked server each client has its own open run.
 - `end_run(analysis_run_id?)` — close the run; aggregates brain_edits into
-  per-metric rollup in `analysis_runs.summary_json`.
+  per-metric rollup in `analysis_runs.summary_json`. Fails for a run that was
+  never opened.
 - `list_runs(limit?)` — recent runs newest first with their summaries.
 - `archive_current(reason?, analysis_run_id?)` — manual checkpoint of the
-  current timeline. Idempotent within an `analysis_run_id`. Also captures a
+  current timeline. Always makes a new version. Also captures a
   structural snapshot (every clip's placement, written to `timeline_clip_usage`)
   and a thumbnail (when the Color page has a current clip).
 - `list_versions(timeline_name)` — version chain, oldest first. Each row
   includes `archived_timeline_name`, `created_at`, `analysis_run_id`,
   `initiator`, `thumbnail_path`, and `drt_export_path` (set when the version
-  was retention-collapsed to disk).
+  was retention-collapsed to disk). Versions are numbered by timeline name; when
+  two timelines share a name, `timeline_id` says which one a version was taken from.
 - `diff_versions(timeline_name, from_version, to_version)` — structural diff
-  between two snapshots: `{added, removed, moved, trimmed, summary}`. `trimmed`
-  lists clips kept in place but re-trimmed (carries `out_frame_before`); `summary`
+  between two snapshots: `{added, removed, moved, trimmed, slipped, source_map, summary}`.
+  `trimmed` lists clips kept in place but re-trimmed (carries `out_frame_before`);
+  `slipped` lists clips of the same place and length that show another part of
+  their file (carries `source_in_before`). `source_map: "unknown"` means one of the
+  two holds no source frames, as versions archived before v18 of the database do,
+  so a slip cannot be ruled out; say so. `summary`
   has per-bucket counts plus `before_clip_count`/`after_clip_count`. Clips are
-  keyed by media_pool_item_id and timeline position.
+  keyed by media_pool_item_id and timeline position. `moved` pairs a placement
+  that went away with a new one of the same clip; a further use of a clip is only
+  `added`. A version that does not exist is an error.
 - `diff_timelines(from_timeline, to_timeline)` (v2.48.0+) — the same
   structural diff between two LIVE timelines by NAME, read-only, no archived
   snapshots needed. Built for edit-engine variants (tighten/selects produce
   new-name timelines with no shared version chain). For unrelated timelines
-  everything reports as added/removed.
+  everything reports as added/removed. A name two timelines share is refused.
 - `get_history(timeline_name?, analysis_run_id?, limit?)` — brain-edit rows
   with `edit_type`, `target_metric`, `before_value`, `after_value`, `delta`,
   `rationale`, and `initiator`. Filter by timeline or run; defaults to 50.
@@ -1941,12 +2171,15 @@ Key actions:
   addressable entity is a media_pool_item, not a timeline.
 - `rollback(timeline_name, version, analysis_run_id?)` — archive current first,
   then duplicate the archived version back as a new `<name>_rolled_back_<HHMMSS>`.
+  A version that does not exist, or whose archive is gone, is refused before
+  anything is made.
 - `prune(timeline_name, keep_n=10, confirm_token?)` — collapse old versions to
   `.drt` exports under `<project>/_soul/timeline_versions/<slug>/` and remove
   them from the bin. DB row preserved with `drt_export_path` populated for later
   rollback. Rated HIGH: safe mode blocks it, and the first call returns a
-  `confirm_token` with the versions it would prune. A version whose export
-  fails stays in the bin.
+  `confirm_token` with the versions it would prune. An archive is deleted only
+  when its recorded id still names it and its `.drt` opens with the same clip
+  counts; any other stays in the bin and is listed in `not_pruned` with the reason.
 - `registry()` — cross-project brain-edits registry that lives at the analysis
   base root (one level above each project_root). Mirrors `analysis_registry.json`.
 
@@ -1965,8 +2198,9 @@ free-text metadata isn't worth archiving. See `NO_ARCHIVE_ON_KEYS` in
 `src/utils/destructive_hook.py` to add more.
 
 **Preferences** — `timeline_versioning_auto_save_after_archive` (default false)
-triggers `ProjectManager.SaveProject()` after every archive so Resolve crashes don't
-lose history. Configure via the `setup` tool's preferences.
+triggers `ProjectManager.SaveProject()` after every archive, `archive_current`
+included, so Resolve crashes don't lose history. Configure via `setup`
+(`set_defaults`, under `media_analysis`) or the control panel's Preferences.
 
 ### Analysis Caps
 
@@ -1987,7 +2221,9 @@ image dimension before upload. Four named presets, plus per-field overrides.
 
 Default preset: `standard`. Set via `media_analysis(action="set_caps_preset",
 preset=…, overrides={...})` or the dashboard's **Preferences → Analysis Caps**
-panel. Inspect via `media_analysis(action="get_caps")` which returns the
+panel. `overrides` replaces every saved override; to change one limit and keep
+the rest, pass `set_overrides={field: value}` (`"unlimited"` lifts it, `""` goes
+back to the preset). Inspect via `media_analysis(action="get_caps")` which returns the
 effective values + a usage rollup (clip / job / day) with percent-consumed.
 `media_analysis(action="get_usage", scope="day"|"job"|"clip")` returns raw
 counts for one scope. Usage is tracked in
@@ -2023,8 +2259,9 @@ The caps layer:
 - Trims the analysis response payload to `response_chars`, dropping the
   largest list/string fields first and marking the trim under `_trimmed`.
 - Records actual token usage from the host's `commit_vision` payload's
-  optional `usage: {vision_tokens, ...}` block. Hosts that don't report
-  tokens still get `frames_uploaded` recorded.
+  optional `usage: {vision_tokens, ...}` block. For hosts that don't report
+  tokens, the estimate for the frames sent is recorded. The clips of one run
+  count together against the job and day budgets before any answer is back.
 
 Wall-clock timeout + cumulative-budget refusal are implemented in
 `src/utils/analysis_caps.py` and ready to hook at additional call sites in
@@ -2068,7 +2305,9 @@ Key actions:
   instead of walking tracks by hand. Filters may be passed inline or as a
   `filters` dict; a mistyped filter name is rejected rather than silently
   matching everything. Returns `{clips, match_count, total_clips}`.
-- `delete_clips(clip_ids, ripple?)` — IDs are unique IDs from `get_items`.
+- `delete_clips(clip_ids, ripple?)` — IDs are unique IDs from `get_items`. One id
+  that is not on the timeline fails the whole call with `CLIP_NOT_FOUND`, as it
+  does for `set_clips_linked` and `timeline_ai analyze_dolby_vision`.
   Two verified quirks (see `api_truth`): the call can return `success: false`
   on the first attempt with valid IDs — re-list and retry once before failing;
   and deleting a video item does NOT delete its linked audio — pass the linked
@@ -2086,11 +2325,16 @@ Key actions:
   `grades`, `takes`, and `keyframes`; `transitions` is accepted but reported
   unsupported because Resolve's public scripting API does not expose transition
   cloning. `copy_keyframes=True` adds the `keyframes` group.
-- `copy_clips(...)` / `move_clips(...)` — same safe append path; `move_clips`
-  deletes only sources whose duplicate was VERIFIED live on the timeline
-  (AppendToTimeline can return null-id items — e.g. into an occupied span — and
-  unverified sources are kept with a warning; see api_truth
-  'AppendToTimeline null-id'). NEVER use `move_clips` to open a gap for an
+- `copy_clips(...)` / `move_clips(...)` — same safe append path. `move_clips`
+  carries every property group unless `copy_properties` narrows it, and deletes a
+  source only after its copy read back with the same place, source range, look and
+  markers. Otherwise the copy is taken out, the source stays, `success` is false
+  and the row has `failed_checks`; a copy that could not be taken out is named in
+  `left_on_timeline`. Something Resolve would not answer counts as not checked,
+  so the source stays. Refused before anything moves: a retimed clip
+  (`RETIME_NOT_CARRIED`), an id that matches nothing, and a clip with linked
+  items the call does not mention (`LINKED_ITEMS_NOT_INCLUDED`: pass
+  `include_linked`, true or false). NEVER use `move_clips` to open a gap for an
   insert; that is `ripple_insert`'s job.
 - `ripple_insert(clip_infos, record_frame|record_timecode, record_frame_mode?,
   dry_run?, confirm_token?)` — insert media-pool source ranges at a record point
@@ -2103,14 +2347,17 @@ Key actions:
   (titles/generators/Fusion comps), subtitle shifts, locked tracks, and insert
   points past the last item. Probes report ABSOLUTE frames: pass a probe-read
   frame with `record_frame_mode="absolute"`. With no mode, a `record_frame` at
-  or past the timeline start is refused as `AMBIGUOUS_RECORD_FRAME`.
+  or past the timeline start is refused as `AMBIGUOUS_RECORD_FRAME`. A source at
+  another frame rate opens the gap it fills in timeline frames.
 - `copy_range` / `duplicate_range` — copy exact video/audio source segments
-  from `start_frame`/`end_frame` or mark in/out to `record_frame`
+  from `start_frame`/`end_frame` (absolute record frames) or, with
+  `use_mark_in_out=True`, the timeline's marks to `record_frame`. Both marks must be set
 - `overwrite_range` — delete whole destination overlaps on the destination
   tracks only (`all_tracks=True` clears every track of the copied types), then
   copy the exact range segment. A destination item only partly inside the range
   needs `allow_partial_item_delete=True`; a destination that overlaps the source
-  is refused. `deleted_destination_items` names what was removed
+  is refused, and so is a range with any segment that cannot be copied
+  (`RANGE_COPY_BLOCKED`). `deleted_destination_items` names what was removed
 - `lift_range` — delete whole items in a range; partial overlaps are refused,
   each named with track and range, unless `allow_partial_item_delete=True`
   (which deletes the whole item) because Resolve does not expose a safe
@@ -2141,7 +2388,8 @@ Key actions:
   NOT WYSIWYG for Fusion: thumbnails do not reflect Fusion composition output
   (a warp demo read as identical before/after from a contact sheet,
   2026-08-19). Prove Fusion/grade claims with `gallery_stills grab_and_export`
-  or an extracted RENDERED frame, never a thumbnail
+  or an extracted RENDERED frame, never a thumbnail. `frames` count from the
+  timeline start; one past the timeline's length is taken as an absolute record frame
 - `edit_kernel_capabilities` — report supported, partially supported, and
   unsupported timeline edit kernel behavior
 - `probe_edit_kernel_item(clip_ids? selected? timeline_item?)` — read-only
@@ -2151,8 +2399,10 @@ Key actions:
 - `title_property_scan(clip_id|timeline_item_id|timeline_item)` — inspect
   undocumented Edit-page title/generator `TimelineItem.GetProperty()` keys
 - `set_title_text(clip_id|..., text, property_key?, as_styled_xml?, try_plain_first?, try_heuristic_keys?, readback?)`
-  / `bulk_set_title_text(ops, ...)` — update title text via explicit or scanned
-  keys when the current Resolve build accepts the `SetProperty()` write
+  / `bulk_set_title_text(ops, ...)` — update title text. Writes only the known
+  text fields (`Styled Text`, `StyledText`, `Text`, `Rich Text`, `Text+`) or the
+  `property_key` you pass, then the clip's Fusion text tool. Fields that only
+  look like text come back in `text_key_candidates`; name one to write to it
 - `export(path, type, subtype?)` — type: `"AAF"`, `"EDL"`, `"FCPXML"`, `"DRT"`, etc.
 - `insert_generator(name)`, `insert_title(name)`, `insert_fusion_title(name)`
 - `get_mark_in_out`, `set_mark_in_out(mark_in, mark_out, type?)`
@@ -2160,7 +2410,8 @@ Key actions:
 - `get_voice_isolation_state(track_index)` / `set_voice_isolation_state`
 - `extract_source_frame_ranges(handles?, gap_max?, skip_extensions?)` — return
   inclusive source frame ranges for current-timeline video clips, with fixed
-  handles or gap-only auto handles when `handles=0`
+  handles or gap-only auto handles when `handles=0`. Ranges and handles count in
+  each clip's own frame rate
 
 Timeline Conform / Interchange kernel actions (v2.13.0+) add live-tested
 structure, interchange, comparison, missing-media, and relink-planning helpers:
@@ -2172,7 +2423,12 @@ structure, interchange, comparison, missing-media, and relink-planning helpers:
 - `export_timeline_checked(path, format?|type?, subtype?, require_temp_path?)`
 - `import_timeline_checked(path, options?, timeline_name?, import_source_clips?, require_temp_path?, dry_run?)`
 - `compare_timelines(right_timeline_id?|right_timeline_index?|left_snapshot?, right_snapshot?)`
-- `probe_interchange_roundtrip(format?, output_dir?, cleanup_imported?)`
+  — `match: null` with `unread` means a part could not be read, so nothing is claimed
+- `probe_interchange_roundtrip(format?, output_dir?, cleanup_imported?)` — a write: it
+  imports the exported file as a new timeline and deletes that timeline again.
+  Cleanup deletes only a timeline this import created. Resolve can hand back one
+  that was already there; the timeline import actions report that as `created_new: false`,
+  or `null` when it cannot be told. Relinking also runs only on a new timeline
 - `detect_missing_media(sanitized?|sanitize_paths?, omit_raw_paths?)`
 - `build_relink_plan(search_roots, max_depth?, max_seconds?, max_files_scanned?, skip_search_when_volume_missing?, sanitized?)`
 - `conform_boundary_report`
@@ -2256,8 +2512,15 @@ timeline, timeline item, and media pool item scopes: `annotation_capabilities`,
 `move_annotations`, `sync_marker_custom_data`, `clear_annotations_by_scope`,
 `export_review_report`, and `annotation_boundary_report`. See
 `docs/kernels/review-annotation-kernel.md` for the live-tested scope and boundary map.
+`move_annotations` deletes a source marker only after its copy reads back; the
+others stay and are listed in `not_moved`.
+
+Every marker delete (and `clear_annotations_by_scope`) refuses an empty `color`
+or `custom_data` with `EMPTY_MARKER_SELECTOR`. `color="All"` deletes them all.
 
 For `add`, omit `frame`/`timecode` to create the marker at the current playhead.
+The timeline decides whether a timecode is drop-frame, not the `:` or `;` typed; a
+label that drop-frame timecode skips (`00:01:00;00` at 29.97) is an error.
 The compound tool accepts `frame`, `frame_id`, and `frameId` aliases.
 
 Note: `get_thumbnail` returns raw pixel data from `GetCurrentClipThumbnailImage()`.
@@ -2393,7 +2656,8 @@ Key actions: `add_comp`, `get_comp_count`, `get_comp_names`, `export_comp(path, 
 for most operations.
 
 Key actions:
-- `set_cdl(cdl)` — cdl: `{NodeIndex, Slope, Offset, Power, Saturation}`
+- `set_cdl(cdl)` — cdl: `{NodeIndex, Slope, Offset, Power, Saturation}`; a
+  malformed value is refused with the `validation` errors and not sent
   - Slope/Offset/Power can be arrays `[R, G, B]` or strings like `"1.0 1.0 1.0"`
 - `add_version(name, type?)`, `load_version(name, type?)`, `get_version_names(type?)`
   - type: `0` = local, `1` = remote
@@ -2411,7 +2675,10 @@ Key actions:
   frame (`gallery_stills grab_and_export`).
 
 Color / Grade kernel actions (v2.11.0+) add safer grade inspection and
-boundary helpers: `grade_capabilities`, `probe_grade_item`,
+boundary helpers (below Resolve 21 the node probes leave out each node's tools and
+say so in `tools_not_read`, because `GetToolsInNode` has crashed Resolve 19.1.3;
+`allow_node_scan=true` reads them, after the user saved the project):
+`grade_capabilities`, `probe_grade_item`,
 `probe_node_graph`, `safe_set_cdl`, `safe_copy_grade`, `safe_apply_drx`,
 `apply_trace_plan` (the live half of the advanced server's identity-matched
 `color_trace`), `safe_export_lut`, `grade_version_snapshot`, `grade_version_restore`,
@@ -2420,11 +2687,20 @@ boundary helpers: `grade_capabilities`, `probe_grade_item`,
 support map, and `docs/guides/color-decision-guide.md` for the practical distinction
 between direct API color controls and opaque full-grade artifacts.
 
+`apply_trace_plan` checks where each grade landed on clips in a color group, and
+compares the timeline's own graph before and after the run. A grade that landed in
+another graph fails that clip (`reason: wrong_graph`) and stops the batch; the
+clips after it are reported as `not_attempted`.
+
 The grade writers are rated and archive the timeline before they run (once per
 analysis run) with a `brain_edits` row: `bulk_match_to_hero`, `safe_copy_grade`,
 `safe_apply_drx` and `timeline.apply_look_to_items` are HIGH, so safe mode blocks
 them; `safe_set_cdl` and `grade_version_restore` are MEDIUM. `propose_grade` only
-plans unless `execute=true`. LUT exports (`export_lut`, `safe_export_lut`) write a
+plans unless `execute=true`. `apply_trace_plan` skips an entry that is a tie in
+the plan (`ambiguous_match`), whose live clip has another duration
+(`live_duration_differs`) or that shares its live clip with another entry
+(`duplicate_live_target`), checks which graph each grade landed in, and stops the
+batch when one lands outside the clip's own graph. LUT exports (`export_lut`, `safe_export_lut`) write a
 file and archive nothing. Fusion graph writes (`fusion_comp` `add_tool`,
 `set_input`, `bulk_set_inputs`, `set_text_plus` and the rest) archive the same way.
 
@@ -2604,7 +2880,9 @@ Key actions:
 - `group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?)` —
   replace one `.setting` file's `Inputs = ordered() { ... }` block with the
   matching block from another, preserving inner tools and outer structure;
-  balanced-brace parser handles nested `UserControls`
+  balanced-brace parser handles nested `UserControls`. Group names must match
+  exactly; a near match is named in the error, and a file with several groups
+  needs the name
 - `group_settings_load(group_name, settings_path, backup_path?, undo_name?)` —
   apply a `.setting` to a live group with an auto backup and an undo wrap so
   Ctrl+Z reverses the change; the file must be plain data (see above)
@@ -2641,6 +2919,11 @@ Key actions: `add_job`, `list_jobs`, `delete_job(job_id)`, `delete_all_jobs`,
 `list_presets`, `load_preset(name)`, `save_preset(name)`,
 `quick_export_presets`, `quick_export(preset, params?)`
 
+A render preset can carry a target folder of its own. After `load_preset`, `add_job`
+reads the folder off the queued job: outside the output folders the job is taken out
+again and refused (`OUTPUT_PATH_REFUSED`), and a folder that cannot be read is said in
+`warnings`. Pass a `TargetDir` with `set_settings` after loading to choose it yourself.
+
 `start` needs `job_ids`, or `all: true` for the whole queue. Without either it
 starts nothing and the refusal (`RENDER_JOBS_NOT_NAMED`) lists the queued jobs.
 
@@ -2668,7 +2951,9 @@ same. Without `EnableUpload`, Quick Export is MEDIUM and needs no token, and
 `safe_quick_export` always forces `EnableUpload` off.
 
 Before rendering graded clips on Resolve 21+, `find_magic_masks(mark_in?, mark_out?)`
-lists the nodes that use Magic Mask. An untracked mask can fail the render with
+lists the nodes that use Magic Mask, on every node-stack layer. `limits` names what
+it cannot see (Fusion masks, nodes Resolve does not count), so an empty list is not
+proof. An untracked mask can fail the render with
 "Unable to load project", and the API cannot say which masks are tracked.
 
 During a long render, poll `check_progress(job_id?, wait_seconds?, stall_seconds?)`
@@ -3038,10 +3323,13 @@ Other recorded traps ride along on results as `known_limitation` without blockin
 while playback was running, followed by `restore_state`, timed out, and after
 that every scripting call hung, even a fresh connection: Resolve's main thread
 was stuck in a viewer render loop. 19.x has no transport API, so the server
-cannot stop playback. `resolve_control open_page` / `restore_state`,
-`gallery_stills grab_and_export` and the page-switching `timeline_frame` routes
-refuse with `PLAYBACK_ACTIVE` when the playhead is moving; ask the user to stop
-playback (Space or K). `allow_during_playback=true` overrides. Where a site
+cannot stop playback. Every action that has to switch the page (deletes and
+replacements on the Edit page, thumbnails and grade copies on the Color page, reads
+of the render mode, `open_page`, `restore_state` and so on) refuses with
+`PLAYBACK_ACTIVE` when the playhead is moving; ask the user to stop
+playback (Space or K). `allow_during_playback=true` overrides, on any of them.
+When playback starts during such an action, Resolve is left on the page the action
+used. An action that finds Resolve on the right page already is not held up. Where a site
 has configured a transport provider (`RESOLVE_MCP_TRANSPORT_PROVIDER`),
 `resolve_control transport_status` reports the play state and
 `transport_press` can stop it; a press verdict of `ok` means the provider saw
@@ -3071,7 +3359,8 @@ scale-to-fit.
 `timeline(action="replace_source_range", params={"timeline_item_id": ...,
 "source_start": N})` rebuilds the item at the same record frame through a
 temporary track, carrying grade, transform, crop, composite and scaling, and
-verifies start, end and duration exactly. It is confirm-token gated, archives
+verifies start, end and duration exactly. The original is deleted only after the
+temporary copy matches it. It is confirm-token gated, archives
 the timeline first, and refuses a locked track unless `unlock_track=true`.
 
 **Resolve API object lifetimes** — Objects like timelines, clips, and color groups

@@ -47,7 +47,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, List, Optional
 
-from src.utils import timeline_brain_db
+from src.utils import bounded_work, timeline_brain_db
 from src.utils.output_paths import write_atomically
 
 logger = logging.getLogger("resolve-mcp.analysis-caps")
@@ -167,11 +167,40 @@ def resolve_caps(
             patch[key] = None
             continue
         try:
-            patch[key] = int(raw)
-        except (TypeError, ValueError):
-            logger.debug("ignoring non-integer cap override %s=%r", key, raw)
+            value = int(raw)
+            if value < 0:  # a negative limit would cut from the wrong end
+                raise ValueError(raw)
+            patch[key] = value
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("ignoring cap override %s=%r: not a whole number of 0 or more", key, raw)
             continue
     return replace(base, **patch) if patch else base
+
+
+def merge_overrides(current: Optional[Dict[str, Any]], changes: Any) -> Dict[str, Any]:
+    """`current` with only the named limits changed. Raises ValueError on a bad one.
+
+    A whole number sets a limit, None or "unlimited" lifts it, and "" goes back
+    to the preset's.
+    """
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("name at least one limit to change")
+    merged = dict(current or {})
+    for key, raw in changes.items():
+        if key not in _OVERRIDE_KEYS:
+            raise ValueError(f"unknown limit {key!r}. Valid: {sorted(_OVERRIDE_KEYS)}")
+        text = raw.strip().lower() if isinstance(raw, str) else raw
+        if text == "":
+            merged.pop(key, None)
+        elif text is None or text == "unlimited":
+            merged[key] = None
+        else:
+            number = int(text) if isinstance(text, int) and not isinstance(text, bool) or (
+                isinstance(text, str) and text.isascii() and text.isdigit()) else -1
+            if number < 0:
+                raise ValueError(f"{key} needs a whole number or 'unlimited', not {raw!r}")
+            merged[key] = number
+    return merged
 
 
 def list_presets() -> Dict[str, Dict[str, Any]]:
@@ -343,8 +372,9 @@ def record_usage(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                scope, scope_key, int(vision_tokens), int(transcription_tokens),
-                int(frames_uploaded), int(wall_clock_ms), preset,
+                # A reported count can only add: a negative one would hand budget back.
+                scope, scope_key, max(0, int(vision_tokens)), max(0, int(transcription_tokens)),
+                max(0, int(frames_uploaded)), max(0, int(wall_clock_ms)), preset,
                 _iso(now), _day_bucket(now),
             ),
         )
@@ -397,9 +427,9 @@ def get_current_usage(
     scope_key: Optional[str] = None,
     day_bucket: Optional[str] = None,
 ) -> Dict[str, int]:
-    """Rollup query for the dashboard / get_usage MCP action."""
+    """Rollup query for the dashboard / get_usage MCP action. The day scope means today by default."""
     conn = timeline_brain_db.connect(project_root)
-    day = day_bucket if scope == SCOPE_DAY else None
+    day = (day_bucket or _day_bucket()) if scope == SCOPE_DAY else None
     return _sum_usage(conn, scope=scope, scope_key=scope_key, day_bucket=day)
 
 
@@ -550,6 +580,10 @@ def get_usage_rollup(
 # ── Response payload trimming ────────────────────────────────────────────────
 
 
+_KEPT_WHEN_TRIMMED = frozenset({"success", "error", "code", "status", "record", "analysis_json", "vision_receipt",
+                                "writeback_request"})
+
+
 def trim_response_payload(payload: Any, max_chars: Optional[int]) -> Any:
     """Truncate a JSON-serialisable payload so its string repr fits under max_chars.
 
@@ -598,9 +632,18 @@ def trim_response_payload(payload: Any, max_chars: Optional[int]) -> Any:
                 if len(raw) <= max_chars:
                     break
 
-    # 3) Last resort: stringify and truncate.
+    # 3) Leave out the largest fields, whole. Callers read and extend the result,
+    #    so it stays an object and keeps the fields that say what happened.
     if len(raw) > max_chars:
-        return raw[: max_chars - 64] + "…[response cap hit; raw truncated]"
+        sizes = {key: len(json.dumps(value, default=str)) for key, value in trimmed.items()}
+        for key in sorted(sizes, key=sizes.get, reverse=True):
+            if key in _KEPT_WHEN_TRIMMED or sizes[key] <= 64:
+                continue
+            trimmed[key] = f"[omitted: {sizes[key]} characters]"
+            drops.append(f"{key}[omitted]")
+            raw = json.dumps(trimmed, default=str)
+            if len(raw) <= max_chars:
+                break
 
     if drops:
         trimmed["_trimmed"] = {
@@ -623,19 +666,22 @@ def run_with_timeout(fn, timeout_seconds: Optional[float], *args, **kwargs):
 
     Returns whatever `fn` returns. Raises WallClockTimeout if elapsed > cap.
     Pass `timeout_seconds=None` (or 0) to disable. Accepts fractional seconds
-    (handy in tests). The thread keeps running after timeout (we can't kill
-    threads in Python); callers should treat the timed-out call as zombie and
-    not wait for cleanup.
+    (handy in tests). Python cannot end a thread, so after a timeout it may keep
+    running, but as a zombie: the programs it started through bounded_work are
+    ended with their children, and what it writes under writing_results() is
+    refused.
     """
     if timeout_seconds is None or timeout_seconds <= 0:
         return fn(*args, **kwargs)
     import threading
     result: Dict[str, Any] = {}
     err: Dict[str, BaseException] = {}
+    ticket = bounded_work.Ticket()
 
     def _target():
         try:
-            result["value"] = fn(*args, **kwargs)
+            with bounded_work.holding(ticket):
+                result["value"] = fn(*args, **kwargs)
         except BaseException as exc:  # noqa: BLE001
             err["exc"] = exc
 
@@ -643,6 +689,7 @@ def run_with_timeout(fn, timeout_seconds: Optional[float], *args, **kwargs):
     thread.start()
     thread.join(timeout=timeout_seconds)
     if thread.is_alive():
+        ticket.revoke()
         raise WallClockTimeout(f"call exceeded {timeout_seconds}s wall-clock cap")
     if "exc" in err:
         raise err["exc"]

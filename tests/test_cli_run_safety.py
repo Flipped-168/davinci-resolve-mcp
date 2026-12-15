@@ -149,7 +149,8 @@ class TargetSwitchTest(_Case):
         # A new action named like a switch has to be listed as one, or here as not one.
         not_a_switch = {
             # Adds to the open project or only reads; what later steps act on stays.
-            ("media_pool", "create_multicam_clip"), ("media_pool", "create_stereo_clip"),
+            ("media_pool", "create_multicam_clip"), ("media_pool", "create_multicam_clips"),
+            ("media_pool", "create_stereo_clip"),
             ("media_pool", "import_media"), ("media_pool", "import_bounded_media"),
             ("media_pool", "import_folder"), ("media_pool", "safe_import_media"),
             ("media_pool", "safe_import_folder"), ("media_pool", "safe_import_sequence"),
@@ -223,8 +224,16 @@ class ConfirmFromCommandLineTest(unittest.TestCase):
         timeline = self.proj.GetCurrentTimeline.return_value
         timeline.GetUniqueId.return_value = "tl-1"
         timeline.GetName.return_value = "TL"
-        self.proj.GetTimelineCount.return_value = 1
-        self.proj.GetTimelineByIndex.return_value = timeline
+        other = mock.MagicMock(name="timeline 2")
+        other.GetUniqueId.return_value = "tl-2"
+        other.GetName.return_value = "TL 2"
+        self.proj.GetTimelineCount.return_value = 2
+        self.proj.GetTimelineByIndex.side_effect = lambda index: (timeline, other)[index - 1]
+
+        def delete(timelines):
+            self.proj.GetTimelineCount.return_value -= len(timelines)
+            return True
+        self.pool.DeleteTimelines.side_effect = delete
         self.required = True
         self.safe_mode = False
 
@@ -586,11 +595,10 @@ class ExitCodeTest(_Case):
 
 
 class DryRunTest(_Case):
-    def test_commit_vision_dry_run_does_not_spend_the_deferred_result(self):
-        code, payload, calls = self.run_cli(
+    def test_commit_vision_previews_itself(self):
+        code, _, calls = self.run_cli(
             "media_analysis", "commit_vision", "--clip-id", "c", "--visual", "{}", "--dry-run")
-        self.assertEqual((code, calls.made), (0, []))
-        self.assertTrue(payload["data"]["validated"])
+        self.assertEqual((code, calls.made[0][2]["dry_run"]), (0, True))
 
     def test_control_a_native_dry_run_still_reaches_the_action(self):
         _, _, calls = self.run_cli("media_pool", "organize_clips", "--clip-ids", '["a"]',

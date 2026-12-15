@@ -29,11 +29,11 @@ All actions are exposed through `timeline_item_color`.
 | --- | --- |
 | `grade_capabilities` | Return callable item methods, graph sources, LUT export types, version modes, guards, and known boundaries. |
 | `probe_grade_item` | Snapshot grade versions, item graph, color group, cache states, ids, names, and callable methods. |
-| `probe_node_graph` | Inspect item, timeline, pre-clip group, or post-clip group graph availability and node metadata. |
+| `probe_node_graph` | Inspect item, timeline, pre-clip group, or post-clip group graph availability and node metadata. Below Resolve 21 the tools of each node are left out (`tools_not_read`), as reading them can crash Resolve; `allow_node_scan=true` reads them anyway. |
 | `safe_set_cdl` | Validate and normalize CDL payloads before calling `SetCDL`; supports dry run. |
 | `safe_copy_grade` | Resolve target timeline item IDs before calling `CopyGrades`; supports dry run. |
 | `safe_apply_drx` | Validate DRX file existence and temp-path guard before calling `ApplyGradeFromDRX`. |
-| `apply_trace_plan` | Apply the advanced server's `color_trace` plan to the current timeline: resolve each entry to a live clip by (name, record start, duration), dry-run resolution table, one confirm_token for the batch, timeline archived first, then `ApplyGradeFromDRX` per clip; `version_name` adds a local version per clip so the previous grade survives. Unresolved entries are reported, never guessed; the full per-clip tables go to `report_path`, the response carries the summary, an `attention` list and the first `max_rows` rows. |
+| `apply_trace_plan` | Apply the advanced server's `color_trace` plan to the current timeline: resolve each entry to the one live clip with its name, record start and duration, dry-run resolution table, one confirm_token for the batch, timeline archived first, then `ApplyGradeFromDRX` per clip with a check of which graph changed (a grade that lands in another graph stops the batch); `version_name` adds a local version per clip so the previous grade survives. Unresolved entries are reported, never guessed; the full per-clip tables go to `report_path`, the response carries the summary, an `attention` list and the first `max_rows` rows. |
 | `safe_export_lut` | Resolve LUT export type aliases and require temp output paths by default. |
 | `grade_version_snapshot` | Read current, local, and remote grade version names. |
 | `grade_version_restore` | Safely load a named local/remote version after verifying it exists. |
@@ -137,6 +137,10 @@ silent no-op):
 | `author_look` / `carry_look` | Version and carry an approved season/host look. |
 | `scope_read` / `intent_tags` / `gamut_legal` | Read frames: parade/vectorscope/clip%, shot-intent tags, broadcast-legal QC. |
 | `verify_grade` | Intended vs applied `.drx` → landed/drifted/missing/unverifiable. Nothing compared, or a node it could not judge, is `unverifiable` (cannot tell), never `landed`. |
+
+A frame with nothing to measure (a black channel, no contrast, no colour) is listed in `skipped` with the reason.
+A `heroId` that is missing or cannot be measured stops its group; no other clip stands in. Every matcher takes
+`intentTags` (`{clipId: tags[]}`): clips ratified as an intentional look get no grade, though they may still lead.
 
 Cross-server rules an agent must know:
 

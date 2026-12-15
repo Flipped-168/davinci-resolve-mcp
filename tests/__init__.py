@@ -51,11 +51,23 @@ if "RESOLVE_MCP_GATE_LOCK" not in os.environ:
         tempfile.mkdtemp(prefix="resolve-mcp-test-gate-"), "gate.lock"
     )
 
+# The run folder (locks, the list of running servers) and the other private state:
+# never the operator's own, where real servers of this machine meet.
+if "DAVINCI_RESOLVE_MCP_STATE_DIR" not in os.environ:
+    os.environ["DAVINCI_RESOLVE_MCP_STATE_DIR"] = tempfile.mkdtemp(prefix="resolve-mcp-test-state-")
+
 # What a render start remembers about the output file: not in the user's home.
 if "RESOLVE_MCP_RENDER_STARTS" not in os.environ:
     os.environ["RESOLVE_MCP_RENDER_STARTS"] = os.path.join(
         tempfile.mkdtemp(prefix="resolve-mcp-test-renders-"), "render-starts.json"
     )
+
+# Resolve's own log on this machine: never the developer's, which names real projects.
+os.environ["RESOLVE_MCP_RESOLVE_LOG_DIR"] = tempfile.mkdtemp(prefix="resolve-mcp-test-resolve-log-")
+# The change journal and the crash reports it is matched with: never the user's own.
+for _name in ("RESOLVE_MCP_CHANGE_JOURNAL_DIR", "RESOLVE_MCP_CRASH_REPORTS_DIR"):
+    if _name not in os.environ:
+        os.environ[_name] = tempfile.mkdtemp(prefix="resolve-mcp-test-journal-")
 
 from . import offline_guard  # noqa: E402 - after the log redirect above
 
@@ -66,3 +78,8 @@ offline_guard.install()
 from . import windows_tempdir  # noqa: E402
 
 windows_tempdir.install()
+
+# Stand-ins answer at once: do not wait for a change to show up late.
+from src.utils import verified_write as _verified_write  # noqa: E402
+
+_verified_write._SECOND_LOOKS = ()

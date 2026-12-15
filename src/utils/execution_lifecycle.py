@@ -24,7 +24,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from src.utils import operation_log
+from src.utils import operation_log, operation_result
 from src.utils.bool_params import coerce_bool
 
 logger = logging.getLogger("resolve-mcp.execution-lifecycle")
@@ -37,12 +37,67 @@ PREVIEW_DEFAULT_TRUE_ACTIONS: frozenset = frozenset({
     ("timeline", "film_stems_return"),
 })
 
-#: Actions that only plan unless `execute` is explicitly true. `propose_grade`
-#: validates a grade recommendation and returns it as a plan; with
-#: `execute=true` it applies it through the bulk-match, CDL or DRX path.
-EXECUTE_DEFAULT_FALSE_ACTIONS: frozenset = frozenset({
+#: Actions that only plan or read unless this flag is explicitly true.
+#: `propose_grade` validates a grade recommendation and returns it as a plan;
+#: with `execute=true` it applies it through the bulk-match, CDL or DRX path.
+#: The probes read, and with their flag write to the open project.
+WRITE_FLAG_DEFAULT_FALSE_ACTIONS: Dict[Tuple[str, str], str] = {
+    ("timeline_item_color", "propose_grade"): "execute",
+    ("timeline", "subtitle_generation_probe"): "allow_generate",
+    ("project_manager", "probe_project_settings"): "try_write",
+    ("project_manager", "project_boundary_report"): "try_write",  # passes its params to the probe
+}
+
+#: Actions that stop at the server's confirm-token gate, as far as the name
+#: alone decides it; `asks_for_confirmation` adds the ones that depend on the
+#: params. The server's own gate table plus the plugin installs, which are not
+#: in it; tests/test_status_follows_readback.py holds the two together.
+CONFIRM_GATED_ACTIONS: frozenset = frozenset({
+    ("timeline", "delete_track"),
+    ("timeline", "apply_cuts"),
+    ("timeline", "ripple_insert"),
+    ("timeline", "replace_source_range"),
+    ("media_pool", "delete_clips"),
+    ("media_pool", "delete_folders"),
+    ("media_pool", "delete_timelines"),
+    ("edit_engine", "execute_selects"),
+    ("edit_engine", "execute_tighten"),
+    ("edit_engine", "execute_silence_ripple"),
+    ("edit_engine", "execute_swap"),
+    ("graph", "apply_grade_from_drx"),
+    ("graph", "reset_all_grades"),
+    ("timeline_item_color", "apply_trace_plan"),
+    ("folder", "remove_motion_blur"),
+    ("media_pool_item", "remove_motion_blur"),
+    ("project_settings", "generate_speech"),
+    ("timeline_versioning", "prune"),
+    ("media_pool", "relink"),
+    ("media_pool", "unlink"),
+    ("media_pool", "safe_relink"),
+    ("media_pool", "safe_unlink"),
+    ("media_pool", "link_full_resolution_checked"),
+    ("media_pool_item", "replace_clip"),
+    ("media_pool_item", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item", "link_full_resolution_media"),
+    ("media_pool_item_markers", "replace_clip_preserve_sub_clip"),
+    ("media_pool_item_markers", "link_full_resolution_media"),
+    ("timeline_item_color", "bulk_match_to_hero"),
+    ("timeline_item_color", "safe_copy_grade"),
+    ("timeline_item_color", "safe_apply_drx"),
     ("timeline_item_color", "propose_grade"),
+    ("timeline_item_color", "copy_grades"),
+    ("timeline_item", "update_sidecar"),
+    ("fuse_plugin", "install"),
+    ("dctl", "install"),
+    ("script_plugin", "install"),
+    ("script_plugin", "safe_install_extension"),
 })
+
+
+def _uploads(params: Dict[str, Any]) -> bool:
+    """A quick export that sends the render to an internet service."""
+    export = params.get("params")
+    return isinstance(export, dict) and coerce_bool(export.get("EnableUpload"))
 
 
 #: Actions that never call Resolve. They take no turn at the Resolve gate, and the
@@ -58,7 +113,7 @@ CONNECTION_FREE_ACTIONS: frozenset = frozenset({
         # launch that held it while waiting for the panel to answer could stall
         # the panel's own Resolve reads.
         "open_control_panel", "close_control_panel", "control_panel_status",
-        "connected_clients",
+        "connected_clients", "observe",
         "job_status", "list_jobs",
         "search_api", "describe_api", "api_surface", "api_truth", "check_version_support",
         "verification_stats", "report_issue",
@@ -88,10 +143,11 @@ def is_connection_free(tool_name: str, action: Any) -> bool:
 
 
 def is_preview_only(tool_name: str, action: str, params: Optional[Dict[str, Any]]) -> bool:
-    """True iff this is a `preview`-gated (or `execute`-gated) action called
-    in plan mode: nothing is written."""
-    if (tool_name, action) in EXECUTE_DEFAULT_FALSE_ACTIONS:
-        value = params.get("execute") if isinstance(params, dict) else None
+    """True iff this action writes only when a flag says so (`preview=false`,
+    or one of WRITE_FLAG_DEFAULT_FALSE_ACTIONS) and the flag does not."""
+    flag = WRITE_FLAG_DEFAULT_FALSE_ACTIONS.get((tool_name, action))
+    if flag is not None:
+        value = params.get(flag) if isinstance(params, dict) else None
         return not coerce_bool(value, False)
     if (tool_name, action) not in PREVIEW_DEFAULT_TRUE_ACTIONS:
         return False
@@ -299,7 +355,7 @@ class RiskClassificationHook(LifecycleHook):
         # apply_grade_from_drx above. The safe_ variants and bulk_match_to_hero
         # keep their own dry run and confirm token; apply_look_to_items copies a
         # grade (or sets a CDL) across every item it names. propose_grade only
-        # plans unless execute=true (EXECUTE_DEFAULT_FALSE_ACTIONS), and then
+        # plans unless execute=true (WRITE_FLAG_DEFAULT_FALSE_ACTIONS), and then
         # routes through the DRX path.
         ("timeline", "apply_look_to_items"),
         ("timeline_item_color", "bulk_match_to_hero"),
@@ -515,6 +571,8 @@ class RiskClassificationHook(LifecycleHook):
         ("media_pool", "copy_clip_annotations"),
         ("timeline_markers", "copy_annotations"),
         ("timeline", "author_offline"),
+        # Exports the timeline, imports it as a new one and deletes that copy.
+        ("timeline", "probe_interchange_roundtrip"),
         ("fusion_comp", "group_settings_splice_inputs"),
         ("render", "stop"),
         ("resolve_control", "ignore_mcp_update"),
@@ -527,6 +585,11 @@ class RiskClassificationHook(LifecycleHook):
     #: MEDIUM was overwhelmingly the `else` fallthrough, which made an assessed
     #: MEDIUM and an unrated action indistinguishable by level alone.
     _MEDIUM_RISK_ACTIONS: Set[Tuple[str, str]] = {
+        # Writes only with its flag (WRITE_FLAG_DEFAULT_FALSE_ACTIONS): a new
+        # subtitle track; every probed project setting written and put back.
+        ("timeline", "subtitle_generation_probe"),
+        ("project_manager", "probe_project_settings"),
+        ("project_manager", "project_boundary_report"),
         # media_analysis: settings, human field edits, and actions that can write clip
         # metadata into Resolve. cleanup_artifacts is HIGH when frames_only=false (below).
         ("media_analysis", "update_shot_field"),
@@ -606,6 +669,7 @@ class RiskClassificationHook(LifecycleHook):
         # RippleTimeline true, moves every clip after it; `set_fades` rewrites
         # how the clip's edges render. Existing content altered, not deleted.
         ("media_pool", "create_multicam_clip"),
+        ("media_pool", "create_multicam_clips"),
         ("timeline", "auto_align_clips"),
         ("timeline_item", "flatten_multicam"),
         ("timeline", "set_output_blanking"),
@@ -622,6 +686,9 @@ class RiskClassificationHook(LifecycleHook):
         ("media_pool", "move_folders"),
         ("media_pool", "auto_sync_audio"),
         ("media_pool", "setup_multicam_timeline"),
+        # A slip or tail trim through an edited copy: the original timeline is kept, a new one
+        # is imported and made current.
+        ("timeline", "edit_as_copy"),
         # Analysis passes that write their results back onto the timeline.
         ("timeline_ai", "create_subtitles"),
         ("timeline_ai", "set_subtitle_preset"),
@@ -894,7 +961,6 @@ class RiskClassificationHook(LifecycleHook):
         ("project_manager", "list"),
         ("project_manager", "plan_spec"),
         ("project_manager", "preset_lifecycle_probe"),
-        ("project_manager", "project_boundary_report"),
         ("project_manager", "project_capabilities"),
         ("project_manager", "project_settings_snapshot"),
         # project_manager_database
@@ -922,6 +988,7 @@ class RiskClassificationHook(LifecycleHook):
         ("resolve_control", "is_studio"),
         ("resolve_control", "job_status"),
         ("resolve_control", "mcp_update_status"),
+        ("resolve_control", "observe"),
         ("resolve_control", "report_issue"),
         ("resolve_control", "runtime_mode"),
         ("resolve_control", "search_api"),
@@ -969,7 +1036,6 @@ class RiskClassificationHook(LifecycleHook):
         ("timeline", "propose_cuts"),
         ("timeline", "source_range_report"),
         ("timeline", "story_spine_report"),
-        ("timeline", "subtitle_generation_probe"),
         ("timeline", "thumbnail_contact_sheet"),
         ("timeline", "title_property_scan"),
         ("timeline", "transcription_capabilities"),
@@ -1034,12 +1100,30 @@ class RiskClassificationHook(LifecycleHook):
     })
 
     @classmethod
+    def asks_for_confirmation(cls, tool_name: str, action: str, params: Dict[str, Any]) -> bool:
+        """True when the server asks for a confirm token before this call.
+
+        Not the same question as the risk: `timeline.move_clips` is HIGH and
+        runs at once. Two gates are not knowable from the call alone and are
+        not claimed here: `apply_clip_data` and `set_clip_property` ask when
+        the clip is already used on a timeline.
+        """
+        pair = (tool_name, action)
+        return (
+            pair in CONFIRM_GATED_ACTIONS
+            or (pair == ("timeline", "delete_clips") and coerce_bool(params.get("ripple")))
+            or (pair == ("resolve_control", "quit") and coerce_bool(params.get("discard_untitled")))
+            or (pair in cls._INSTALLING_PROBES and coerce_bool(params.get("install")))
+            or (pair == ("render", "quick_export") and _uploads(params))
+        )
+
+    @classmethod
     def classify(cls, tool_name: str, action: str, params: Dict[str, Any]) -> RiskAssessment:
         reasons: List[str] = []
         destructive = False
         level = RiskLevel.LOW
         radius = BlastRadius.ITEM
-        conf_required = False
+        conf_required = cls.asks_for_confirmation(tool_name, action, params)
         recognised = True
 
         pair = (tool_name, action)
@@ -1061,7 +1145,6 @@ class RiskClassificationHook(LifecycleHook):
             level = RiskLevel.CRITICAL
             destructive = True
             radius = BlastRadius.PROJECT if "project" in tool_name else BlastRadius.TIMELINE
-            conf_required = True
             reasons.append(f"Action '{action}' is permanently destructive across {radius.value}")
         elif pair in cls._HIGH_RISK_ACTIONS or (
             # The name-prefix rule is a fallback for UNLISTED actions: an
@@ -1080,8 +1163,7 @@ class RiskClassificationHook(LifecycleHook):
         ) or (
             # EnableUpload sends the render to an internet service.
             pair == ("render", "quick_export")
-            and isinstance(params.get("params"), dict)
-            and coerce_bool(params["params"].get("EnableUpload"))
+            and _uploads(params)
         ) or (
             # frames_only=false deletes the whole analysis root, brain DB included,
             # and with it every human correction. Frames alone are regenerable.
@@ -1098,7 +1180,6 @@ class RiskClassificationHook(LifecycleHook):
                 reasons.append(f"Graph target: {scope}")
             else:
                 radius = BlastRadius.ITEM
-            conf_required = True
             reasons.append(f"Destructive timeline edit: {action}")
         elif pair in cls._GRAPH_LUT_ACTIONS:
             destructive = True
@@ -1108,7 +1189,6 @@ class RiskClassificationHook(LifecycleHook):
                 reasons.append(f"Raw graph LUT write '{action}' is scoped to {scope}")
             else:
                 level = RiskLevel.HIGH
-                conf_required = True
                 reasons.append(f"Raw graph LUT write '{action}' targets {scope}")
         elif pair in cls._LOW_RISK_ACTIONS:
             level = RiskLevel.LOW
@@ -1191,6 +1271,14 @@ class ResolveStateInspectionHook(LifecycleHook):
         return None
 
 
+def _a_row_was_read_back(value: Any) -> bool:
+    """Whether a row inside an answer says `verified: true` where the answer as a whole does not."""
+    if isinstance(value, dict):
+        return value.get("verified") is True or any(
+            _a_row_was_read_back(inner) for key, inner in value.items() if key != "_operation")
+    return isinstance(value, (list, tuple)) and any(map(_a_row_was_read_back, value))
+
+
 class ReadbackVerificationHook(LifecycleHook):
     """Evaluates readback verification data attached to operation results."""
     name = "readback_verification"
@@ -1201,11 +1289,12 @@ class ReadbackVerificationHook(LifecycleHook):
         if not isinstance(result, dict):
             return None
 
-        # Check if result carries a verification block
-        verif = result.get("verification")
-        if isinstance(verif, dict):
-            contradiction = verif.get("contradiction", False)
-            verified = verif.get("verified", False)
+        # Every shape the operation envelope reads counts here too, or the two
+        # blocks of one response would disagree about the same readback.
+        verif = operation_result.extract_verification(result)
+        if verif["status"] != "unverified" or isinstance(result.get("verification"), dict):
+            contradiction = verif["contradiction"]
+            verified = verif["status"] == "passed"
             if contradiction:
                 logger.warning(
                     f"Readback contradiction detected on {ctx.tool_name}.{ctx.action}: {verif}"
@@ -1217,12 +1306,18 @@ class ReadbackVerificationHook(LifecycleHook):
             }
 
         # Track unverified destructive operations
-        if ctx.risk.destructive and "verification" not in result:
-            return {
-                "readback_checked": False,
-                "status": "unverified",
-                "notice": f"Destructive operation {ctx.tool_name}.{ctx.action} completed without readback verification",
-            }
+        if ctx.risk.destructive:
+            out: Dict[str, Any] = {"readback_checked": False, "status": "unverified"}
+            if operation_result.normalize_status(result) == "failed":
+                return out  # the answer says what went wrong
+            done = f"Destructive operation {ctx.tool_name}.{ctx.action} completed"
+            if _a_row_was_read_back(result):
+                out["notice"] = f"{done}; only part of it was read back, as each row's `verified` says"
+            elif isinstance(result.get("unverified"), str):
+                out["notice"] = f"{done} and could not be checked: {result['unverified']}"
+            else:
+                out["notice"] = f"{done} without readback verification"
+            return out
         return None
 
 
@@ -1230,9 +1325,29 @@ class DriftDetectionHook(LifecycleHook):
     """Detects unexpected timeline duration or track structure drift."""
     name = "drift_detection"
 
-    _DURATION_ALTERING_ACTIONS = {
-        "ripple_delete", "ripple_insert", "auto_cut_silence", "execute_selects",
-        "delete_clips", "cut_clip", "delete_item", "ripple_trim"
+    #: (tool, action) pairs that can lengthen or shorten the current timeline
+    #: by doing what they were asked to do.
+    _DURATION_ALTERING_ACTIONS: Set[Tuple[str, str]] = {
+        *(("timeline", action) for action in (
+            "delete_clips", "move_clips", "copy_clips", "duplicate_clips",
+            "ripple_insert", "apply_cuts", "replace_source_range", "edit_as_copy",
+            "copy_range", "duplicate_range", "overwrite_range", "lift_range",
+            "insert_generator", "insert_fusion_generator", "insert_fusion_composition",
+            "insert_ofx_generator", "insert_title", "insert_fusion_title",
+            "delete_track", "import_into_timeline", "film_stems_return",
+            "auto_align_clips", "subtitle_generation_probe",
+        )),
+        # Deleting a pool clip takes its items off the timeline.
+        *(("media_pool", action) for action in ("append_to_timeline", "delete_clips", "delete_folders")),
+        *(("edit_engine", action) for action in (
+            "execute_swap", "execute_selects", "execute_tighten", "execute_silence_ripple",
+        )),
+        *(("timeline_item", action) for action in ("set_speed", "set_retime", "flatten_multicam")),
+        *(("timeline_item_takes", action) for action in ("select", "finalize")),
+        *(("project_settings", action) for action in ("insert_audio", "generate_speech")),
+        *(("timeline_ai", action) for action in (
+            "create_subtitles", "set_subtitle_preset", "write_captions_live",
+        )),
     }
 
     #: Identity keys that make a duration comparable. If either of these moved,
@@ -1310,9 +1425,8 @@ class DriftDetectionHook(LifecycleHook):
                 pre_dur is not None
                 and post_dur is not None
                 and pre_dur != post_dur
-                and ctx.action not in self._DURATION_ALTERING_ACTIONS
-                and not (ctx.tool_name == "timeline" and ctx.action == "film_stems_return"
-                         and not coerce_bool(ctx.params.get("preview"), True))
+                and ((ctx.tool_name, ctx.action) not in self._DURATION_ALTERING_ACTIONS
+                     or is_preview_only(ctx.tool_name, ctx.action, ctx.params))
             ):
                 warning = (
                     f"Timeline duration drifted unexpectedly from {pre_dur} to {post_dur} frames "
@@ -1359,9 +1473,8 @@ class OperationLogHook(LifecycleHook):
             result=result,
             risk=ctx.risk.to_dict(),
         )
-        operation_log.write_record(record)
         return {
-            "logged": operation_log.operation_log_enabled(),
+            "logged": operation_log.write_record(record),
             "operation_id": record["operation_id"],
             "path": operation_log.operation_log_path(),
         }

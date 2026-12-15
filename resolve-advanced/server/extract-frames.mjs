@@ -27,6 +27,7 @@ const require = createRequire(import.meta.url);
 const { sameFile, writeThrough } = require('../vendor/atomic-write.js');
 const { selectFrame } = require('../vendor/ffmpeg-filter.js');
 const { ffmpegInput, ffprobeInput } = require('../vendor/local-media.js');
+const { timecodeToFrames } = require('../vendor/drp-format/seq-container-builder');
 
 // color_transfer values that are DISPLAY-referred (SDR + HDR display). Camera log
 // (SLog3/LogC/RedLog) is NOT in ffmpeg's enum — it shows as 'unknown' → we refuse unless asserted.
@@ -119,23 +120,28 @@ export function resolvePosition(at, probe) {
   if (typeof at === 'number') return Math.max(0, Math.round(at));
   if (at == null || at === 'midpoint') return Math.max(0, Math.floor((probe.frameCount || 1) / 2));
   if (typeof at === 'string' && at.includes(':')) {
-    // TC HH:MM:SS:FF → frame index via fps
-    const parts = at.split(':').map(Number);
-    if (parts.length === 4 && probe.fps) {
-      const [h, m, s, f] = parts;
-      return Math.max(0, Math.round((h * 3600 + m * 60 + s) * probe.fps) + f);
+    try {
+      if (probe.fps) return timecodeToFrames(at, probe.fps);
+    } catch (err) {
+      throw new Error(`extract_frames: cannot resolve position '${at}': ${err.message}`);
     }
   }
   throw new Error(`extract_frames: cannot resolve position '${at}'`);
 }
 
+// The frame is found by decoding from the start, so a late frame of a long file takes minutes.
+const EXTRACT_TIMEOUT_MS = 10 * 60 * 1000;
+
 function runFfmpegToFile(args, ffmpegPath) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'], timeout: EXTRACT_TIMEOUT_MS, killSignal: 'SIGKILL' });
     const err = [];
     proc.stderr.on('data', (d) => err.push(d));
     proc.on('error', reject);
-    proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${Buffer.concat(err).toString().slice(-300)}`))));
+    proc.on('close', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${signal ? `ffmpeg was stopped (${signal})` : `ffmpeg exited ${code}`}: ${Buffer.concat(err).toString().slice(-300)}`));
+    });
   });
 }
 

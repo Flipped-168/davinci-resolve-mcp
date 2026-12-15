@@ -58,12 +58,20 @@ ALLOWED = {
     ("utils/media_analysis.py", "build_analysis_index", "replace"):
         "SQLite builds the index in a mkstemp file, which this moves into place",
     ("utils/output_paths.py", "write_atomically", "open"): "mode x: the staging file this helper hands out",
-    ("utils/page_lock.py", "page_lock", "fdopen"): "private_state.open_private",
+    ("utils/panel_transcripts.py", "set_aside", "rename"):
+        "sets replaced edits aside under a name it found free, in the same folder",
+    ("utils/timeline_versioning.py", "_import_drt", "copyfile"): _TEMP,
     ("utils/private_state.py", "_replace", "replace"): "the rename every helper uses",
     ("utils/private_state.py", "write_private_file", "fdopen"): "the private-file helper itself",
     ("utils/private_state.py", "open_private_log", "fdopen"): "private_state.open_private",
     ("utils/resolve211_encryption.py", "encrypt_dctl", "EncryptDCTL"): _TEMP,
     ("utils/resolve211_encryption.py", "encrypt_dctl", "fdopen"): "O_EXCL on a confined path",
+    ("utils/resolve_bridge.py", "_compact", "fdopen"):
+        "the bridge's own record of request ids; runs inside Resolve, where the helpers cannot be imported; O_EXCL",
+    ("utils/resolve_bridge.py", "_compact", "replace"): "the same: moves that new file into place",
+    ("utils/drt_clip_edit.py", "edit_clips", "ZipFile"): "in memory (a BytesIO), read back before anything is written",
+    ("utils/drt_clip_edit.py", "edit_clips", "open"): "mode x: a new file in the staging folder its caller made",
+    ("utils/timeline_copy_edit.py", "edit_as_copy", "Export"): _TEMP,
     ("utils/subtitle_live.py", "_capture_installed_preset", "Export"): _TEMP,
     ("utils/subtitle_live.py", "_revise", "Export"): _TEMP,
     ("utils/subtitle_live.py", "_read_track", "Export"): _TEMP,

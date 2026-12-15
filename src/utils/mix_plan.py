@@ -60,7 +60,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from . import delivery_targets, loudness_parse
 from .local_media import MediaInputRefused, ffmpeg_input, ffprobe_input
 from .output_paths import write_atomically
-from .proc import option_like_path_error, safe_popen
+from .proc import option_like_path_error, safe_popen, safe_run
 
 try:
     import numpy as _np
@@ -126,7 +126,7 @@ parse_loudness = loudness_parse.parse_loudness
 
 
 def _run(args: Sequence[str]) -> Tuple[int, bytes, str]:
-    process = subprocess.run(
+    process = safe_run(
         list(args), stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=600
     )
     return process.returncode, process.stdout, process.stderr.decode("utf-8", "replace")
@@ -140,6 +140,12 @@ def _stem(build: Any, path: str) -> List[str]:
         raise MixPlanError(str(exc)) from exc
 
 
+def _require_finished(code: int, path: str) -> None:
+    """ffmpeg stopped part way still reports, on the part it read; that is not a measurement."""
+    if code != 0:
+        raise MixPlanError(f"could not measure {os.path.basename(path)}: ffmpeg failed (exit {code})")
+
+
 def measure(path: str) -> Dict[str, Any]:
     """Integrated LUFS, loudness range, and true peak for one file."""
     _require()
@@ -149,21 +155,23 @@ def measure(path: str) -> Dict[str, Any]:
         ["ffmpeg", "-nostdin", "-v", "info", "-nostats", *_stem(ffmpeg_input, path),
          "-filter_complex", "ebur128=peak=true", "-f", "null", "-"]
     )
+    _require_finished(code, path)
     parsed = parse_loudness(stderr)
     if parsed["integrated_lufs"] is None:
         raise MixPlanError(
             f"could not measure loudness of {os.path.basename(path)} "
-            f"(no audio stream, or ffmpeg produced no ebur128 summary; exit {code})"
+            "(ffmpeg produced no ebur128 summary)"
         )
     return {"path": path, **parsed}
 
 
 def _speech_regions(path: str, duration: float) -> List[Dict[str, float]]:
     """Regions where the dialogue stem is NOT silent — the complement of silencedetect."""
-    _, _, stderr = _run(
+    code, _, stderr = _run(
         ["ffmpeg", "-nostdin", "-v", "info", "-nostats", *_stem(ffmpeg_input, path), "-af",
          f"silencedetect=noise={SILENCE_NOISE_DB}dB:d={SILENCE_MIN_S}", "-f", "null", "-"]
     )
+    _require_finished(code, path)
     starts = [float(value) for value in re.findall(r"silence_start:\s*(-?[0-9.]+)", stderr)]
     ends = [float(value) for value in re.findall(r"silence_end:\s*([0-9.]+)", stderr)]
 

@@ -61,8 +61,11 @@ Supported placement controls:
 - `record_frame`
 - `record_frame_offset`
 
-`copy_clips` is an alias for duplication. `move_clips` duplicates successfully
-first, then deletes the original source items.
+`copy_clips` is an alias for duplication. `move_clips` copies first, compares the
+copy with the original (place, source range, properties, grade, markers, takes),
+and deletes the original only when everything matches. On a mismatch, or when
+Resolve would not answer, the copy is removed and the original stays.
+`replace_source_range` and `edit_engine` swaps use the same sequence.
 
 ### Linked audio
 
@@ -192,7 +195,9 @@ The kernel above restructures a *running* timeline. The companion advanced serve
 timelines and reasons over editorial interchange with **no Resolve running**:
 
 - **`editorial`** — `parse_interchange` (EDL/OTIO/XMEML natively; **AAF via pyaaf2**,
-  multi-layer Avid turnovers included — honest refuse only when pyaaf2 is absent),
+  multi-layer Avid turnovers included — honest refuse only when pyaaf2 is absent;
+  a file with several sequences needs `sequenceName` or `sequenceIndex`, and what
+  could not be read is named in `dropped`),
   `turnover_changelist` (moved/retimed/trimmed/replaced/new/gone between two cuts PLUS
   the junction diff — transitions added/dropped/changed with fade in/out and span deltas,
   CMX carriers and BL fade legs folded in — with timing silent-lie guards),

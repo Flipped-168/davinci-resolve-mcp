@@ -114,6 +114,8 @@ capability reports.
 The default adapter contract uses `GET /health` with `{"status":"ok"}` and
 `POST /stt`. Its JSON request includes `audio`, `output_path`, `format`,
 `verbose`, `allow_download`, and optional `model` and `language` fields.
+`output_path` lies in a folder made for that one request and removed when it ends;
+the transcript is taken from the response, never from there.
 `request_body` adds adapter-specific values, while `field_map` renames standard
 request fields. The response may return a transcript object, a JSON-encoded
 transcript string, or plain text under `response_field` (default
@@ -174,6 +176,11 @@ not the primary dial.
   (3–80). Best coverage with a bounded cost.
 - **Thorough (uncapped)** (`adaptive`) — content-aware with no per-clip ceiling
   (up to the absolute 512-frame hard cap). Use only when clips are short or few.
+
+  When a limit gives fewer frames than the mode wanted, the clip's result (and
+  the `motion` block of its report) has `sampling_limit: {frames_wanted, frames_used}`
+  and a warning. A `max_analysis_frames`
+  above 512 is lowered, and the plan says so in `warnings`.
 
 Tunables (`frames_per_minute`, `frame_floor`, `frame_ceiling`) apply to Balanced
 and Thorough. The first time you analyze without a saved default, the tool returns
@@ -327,7 +334,7 @@ deferred-vision payload in `manifest.clips[*].visual`:
   "success": true,
   "status": "pending_host_analysis",
   "provider": "host_chat_paths",
-  "vision_token": "<16-char hash>",
+  "vision_token": "<16 characters, new for every run>",
   "frame_paths": [
     "/Users/.../analysis/.../clips/<clip-dir>/frames/sampled_0001.jpg",
     "..."
@@ -382,12 +389,14 @@ produces JSON matching the `prompt`, then calls:
 }
 ```
 
-`commit_vision` validates the token (rejects stale commits if the analysis has
-been re-run), normalizes the visual payload against the schema, rewrites
+`commit_vision` requires the token of the latest run (an answer to an earlier
+run, or one without a token, is refused unless `force=true`), refuses an answer that
+reports a failure or describes nothing, normalizes the visual payload against the schema, rewrites
 `visual.json` / `analysis.json` / `clip_analysis_markers.json`, refreshes the
 SQLite index entry, and — for Resolve-target clips — publishes metadata and
 Media Pool clip markers automatically. The response includes a
-`metadata_publish` block reporting the publish outcome.
+`metadata_publish` block reporting the publish outcome. Pass `dry_run=true` to see the
+merged report and the metadata without storing or writing anything; the token stays good.
 
 **Shot-level descriptions are required, not optional.** The host chat must
 return one `shot_descriptions` entry per `shot_index` in `shot_table`:

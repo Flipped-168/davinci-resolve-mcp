@@ -1388,6 +1388,12 @@ def _cmd_doctor(json_mode: bool) -> int:
         checks["resolve_scripting_preference"] = resolve_runtime.scripting_preference()
     except Exception as exc:
         checks["resolve_scripting_preference"] = {"error": str(exc)}
+    try:
+        from src.utils import running_servers
+
+        checks["running_servers"] = running_servers.report()
+    except Exception as exc:
+        checks["running_servers"] = {"error": str(exc)}
 
     if json_mode:
         return _emit(_envelope(ok=True, tool="doctor", data=checks), json_mode=True, exit_code=EXIT_OK)
@@ -2061,11 +2067,6 @@ def _cmd_api(args: List[str], json_mode: bool) -> int:
     )
 
 
-#: Documented as taking dry_run, but only part of the work honours it: commit_vision
-#: stores the analysis and spends its token, and dry_run reaches the metadata write alone.
-_PARTIAL_DRY_RUN = frozenset({("media_analysis", "commit_vision")})
-
-
 def _describe_action(tool_name: str, tool_spec: ToolSpec, action_spec: ActionSpec, json_mode: bool) -> int:
     describe_payload = action_spec.to_dict(tool_name)
     if tool_spec.conventions:
@@ -2157,7 +2158,7 @@ def _execute_action(
             )
 
     if meta["dry_run"]:
-        if "dry_run" in documented and (tool_name, action_name) not in _PARTIAL_DRY_RUN:
+        if "dry_run" in documented:
             params["dry_run"] = True
         else:
             return _emit(

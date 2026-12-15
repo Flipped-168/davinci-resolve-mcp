@@ -35,7 +35,9 @@ import time
 import uuid
 from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple
 
-from src.utils import analysis_runs, brain_edits, log_paths, media_pool_changes, timeline_versioning
+from src.utils import (
+    analysis_runs, brain_edits, change_journal, crash_notes, log_paths, media_pool_changes, timeline_versioning,
+)
 from src.utils.api_truth import API_TRUTH, traps_for, trap_notice
 from src.utils.bool_params import coerce_bool, explicit_bool_param, recognised_bool
 from src.utils.execution_lifecycle import (
@@ -211,7 +213,9 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
                                   "safe_set_current_database", "safe_set_project_settings",
                                   "import_project", "safe_project_import", "restore",
                                   "safe_project_restore", "safe_project_export", "save",
-                                  "close"}),
+                                  "close",
+                                  # Only with try_write=true.
+                                  "probe_project_settings", "project_boundary_report"}),
     "project_settings": frozenset({"delete_color_group", "set_setting", "set_preset",
                                    "apply_fairlight_preset", "load_burnin_preset",
                                    "insert_audio", "reset_intellisearch_analysis",
@@ -243,6 +247,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "append_to_timeline",
         "setup_multicam_timeline",
         "create_multicam_clip",
+        "create_multicam_clips",
         "create_stereo_clip",
         "import_bounded_media",
         "auto_sync_audio",
@@ -289,6 +294,7 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "copy_clips",
         "ripple_insert",
         "replace_source_range",
+        "edit_as_copy",
         "copy_range",
         "duplicate_range",
         "overwrite_range",
@@ -338,6 +344,10 @@ DESTRUCTIVE_ACTIONS_BY_TOOL: Dict[str, FrozenSet[str]] = {
         "bulk_set_item_properties",
         "bulk_set_title_text",
         "apply_look_to_items",
+        # Probes that write: the subtitle one only with allow_generate=true
+        # (WRITE_FLAG_DEFAULT_FALSE_ACTIONS), the round trip always.
+        "subtitle_generation_probe",
+        "probe_interchange_roundtrip",
     }),
     "timeline_markers": frozenset({
         "copy_annotations",
@@ -519,6 +529,8 @@ NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     # Files written from the timeline and stills grabbed into the gallery:
     # the cut is unchanged.
     ("timeline", "author_offline"),
+    # Adds a timeline from the exported file and deletes it again.
+    ("timeline", "probe_interchange_roundtrip"),
     ("timeline_ai", "grab_still"),
     ("timeline_ai", "grab_all_stills"),
     ("edit_engine", "generate_captions"),
@@ -555,12 +567,27 @@ MEDIA_POOL_CHANGE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
 #: Actions of non-timeline tools that change a timeline's cut. They archive
 #: the timeline they edit (and leave a brain_edits row) like a timeline tool's
 #: write, instead of the pool-change path (`media_pool`) or no archive at all
-#: (NON_TIMELINE_WRITE_TOOLS). Both write onto the current timeline, which is
+#: (NON_TIMELINE_WRITE_TOOLS). They write onto the current timeline, which is
 #: the one the archive copies.
 TIMELINE_EDITS_FROM_OTHER_TOOLS: FrozenSet[Tuple[str, str]] = frozenset({
     ("media_pool", "append_to_timeline"),
+    ("project_settings", "apply_fairlight_preset"),
     ("project_settings", "insert_audio"),
 })
+
+
+def _edits_timeline_from_other_tool(
+    tool_name: str, action: str, params: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if (tool_name, action) == ("project_settings", "generate_speech"):
+        # Generated speech goes to the media pool unless the settings place it.
+        params = params if isinstance(params, dict) else {}
+        for key in ("speech_generation_settings", "speechGenerationSettings", "settings"):
+            settings = params.get(key)
+            if settings is not None:
+                return isinstance(settings, dict) and bool(settings.get("AddToTimeline"))
+        return False
+    return (tool_name, action) in TIMELINE_EDITS_FROM_OTHER_TOOLS
 
 
 # ── Strict-mode allowlist ───────────────────────────────────────────────────
@@ -645,6 +672,7 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("timeline", "apply_cuts"),
     ("timeline", "ripple_insert"),
     ("timeline", "replace_source_range"),
+    ("timeline", "edit_as_copy"),
     ("timeline_ai", "create_subtitles"),
     ("timeline_ai", "set_subtitle_preset"),
     ("timeline_ai", "write_captions_live"),
@@ -680,6 +708,10 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("project_manager", "safe_project_restore"),
     ("project_manager", "safe_set_current_database"),
     ("project_manager", "safe_set_project_settings"),
+    ("project_manager", "probe_project_settings"),
+    ("project_manager", "project_boundary_report"),
+    ("timeline", "subtitle_generation_probe"),
+    ("timeline", "probe_interchange_roundtrip"),
     ("render", "safe_quick_export"),
     ("render", "safe_set_render_settings"),
     ("resolve_control", "clear_executions"),
@@ -689,6 +721,7 @@ NATIVE_DRY_RUN_ACTIONS: frozenset = frozenset({
     ("timeline", "safe_auto_sync_audio"),
     ("timeline", "safe_set_audio_properties"),
     ("media_pool", "apply_clip_data"),
+    ("media_pool", "create_multicam_clips"),
     ("media_pool", "copy_clip_annotations"),
     ("media_pool", "copy_metadata"),
     ("media_pool", "normalize_metadata"),
@@ -973,6 +1006,11 @@ GRANULAR_TIMELINE_WRITES_ELSEWHERE: FrozenSet[str] = frozenset({
     "set_timeline_item_use_timeline_for_output_blanking",
     "normalize_timeline_audio_level",
     "auto_align_timeline_clips",
+    "set_timeline_item_speed",
+    "set_timeline_item_fades",
+    "append_to_timeline",
+    "setup_multicam_timeline",
+    "insert_audio_to_current_track",
 })
 
 #: Granular writes that name the timelines they change: tool -> id-list param.
@@ -1011,7 +1049,9 @@ def register_timeline_lock_check(fn: Optional[_TimelineLockCheck]) -> None:
     _TIMELINE_LOCK_CHECK = fn
 
 
-def writes_current_timeline(tool_name: str, action: str) -> bool:
+def writes_current_timeline(
+    tool_name: str, action: str, params: Optional[Dict[str, Any]] = None,
+) -> bool:
     """True when this registered write changes the pinned or current timeline.
 
     The same split the wrapper makes before archiving: media-pool changes and
@@ -1021,10 +1061,10 @@ def writes_current_timeline(tool_name: str, action: str) -> bool:
     key = (tool_name, action)
     if key in LOCKED_TIMELINE_EXTRA_WRITES:
         return True
-    if (tool_name == "media_pool" and key not in TIMELINE_EDITS_FROM_OTHER_TOOLS) \
+    if _edits_timeline_from_other_tool(tool_name, action, params):
+        return True
+    if tool_name == "media_pool" or tool_name in NON_TIMELINE_WRITE_TOOLS \
             or key in MEDIA_POOL_CHANGE_ACTIONS:
-        return False
-    if tool_name in NON_TIMELINE_WRITE_TOOLS and key not in TIMELINE_EDITS_FROM_OTHER_TOOLS:
         return False
     return key not in NON_MUTATING_TIMELINE_ACTIONS
 
@@ -1043,7 +1083,7 @@ def _timeline_lock_block(tool_name: str, action: str,
             ids = [str(t) for t in raw] if isinstance(raw, (list, tuple)) else (
                 [str(raw)] if raw else [])
             return _TIMELINE_LOCK_CHECK(tool_name, action, params, timeline_ids=ids)
-        if not writes_current_timeline(tool_name, action):
+        if not writes_current_timeline(tool_name, action, params):
             return None
         return _TIMELINE_LOCK_CHECK(tool_name, action, params)
     except Exception as exc:  # the check must never break the write it guards
@@ -1331,6 +1371,13 @@ def _resolve_versioning_context() -> Optional[Tuple[Any, Any, str, Optional[str]
 # ── Action analysis_run_id source ────────────────────────────────────────────
 
 
+def _run_idle_timeout() -> float:
+    try:
+        return float(_read_preference("versioning_auto_run_idle_timeout_seconds", default=90))
+    except (TypeError, ValueError):
+        return 90.0
+
+
 def _extract_analysis_run_id(params: Optional[Dict[str, Any]], project_root: Optional[str] = None) -> str:
     """Resolve the analysis_run_id for this call.
 
@@ -1349,12 +1396,8 @@ def _extract_analysis_run_id(params: Optional[Dict[str, Any]], project_root: Opt
             return str(rid)
     if project_root:
         try:
-            timeout = float(_read_preference("versioning_auto_run_idle_timeout_seconds", default=90))
-        except Exception:
-            timeout = 90.0
-        try:
             return analysis_runs.ensure_auto_run_for_destructive(
-                project_root=project_root, idle_timeout_seconds=timeout,
+                project_root=project_root, idle_timeout_seconds=_run_idle_timeout(),
             )
         except Exception as exc:
             logger.debug("auto-run open failed; falling back to ephemeral id: %s", exc)
@@ -1749,8 +1792,13 @@ def granular_destructive_op(
                 )
                 return _block_for(fn, locked)
 
+            operation = f"granular.{action}"
+            refused = _crash_block(operation, "granular", action, params)
+            if refused is not None:
+                return _block_for(fn, refused)
+
             try:
-                result = fn(*args, **kwargs)
+                result = change_journal.run(operation, params, lambda: fn(*args, **kwargs), start=True)
             except BaseException as exc:
                 # A call that reached Resolve and then failed used to leave no row
                 # at all. The audit log is this surface's only record of what ran,
@@ -1792,6 +1840,40 @@ def granular_destructive_op(
         return _inner
 
     return decorator
+
+
+def journaled_granular_write(tool_name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+    """A granular write without the hook above (create, add, import...), written down like the rest."""
+    if inspect.iscoroutinefunction(fn) or getattr(fn, "__granular_destructive__", None):
+        return fn
+    operation = f"granular.{tool_name}"
+
+    @functools.wraps(fn)
+    def journaled(*args: Any, **kwargs: Any) -> Any:
+        refused = _crash_block(operation, "granular", tool_name, kwargs, override_param=False)
+        if refused is not None:
+            return _block_for(fn, refused)
+        return change_journal.run(operation, [args, kwargs], lambda: fn(*args, **kwargs), start=True)
+
+    return journaled
+
+
+def _is_change(tool_name: str, action: str, params: Optional[Dict[str, Any]]) -> bool:
+    """Does this call write? `is_destructive` without the question of an archive."""
+    return (action in DESTRUCTIVE_ACTIONS_BY_TOOL.get(tool_name, frozenset())
+            and not _explicit_dry_run_requested(params)
+            and not _payload_is_plan_only(tool_name, action, params))
+
+
+def _crash_block(operation: str, tool_name: str, action: str, params: Any,
+                 *, override_param: bool = True) -> Optional[Dict[str, Any]]:
+    """The refusal of a call this Resolve build keeps crashing in, or None."""
+    refused = crash_notes.refusal(operation, params, override_param=override_param)
+    if refused is not None:
+        _audit_security_event(
+            operation_id=f"op_{uuid.uuid4().hex[:12]}", tool_name=tool_name, action=action,
+            risk_level=RiskLevel.HIGH.value, status="blocked", params=params, reason="crashed_before")
+    return refused
 
 
 def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -1866,7 +1948,14 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                         recognised=False,
                     )
 
-            if not is_destructive(tool_name, action, params):
+            # A notes-only edit takes no archive. It is still a write, so the
+            # lock, safe mode and the audit log apply to it like to any other.
+            notes_only = (
+                action in DESTRUCTIVE_ACTIONS_BY_TOOL.get(tool_name, frozenset())
+                and _payload_only_touches_no_archive_keys(tool_name, action, params)
+            )
+            if not notes_only and not is_destructive(tool_name, action, params):
+                change_journal.start_change()  # a change that needs no archive; nothing for a read
                 return fn(action, params, *args, **kwargs)
 
             operation_id = f"op_{uuid.uuid4().hex[:12]}"
@@ -1880,6 +1969,8 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                 # let the exception continue untouched (the granular hook does
                 # the same). `context` keeps what the success row would have
                 # said (archive_failed, confirm-token issuance) on the failure row.
+                if context != "during_confirm_token_issue":
+                    change_journal.start_change()
                 try:
                     return fn(action, params, *args, **kwargs)
                 except BaseException as exc:
@@ -1938,16 +2029,18 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     recognised=risk_recognised,
                 )
 
+            edits_timeline = _edits_timeline_from_other_tool(tool_name, action, params)
             pool_change = (
-                (tool_name == "media_pool" and (tool_name, action) not in TIMELINE_EDITS_FROM_OTHER_TOOLS)
+                (tool_name == "media_pool" and not edits_timeline)
                 or (tool_name, action) in MEDIA_POOL_CHANGE_ACTIONS
             )
             if not pool_change and (
-                (tool_name in NON_TIMELINE_WRITE_TOOLS
-                 and (tool_name, action) not in TIMELINE_EDITS_FROM_OTHER_TOOLS)
+                notes_only
+                or (tool_name in NON_TIMELINE_WRITE_TOOLS and not edits_timeline)
                 or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS
             ):
-                skipped_reason = ("not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
+                skipped_reason = ("notes_only" if notes_only
+                                  else "not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
                                   else "source_timeline_unchanged")
                 result = _call_audited()
                 _audit_security_event(
@@ -2028,7 +2121,9 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                         "error": (
                             f"strict mode: '{tool_name}.{action}' refuses to run because the "
                             "version-on-mutate context (project_root) couldn't be resolved. "
-                            "Open a project in Resolve, or pass strict=false to override."
+                            "Open a project in Resolve and retry"
+                            + (", or leave out strict=true." if not is_strict_required(
+                                tool_name, action, {**(params or {}), "strict": None}) else ".")
                         ),
                     },
                     operation_id=operation_id,
@@ -2120,9 +2215,11 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             except Exception as exc:
                 logger.debug("pre-capture failed: %s", exc)
 
+            # Before the archive: that already changes the project.
+            change_journal.start_change(timeline_before_id)
             archive_result: Dict[str, Any] = {"archived": False}
             archive_exc: Optional[Exception] = None
-            auto_save = bool(_read_preference(
+            auto_save = _coerce_bool(_read_preference(
                 "timeline_versioning_auto_save_after_archive", False,
             ))
             try:
@@ -2134,6 +2231,8 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     reason=f"{tool_name}.{action}",
                     initiator=initiator,
                     auto_save=auto_save,
+                    archives_after=analysis_runs.archives_count_after(
+                        project_root, run_id, idle_timeout_seconds=_run_idle_timeout()),
                 )
             except Exception as exc:
                 archive_exc = exc
@@ -2362,7 +2461,14 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     and not _explicit_dry_run_requested(params)
                 ):
                     return _trap_block_response(tool_name, action, blocking)
-            return _attach_trap_notices(_inner(action, params, *args, **kwargs), traps)
+            if not _is_change(tool_name, action, params):
+                return _attach_trap_notices(_inner(action, params, *args, **kwargs), traps)
+            operation = f"{tool_name}.{action}"
+            refused = _crash_block(operation, tool_name, action, params)
+            if refused is not None:
+                return refused
+            return _attach_trap_notices(change_journal.run(
+                operation, params, lambda: _inner(action, params, *args, **kwargs)), traps)
 
         wrapper.__wrapped_tool_name__ = tool_name  # type: ignore[attr-defined]
         wrapper.__is_destructive_wrapped__ = True  # type: ignore[attr-defined]

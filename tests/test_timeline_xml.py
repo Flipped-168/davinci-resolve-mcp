@@ -13,6 +13,7 @@ from unittest import mock
 from src.utils.timeline_xml import (
     analyze_timeline_xml,
     sanitize_timeline_xml,
+    _disk_to_pathurl,
     _pathurl_to_disk,
 )
 from src.utils import timeline_xml
@@ -74,6 +75,16 @@ class TimelineXmlSanitizeTest(unittest.TestCase):
         self.assertEqual(_pathurl_to_disk("file:///a%20b/c.mov"), "/a b/c.mov")
         self.assertIsNone(_pathurl_to_disk(None))
 
+    def test_disk_to_pathurl_is_a_url_for_every_kind_of_path(self):
+        for disk, url in (
+            ("/a b/c#1.mov", "file://localhost/a%20b/c%231.mov"),
+            ("C:\\My Clips\\a.mov", "file://localhost/C%3A/My%20Clips/a.mov"),
+            ("D:/x/a.mov", "file://localhost/D%3A/x/a.mov"),
+            ("\\\\server\\share\\a b.mov", "file://server/share/a%20b.mov"),
+        ):
+            with self.subTest(disk=disk):
+                self.assertEqual(_disk_to_pathurl(disk), url)
+
     def test_pathurl_to_disk_windows_drive_letter(self):
         # Premiere on Windows writes file://localhost/C%3a/dir/clip.mov
         with mock.patch.object(timeline_xml, "_IS_WINDOWS", True):
@@ -83,6 +94,10 @@ class TimelineXmlSanitizeTest(unittest.TestCase):
             )
             self.assertEqual(_pathurl_to_disk("file:///d:/x/y.mov"), "d:/x/y.mov")
             self.assertEqual(_pathurl_to_disk("file://localhost/C%3a"), "C:")
+            self.assertEqual(_pathurl_to_disk("file://server/share/a%20b.mov"), "//server/share/a b.mov")
+            self.assertEqual(_pathurl_to_disk("file://C:/x/y.mov"), "C:/x/y.mov")
+            # what this server wrote on Windows up to 7.1.2
+            self.assertEqual(_pathurl_to_disk("file://localhostC%3A%5CUsers%5Ca%20b.mov"), "C:\\Users\\a b.mov")
             # not a drive letter: left alone
             self.assertEqual(_pathurl_to_disk("file://localhost/a%20b/c.mov"), "/a b/c.mov")
             self.assertEqual(_pathurl_to_disk("file://localhost/ab:/c.mov"), "/ab:/c.mov")
@@ -140,6 +155,51 @@ class TimelineXmlSanitizeTest(unittest.TestCase):
             fh.write('<?xml version="1.0"?><xmeml version="4"></xmeml>')
         with self.assertRaises(ValueError):
             analyze_timeline_xml(p)
+
+
+    def test_a_server_share_keeps_its_server_name(self):
+        with mock.patch.object(timeline_xml, "_IS_WINDOWS", True):
+            self.assertEqual(_pathurl_to_disk("file://server/share/a%20b.mov"), "//server/share/a b.mov")
+            self.assertEqual(_pathurl_to_disk("file:////server/share/a.mov"), "//server/share/a.mov")
+        self.assertEqual(_pathurl_to_disk("FILE://LOCALHOST/a.mov"), "/a.mov")
+
+    def test_a_path_survives_the_trip_through_a_url(self):
+        for windows, path, url in (
+            (False, "/Volumes/a b/c#1.mov", "file://localhost/Volumes/a%20b/c%231.mov"),
+            (True, "C:\\dir\\a b.mov", "file://localhost/C%3A/dir/a%20b.mov"),
+            (True, "\\\\server\\share\\a.mov", "file://server/share/a.mov"),
+        ):
+            with self.subTest(path=path), mock.patch.object(timeline_xml, "_IS_WINDOWS", windows):
+                self.assertEqual(timeline_xml._disk_to_pathurl(path), url)
+                self.assertEqual(_pathurl_to_disk(url), path.replace("\\", "/"))
+
+    def _nested(self):
+        present = "file://localhost" + urllib.parse.quote(self.present)
+        inner = (
+            '<sequence id="seq2"><name>INNER</name><media><video><track>'
+            f'<clipitem id="in1"><name>good</name><file id="f9"><pathurl>{present}</pathurl></file></clipitem>'
+            '<clipitem id="in2"><name>gone</name><file id="f8"><pathurl>file://localhost/nowhere/gone.mov</pathurl></file></clipitem>'
+            "</track></video></media></sequence>"
+        )
+        path = os.path.join(self.tmp, "nested.xml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                '<xmeml version="4"><sequence><name>OUTER</name><media><video><track>'
+                f'<clipitem id="n1"><name>INNER</name><start>0</start><end>48</end>{inner}</clipitem>'
+                '<clipitem id="n2"><name>Title</name></clipitem>'
+                "</track></video></media></sequence></xmeml>"
+            )
+        return path
+
+    def test_a_nested_sequence_is_kept_and_named_not_removed_as_a_generator(self):
+        path = self._nested()
+        for rep in (analyze_timeline_xml(path), sanitize_timeline_xml(path, out_dir=self.tmp)):
+            self.assertEqual(rep["nested_sequences"], [{"name": "INNER", "track_type": "video"}])
+            self.assertEqual([g["name"] for g in rep["generators"]], ["Title"])
+            self.assertEqual([m["name"] for m in rep["missing_media"]], ["gone"])
+            self.assertEqual((rep["clip_total"], rep["kept"]), (4, 2))
+        left = [ci.get("id") for ci in ET.fromstring(open(rep["output_path"], encoding="utf-8").read()).iter("clipitem")]
+        self.assertEqual(left, ["n1", "in1"])
 
 
 if __name__ == "__main__":

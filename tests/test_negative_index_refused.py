@@ -40,6 +40,7 @@ class _Album:
 
     def DeleteStills(self, stills):
         self.deleted.extend(stills)
+        self.stills = [still for still in self.stills if still not in stills]
         return True
 
     def GetLabel(self, still):
@@ -111,7 +112,7 @@ class CompoundGalleryNegativeIndex(unittest.TestCase):
     def test_delete_stills_still_deletes_valid_indices(self):
         out, _, first, _ = self._call(server.gallery_stills, "delete_stills",
                                       {"still_indices": [0, 2]})
-        self.assertEqual(out, {"success": True})
+        self.assertEqual(out, {"success": True, "verified": True})
         self.assertEqual(first.deleted, ["s0", "s2"])
 
     def test_negative_album_index_is_refused(self):
@@ -163,7 +164,7 @@ class GranularGalleryNegativeIndex(unittest.TestCase):
     def test_delete_stills_from_album_still_deletes_valid_indices(self):
         out, _, first, _ = self._call(ggallery.delete_stills_from_album,
                                       album_index=0, still_indices=[1])
-        self.assertEqual(out, {"success": True})
+        self.assertEqual(out, {"success": True, "verified": True})
         self.assertEqual(first.deleted, ["s1"])
 
     def test_negative_album_and_still_indices_are_refused(self):

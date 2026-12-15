@@ -35,6 +35,9 @@ class FakeFolder:
     def GetSubFolderList(self):
         return list(self._subs)
 
+    def GetClipList(self):
+        return []
+
 
 class FakeMP:
     """Records what was actually handed to Resolve, so a partial batch shows up."""
@@ -52,10 +55,18 @@ class FakeMP:
 
     def DeleteFolders(self, folders):
         self.deleted = list(folders)
+        self._take_out(folders, self._root)
         return True
+
+    def _take_out(self, folders, parent):
+        parent._subs = [sub for sub in parent._subs if sub not in folders]
+        for sub in parent._subs:
+            self._take_out(folders, sub)
 
     def MoveFolders(self, folders, target):
         self.moved = (list(folders), target)
+        self._take_out(folders, self._root)
+        target._subs += folders
         return True
 
 

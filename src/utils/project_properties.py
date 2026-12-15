@@ -14,6 +14,8 @@ import json
 from typing import Dict, List, Any, Optional, Union
 
 from src.utils.resolve_probe import has_method
+from src.utils.timeline_identity import timeline_id
+from src.utils.verified_write import verified_write
 
 # Configure logging
 logger = logging.getLogger("davinci-resolve-mcp.project_properties")
@@ -29,15 +31,13 @@ PROJECT_PROPERTY_TYPES = {
     "timelineInterlaceProcessing": "int",
     
     # Color settings
-    "colorScienceMode": "int",
-    "timelineColorSpace": "string",
-    "timelineGamma": "string",
-    "inputDRT": "string",
-    "outputDRT": "string",
+    "colorScienceMode": "string",
+    "colorSpaceInput": "string",
+    "colorSpaceTimeline": "string",
+    "colorSpaceOutput": "string",
     
     # Image processing
-    "superScaleEnabled": "bool",
-    "superScaleQuality": "int",
+    "superScale": "int",
     "noiseReductionEnabled": "bool",
     "noiseReductionMode": "int",
     "noiseReductionValue": "float",
@@ -55,6 +55,19 @@ PROJECT_PROPERTY_TYPES = {
     "ProxyQuality": "int",
     "TimelineCacheMode": "int",
 }
+
+# superScale is one number, not a switch and a quality (resolve_scripting_api.txt).
+SUPERSCALE_NAMES = {0: "Auto", 1: "No scaling", 2: "2x", 3: "3x", 4: "4x"}
+
+COLOR_SCIENCE_NAMES = {
+    "davinciYRGB": "DaVinci YRGB",
+    "davinciYRGBColorManagedv2": "DaVinci YRGB Color Managed",
+    "acescct": "ACEScct",
+}
+
+#: Rates that have no drop-frame form.
+_NEVER_DROP_FRAME = frozenset({"16", "18", "23.976", "24", "24.0", "25", "25.0", "47.952", "48", "48.0", "50", "50.0"})
+
 
 def get_all_project_properties(project_obj) -> Dict[str, Any]:
     """
@@ -139,7 +152,7 @@ def get_project_property(project_obj, property_name: str) -> Any:
         logger.error(f"Error getting project property {property_name}: {str(e)}")
         return {"error": f"Error getting project property: {str(e)}"}
 
-def set_project_property(project_obj, property_name: str, property_value: Any) -> bool:
+def set_project_property(project_obj, property_name: str, property_value: Any) -> Dict[str, Any]:
     """
     Set a project property value.
     
@@ -149,10 +162,10 @@ def set_project_property(project_obj, property_name: str, property_value: Any) -
         property_value: Value to set for the property
         
     Returns:
-        True if successful, False otherwise
+        `verified_write`'s answer: `success`, and whether it was read back
     """
     if project_obj is None:
-        return False
+        return {"success": False}
     
     try:
         # Handle type conversion based on expected property type
@@ -176,12 +189,16 @@ def set_project_property(project_obj, property_name: str, property_value: Any) -
                     property_value = property_value.lower() in ("true", "yes", "1", "on")
                 property_value = bool(property_value)
         
-        # Set the property
-        return project_obj.SetSetting(property_name, property_value)
+        # Resolve takes settings as strings: 25 for 25.0, 1 and 0 for true and false.
+        if isinstance(property_value, bool):
+            property_value = int(property_value)
+        elif isinstance(property_value, float) and property_value.is_integer():
+            property_value = int(property_value)
+        return verified_write(project_obj, "SetSetting", property_name, str(property_value))
         
     except Exception as e:
         logger.error(f"Error setting project property {property_name}: {str(e)}")
-        return False
+        return {"success": False}
 
 def get_timeline_format_settings(project_obj) -> Dict[str, Any]:
     """
@@ -211,17 +228,14 @@ def get_timeline_format_settings(project_obj) -> Dict[str, Any]:
         for prop in format_properties:
             settings[prop] = get_project_property(project_obj, prop)
         
-        # Add frame rate details
-        if "timelineFrameRate" in settings:
-            fps = settings["timelineFrameRate"]
-            
-            # Check if it's a drop frame rate
-            is_drop_frame = False
-            if isinstance(fps, (int, float)):
-                # Common drop frame rates: 29.97, 59.94
-                is_drop_frame = abs(fps - 29.97) < 0.01 or abs(fps - 59.94) < 0.01
-            
-            settings["isDropFrame"] = is_drop_frame
+        # 29.97 and 59.94 both exist in drop and non-drop form. Resolve marks drop frame on the rate
+        # itself ("29.97 DF") or in its own setting; without either the answer is unknown.
+        fps = settings.get("timelineFrameRate")
+        drop = str(project_obj.GetSetting("timelineDropFrameTimecode") or "").strip().lower()
+        settings["isDropFrame"] = (True if isinstance(fps, str) and fps.strip().upper().endswith("DF")
+                                   else {"1": True, "true": True, "0": False, "false": False}.get(drop))
+        if settings["isDropFrame"] is None and str(fps).strip() in _NEVER_DROP_FRAME:
+            settings["isDropFrame"] = False
         
         # Add resolution name if standard
         if "timelineResolutionWidth" in settings and "timelineResolutionHeight" in settings:
@@ -251,7 +265,7 @@ def get_timeline_format_settings(project_obj) -> Dict[str, Any]:
         return {"error": f"Error getting timeline format settings: {str(e)}"}
 
 def set_timeline_format(project_obj, width: int, height: int, frame_rate: float, 
-                       interlaced: bool = False) -> bool:
+                       interlaced: bool = False) -> Dict[str, Any]:
     """
     Set timeline format (resolution and frame rate).
     
@@ -263,36 +277,18 @@ def set_timeline_format(project_obj, width: int, height: int, frame_rate: float,
         interlaced: Whether the timeline should use interlaced processing
         
     Returns:
-        True if successful, False otherwise
+        `set` and `failed`: the settings Resolve took and those it did not. `writes`: the answer for each
     """
-    if project_obj is None:
-        return False
     
-    try:
-        # Set timeline format properties
-        success = True
-        
-        # Set resolution
-        if not set_project_property(project_obj, "timelineResolutionWidth", width):
-            success = False
-        
-        if not set_project_property(project_obj, "timelineResolutionHeight", height):
-            success = False
-        
-        # Set frame rate
-        if not set_project_property(project_obj, "timelineFrameRate", frame_rate):
-            success = False
-        
-        # Set interlaced processing
-        interlace_value = 1 if interlaced else 0
-        if not set_project_property(project_obj, "timelineInterlaceProcessing", interlace_value):
-            success = False
-        
-        return success
-        
-    except Exception as e:
-        logger.error(f"Error setting timeline format: {str(e)}")
-        return False
+    wanted = {
+        "timelineResolutionWidth": width,
+        "timelineResolutionHeight": height,
+        "timelineFrameRate": frame_rate,
+        "timelineInterlaceProcessing": 1 if interlaced else 0,
+    }
+    writes = {name: set_project_property(project_obj, name, value) for name, value in wanted.items()}
+    return {"set": [name for name, write in writes.items() if write["success"]],
+            "failed": [name for name, write in writes.items() if not write["success"]], "writes": writes}
 
 def get_superscale_settings(project_obj) -> Dict[str, Any]:
     """
@@ -308,76 +304,41 @@ def get_superscale_settings(project_obj) -> Dict[str, Any]:
         return {"error": "Invalid project object"}
     
     try:
-        # Get SuperScale settings
-        settings = {}
-        
-        # Check if SuperScale is enabled
-        superscale_enabled = get_project_property(project_obj, "superScaleEnabled")
-        settings["enabled"] = bool(superscale_enabled)
-        
-        # Get quality setting
-        quality = get_project_property(project_obj, "superScaleQuality")
-        settings["quality"] = quality
-        
-        # Translate quality number to descriptive name
-        quality_names = {
-            0: "Auto",
-            1: "Better Quality",  # Sharper but might have artifacts
-            2: "Smoother",        # Less sharp but fewer artifacts
-        }
-        
-        if quality in quality_names:
-            settings["qualityName"] = quality_names[quality]
-        
-        # Add additional SuperScale properties if available
-        for prop in ["superScaleOverrideWidth", "superScaleOverrideHeight"]:
-            value = get_project_property(project_obj, prop)
-            if value is not None:
-                settings[prop] = value
-        
-        return settings
+        value = get_project_property(project_obj, "superScale")
+        name = SUPERSCALE_NAMES.get(value) if isinstance(value, int) else None
+        # None when Resolve did not say: an error is not "enabled".
+        return {"enabled": None if name is None else value != 1, "quality": value, "qualityName": name}
         
     except Exception as e:
         logger.error(f"Error getting SuperScale settings: {str(e)}")
         return {"error": f"Error getting SuperScale settings: {str(e)}"}
 
-def set_superscale_settings(project_obj, enabled: bool, quality: int = 0) -> bool:
+def set_superscale_settings(project_obj, enabled: bool, quality: int = 0) -> Dict[str, Any]:
     """
     Set SuperScale settings for the project.
     
     Args:
         project_obj: Project object from DaVinci Resolve API
         enabled: Whether SuperScale is enabled
-        quality: SuperScale quality (0=Auto, 1=Better Quality, 2=Smoother)
+        quality: 0 for Auto, or 2, 3 or 4 for that multiplier
         
     Returns:
-        True if successful, False otherwise
+        `verified_write`'s answer: `success`, and whether it was read back
     """
     if project_obj is None:
-        return False
+        return {"success": False}
     
+    value = quality if enabled else 1
+    if value not in SUPERSCALE_NAMES or (enabled and value == 1):
+        logger.error(f"Invalid SuperScale quality: {quality}")
+        return {"success": False}
+
     try:
-        # Validate quality value
-        if quality not in [0, 1, 2]:
-            logger.warning(f"Invalid SuperScale quality value: {quality}. Using 0 (Auto)")
-            quality = 0
-        
-        # Set SuperScale properties
-        success = True
-        
-        # Set enabled state
-        if not set_project_property(project_obj, "superScaleEnabled", enabled):
-            success = False
-        
-        # Set quality
-        if not set_project_property(project_obj, "superScaleQuality", quality):
-            success = False
-        
-        return success
+        return verified_write(project_obj, "SetSetting", "superScale", value)
         
     except Exception as e:
         logger.error(f"Error setting SuperScale settings: {str(e)}")
-        return False
+        return {"success": False}
 
 def get_color_settings(project_obj) -> Dict[str, Any]:
     """
@@ -397,28 +358,21 @@ def get_color_settings(project_obj) -> Dict[str, Any]:
         settings = {}
         color_properties = [
             "colorScienceMode",
-            "timelineColorSpace",
-            "timelineGamma",
-            "inputDRT",
-            "outputDRT"
+            "colorSpaceInput",
+            "colorSpaceTimeline",
+            "colorSpaceOutput"
         ]
         
         for prop in color_properties:
             value = get_project_property(project_obj, prop)
-            if value is not None:
+            if value not in (None, ""):
                 settings[prop] = value
         
         # Translate colorScienceMode to descriptive name
         if "colorScienceMode" in settings:
             mode = settings["colorScienceMode"]
-            mode_names = {
-                0: "DaVinci YRGB",
-                1: "DaVinci YRGB Color Managed",
-                2: "ACEScct"
-            }
-            
-            if mode in mode_names:
-                settings["colorScienceName"] = mode_names[mode]
+            if mode in COLOR_SCIENCE_NAMES:
+                settings["colorScienceName"] = COLOR_SCIENCE_NAMES[mode]
         
         return settings
         
@@ -426,7 +380,7 @@ def get_color_settings(project_obj) -> Dict[str, Any]:
         logger.error(f"Error getting color settings: {str(e)}")
         return {"error": f"Error getting color settings: {str(e)}"}
 
-def set_color_science_mode(project_obj, mode: str) -> bool:
+def set_color_science_mode(project_obj, mode: str) -> Dict[str, Any]:
     """
     Set color science mode for the project.
     
@@ -435,73 +389,53 @@ def set_color_science_mode(project_obj, mode: str) -> bool:
         mode: Color science mode ('YRGB', 'YRGB Color Managed', 'ACEScct', or numeric value)
         
     Returns:
-        True if successful, False otherwise
+        `verified_write`'s answer: `success`, and whether it was read back
     """
     if project_obj is None:
-        return False
+        return {"success": False}
     
     try:
-        # Map string modes to numeric values
+        managed = "davinciYRGBColorManagedv2"
         mode_values = {
-            "YRGB": 0,
-            "DaVinci YRGB": 0,
-            "YRGB Color Managed": 1,
-            "DaVinci YRGB Color Managed": 1,
-            "ACEScct": 2,
-            "ACES": 2
+            "YRGB": "davinciYRGB",
+            "DaVinci YRGB": "davinciYRGB",
+            "YRGB Color Managed": managed,
+            "DaVinci YRGB Color Managed": managed,
+            "ACEScct": "acescct",
+            "ACES": "acescct",
+            # The numbers this tool has always taken.
+            "0": "davinciYRGB",
+            "1": managed,
+            "2": "acescct",
+            **{name: name for name in COLOR_SCIENCE_NAMES},
         }
-        
-        # Get numeric value
-        mode_value = None
-        
-        if isinstance(mode, int) and 0 <= mode <= 2:
-            mode_value = mode
-        elif isinstance(mode, str):
-            mode_value = mode_values.get(mode)
+        mode_value = mode_values.get(str(mode))
         
         if mode_value is None:
             logger.error(f"Invalid color science mode: {mode}")
-            return False
+            return {"success": False}
         
         # Set the color science mode
         return set_project_property(project_obj, "colorScienceMode", mode_value)
         
     except Exception as e:
         logger.error(f"Error setting color science mode: {str(e)}")
-        return False
+        return {"success": False}
 
-def set_color_space(project_obj, color_space: str, gamma: str = None) -> bool:
+def set_color_space(project_obj, color_space: str) -> Dict[str, Any]:
     """
-    Set timeline color space and gamma.
+    Set the timeline color space.
     
     Args:
         project_obj: Project object from DaVinci Resolve API
-        color_space: Timeline color space (e.g., 'Rec.709', 'DCI-P3 D65', 'Rec.2020')
-        gamma: Timeline gamma (e.g., 'Rec.709 Gamma', 'Gamma 2.4')
+        color_space: Timeline color space, as Resolve lists it (e.g., 'Rec.709 (Scene)', 'Rec.2020')
         
     Returns:
-        True if successful, False otherwise
+        `verified_write`'s answer: `success`, and whether it was read back
     """
     if project_obj is None:
-        return False
-    
-    try:
-        success = True
-        
-        # Set timeline color space
-        if not set_project_property(project_obj, "timelineColorSpace", color_space):
-            success = False
-        
-        # Set gamma if provided
-        if gamma is not None:
-            if not set_project_property(project_obj, "timelineGamma", gamma):
-                success = False
-        
-        return success
-        
-    except Exception as e:
-        logger.error(f"Error setting color space: {str(e)}")
-        return False
+        return {"success": False}
+    return set_project_property(project_obj, "colorSpaceTimeline", color_space)
 
 def get_project_metadata(project_obj) -> Dict[str, Any]:
     """
@@ -584,14 +518,14 @@ def get_project_info(project_obj) -> Dict[str, Any]:
         # Add timeline information
         timeline_count = project_obj.GetTimelineCount()
         current_timeline = project_obj.GetCurrentTimeline()
-        current_timeline_name = current_timeline.GetName() if current_timeline else None
+        current_id = timeline_id(current_timeline) if current_timeline else None
         
         for i in range(1, timeline_count + 1):
             timeline = project_obj.GetTimelineByIndex(i)
             if timeline:
                 timeline_info = {
                     "name": timeline.GetName(),
-                    "isCurrent": timeline.GetName() == current_timeline_name,
+                    "isCurrent": current_id is not None and timeline_id(timeline) == current_id,
                     "duration": timeline.GetEndFrame() - timeline.GetStartFrame()
                 }
                 project_info["timelines"].append(timeline_info)

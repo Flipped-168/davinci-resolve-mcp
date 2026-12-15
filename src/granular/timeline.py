@@ -2,8 +2,15 @@
 
 from src.granular.common import *  # noqa: F401,F403
 
-from src.utils.page_lock import color_page_for_thumbnails
-from src.utils.resolve_writes import set_current_timeline, describe_switch_failure
+from src.utils import screen_notes
+from src.utils.marker_moves import COLOR_HINT, empty_selector_error
+from src.utils.page_lock import color_page_for_thumbnails, restoring_page
+from src.utils.resolve_writes import set_current_timeline as switch_timeline, describe_switch_failure
+from src.utils.replace_item import item_id
+from src.granular.compound import compound, counted
+from src.granular.targets import track_items_by_ids
+from src.utils.studio_only import studio_refusal
+from src.granular.thumbnail import fit_thumbnail
 
 resolve = ResolveProxy()
 
@@ -12,7 +19,7 @@ def list_timelines() -> List[str]:
     """List all timelines in the current project."""
     logger.info("Received request to list timelines")
     
-    if resolve is None:
+    if not resolve:
         logger.error("Not connected to DaVinci Resolve")
         return ["Error: Not connected to DaVinci Resolve"]
     
@@ -127,18 +134,21 @@ def set_current_timeline(name: str) -> str:
     if not current_project:
         return "Error: No project currently open"
     
-    # Find the timeline by name
-    timeline_count = current_project.GetTimelineCount()
-    for i in range(1, timeline_count + 1):
+    named = []
+    for i in range(1, (current_project.GetTimelineCount() or 0) + 1):
         timeline = current_project.GetTimelineByIndex(i)
         if timeline and timeline.GetName() == name:
-            result = current_project.SetCurrentTimeline(timeline)
-            if result:
-                return f"Successfully switched to timeline '{name}'"
-            else:
-                return f"Failed to switch to timeline '{name}'"
-    
-    return f"Error: Timeline '{name}' not found"
+            named.append(timeline)
+    if not named:
+        return f"Error: Timeline '{name}' not found"
+    if len(named) > 1:
+        ids = ", ".join(str(timeline.GetUniqueId()) for timeline in named)
+        return f"Error: {len(named)} timelines are named '{name}' ({ids}). Nothing was changed; rename one first."
+    switched, detail = switch_timeline(current_project, named[0])
+    if switched:
+        return f"Successfully switched to timeline '{name}'"
+    return (f"Failed to switch to timeline '{name}': SetCurrentTimeline returned {detail.get('returned')!r} and the "
+            f"current timeline is {detail.get('current_timeline_id')!r}")
 
 
 @mcp.resource("resolve://timeline-clips")
@@ -214,8 +224,7 @@ def timeline_set_name(name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetName(name)
-    return {"success": bool(result), "name": name}
+    return _write(tl, "SetName", name, name=name)
 
 
 @mcp.tool()
@@ -229,8 +238,7 @@ def timeline_set_start_timecode(timecode: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetStartTimecode(timecode)
-    return {"success": bool(result), "timecode": timecode}
+    return _write(tl, "SetStartTimecode", timecode, timecode=timecode)
 
 
 @mcp.tool()
@@ -253,8 +261,17 @@ def timeline_set_current_timecode(timecode: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetCurrentTimecode(timecode)
-    return {"success": bool(result), "timecode": timecode}
+    result = bool(tl.SetCurrentTimecode(timecode))
+    actual = tl.GetCurrentTimecode()
+    # Drop-frame and non-drop timecodes differ only in the separator before the frames.
+    landed = str(actual or "").replace(";", ":") == timecode.replace(";", ":")
+    answer = {"success": result and (landed or not actual), "timecode": timecode,
+              "verified": landed if actual else None, "actual": actual or None}
+    if answer["success"] and not actual:
+        answer["unverified"] = "Resolve did not say where the playhead is."
+    if actual and not landed:
+        answer["error"] = f"The playhead is at {actual}, not {timecode}"
+    return answer
 
 
 @mcp.tool()
@@ -284,27 +301,21 @@ def timeline_add_track(
         options["audioType"] = audio_type
     if index is not None:
         options["index"] = index
-    if options:
-        result = tl.AddTrack(track_type, options)
-    else:
-        result = tl.AddTrack(track_type)
-    return {"success": bool(result), "track_type": track_type}
+    return _write(tl, "AddTrack", track_type, *([options] if options else []), track_type=track_type)
 
 
 @mcp.tool()
 @granular_destructive_op()
-def timeline_delete_track(track_type: str, track_index: int) -> Dict[str, Any]:
+def timeline_delete_track(track_type: str, track_index: int,
+                          confirm_token: Optional[str] = None) -> Dict[str, Any]:
     """Delete a track from the timeline.
 
     Args:
         track_type: 'video', 'audio', or 'subtitle'.
         track_index: 1-based track index to delete.
+        confirm_token: Token from this tool's own confirmation_required response.
     """
-    _, tl, err = _get_timeline()
-    if err:
-        return err
-    result = tl.DeleteTrack(track_type, track_index)
-    return {"success": bool(result)}
+    return compound("timeline", "delete_track", {"track_type": track_type, "index": track_index}, confirm_token)
 
 
 @mcp.tool()
@@ -335,8 +346,7 @@ def timeline_set_track_enable(track_type: str, track_index: int, enabled: bool) 
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetTrackEnable(track_type, track_index, enabled)
-    return {"success": bool(result)}
+    return _write(tl, "SetTrackEnable", track_type, track_index, enabled)
 
 
 @mcp.tool()
@@ -367,8 +377,7 @@ def timeline_set_track_lock(track_type: str, track_index: int, locked: bool) -> 
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetTrackLock(track_type, track_index, locked)
-    return {"success": bool(result)}
+    return _write(tl, "SetTrackLock", track_type, track_index, locked)
 
 
 @mcp.tool()
@@ -418,8 +427,7 @@ def timeline_set_voice_isolation_state(track_index: int, state: Dict[str, Any]) 
     missing = _requires_method(tl, "SetVoiceIsolationState", "20.1")
     if missing:
         return missing
-    result = tl.SetVoiceIsolationState(track_index, state)
-    return {"success": bool(result)}
+    return _write(tl, "SetVoiceIsolationState", track_index, state)
 
 
 @mcp.tool()
@@ -435,14 +443,11 @@ def timeline_delete_clips(clip_ids: List[str], track_type: str = "video", track_
     _, tl, err = _get_timeline()
     if err:
         return err
-    items = tl.GetItemListInTrack(track_type, track_index)
-    if not items:
-        return {"error": "No items in track"}
-    to_delete = [i for i in items if i.GetUniqueId() in clip_ids]
-    if not to_delete:
-        return {"error": "No matching clips found"}
-    result = tl.DeleteClips(to_delete)
-    return {"success": bool(result), "deleted": len(to_delete)}
+    items, refused = track_items_by_ids(tl, clip_ids, track_type, track_index)
+    if refused:
+        return refused
+    return counted(compound("timeline", "delete_clips", {"clip_ids": [i.GetUniqueId() for i in items]}),
+                   "deleted", len(items))
 
 
 @mcp.tool()
@@ -459,14 +464,10 @@ def timeline_set_clips_linked(clip_ids: List[str], linked: bool, track_type: str
     _, tl, err = _get_timeline()
     if err:
         return err
-    items = tl.GetItemListInTrack(track_type, track_index)
-    if not items:
-        return {"error": "No items in track"}
-    targets = [i for i in items if i.GetUniqueId() in clip_ids]
-    if not targets:
-        return {"error": "No matching clips found"}
-    result = tl.SetClipsLinked(targets, linked)
-    return {"success": bool(result)}
+    targets, refused = track_items_by_ids(tl, clip_ids, track_type, track_index)
+    if refused:
+        return refused
+    return _write(tl, "SetClipsLinked", targets, linked)
 
 
 @mcp.tool()
@@ -485,8 +486,7 @@ def timeline_add_marker(frame_id: int, color: str, name: str, note: str = "", du
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.AddMarker(frame_id, color, name, note, duration, custom_data)
-    return {"success": bool(result)}
+    return _write(tl, "AddMarker", frame_id, color, name, note, duration, custom_data)
 
 
 @mcp.tool()
@@ -524,8 +524,7 @@ def timeline_update_marker_custom_data(frame_id: int, custom_data: str) -> Dict[
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.UpdateMarkerCustomData(frame_id, custom_data)
-    return {"success": bool(result)}
+    return _write(tl, "UpdateMarkerCustomData", frame_id, custom_data)
 
 
 @mcp.tool()
@@ -548,13 +547,15 @@ def timeline_delete_markers_by_color(color: str) -> Dict[str, Any]:
     """Delete all timeline markers of a specific color.
 
     Args:
-        color: Color of markers to delete. Use '' to delete all.
+        color: Color of markers to delete. Use 'All' to delete every marker.
     """
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.DeleteMarkersByColor(color)
-    return {"success": bool(result)}
+    refusal = empty_selector_error(color, "color", hint=COLOR_HINT)
+    if refusal:
+        return {"error": refusal}
+    return _write(tl, "DeleteMarkersByColor", color)
 
 
 @mcp.tool()
@@ -568,8 +569,7 @@ def timeline_delete_marker_at_frame(frame_id: int) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.DeleteMarkerAtFrame(frame_id)
-    return {"success": bool(result)}
+    return _write(tl, "DeleteMarkerAtFrame", frame_id)
 
 
 @mcp.tool()
@@ -583,8 +583,10 @@ def timeline_delete_marker_by_custom_data(custom_data: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.DeleteMarkerByCustomData(custom_data)
-    return {"success": bool(result)}
+    refusal = empty_selector_error(custom_data, "custom_data")
+    if refusal:
+        return {"error": refusal}
+    return _write(tl, "DeleteMarkerByCustomData", custom_data)
 
 
 @mcp.tool()
@@ -615,20 +617,16 @@ def timeline_set_track_name(track_type: str, track_index: int, name: str) -> Dic
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetTrackName(track_type, track_index, name)
-    return {"success": bool(result)}
+    return _write(tl, "SetTrackName", track_type, track_index, name)
 
 
 @mcp.tool()
 def timeline_duplicate() -> Dict[str, Any]:
-    """Duplicate the current timeline."""
-    _, tl, err = _get_timeline()
-    if err:
-        return err
-    new_tl = tl.DuplicateTimeline()
-    if new_tl:
-        return {"success": True, "name": new_tl.GetName(), "unique_id": new_tl.GetUniqueId()}
-    return {"success": False, "error": "Failed to duplicate timeline"}
+    """Duplicate the current timeline. The original stays current; `current` names the one that is."""
+    answer = compound("timeline", "duplicate", {})
+    if "id" in answer:
+        answer["unique_id"] = answer.pop("id")
+    return answer
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -654,10 +652,9 @@ def timeline_create_compound_clip(
     _, tl, err = _get_timeline()
     if err:
         return err
-    items = tl.GetItemListInTrack(track_type, track_index)
-    targets = [i for i in (items or []) if i.GetUniqueId() in clip_ids]
-    if not targets:
-        return {"error": "No matching items found"}
+    targets, refused = track_items_by_ids(tl, clip_ids, track_type, track_index)
+    if refused:
+        return refused
     clip_info: Dict[str, Any] = {}
     if name is not None:
         clip_info["name"] = name
@@ -689,14 +686,11 @@ def timeline_create_fusion_clip(clip_ids: List[str], track_type: str = "video", 
     _, tl, err = _get_timeline()
     if err:
         return err
-    items = tl.GetItemListInTrack(track_type, track_index)
-    targets = [i for i in (items or []) if i.GetUniqueId() in clip_ids]
-    if not targets:
-        return {"error": "No matching items found"}
-    result = tl.CreateFusionClip(targets)
-    if result:
-        return {"success": True}
-    return {"success": False, "error": "Failed to create Fusion clip"}
+    targets, refused = track_items_by_ids(tl, clip_ids, track_type, track_index)
+    if refused:
+        return refused
+    result = _write(tl, "CreateFusionClip", targets)
+    return result if result["success"] else {"success": False, "error": "Failed to create Fusion clip"}
 
 
 @mcp.tool()
@@ -710,11 +704,7 @@ def timeline_import_into(file_path: str, import_options: Optional[Dict[str, Any]
     _, tl, err = _get_timeline()
     if err:
         return err
-    if import_options:
-        result = tl.ImportIntoTimeline(file_path, import_options)
-    else:
-        result = tl.ImportIntoTimeline(file_path)
-    return {"success": bool(result)}
+    return _write(tl, "ImportIntoTimeline", file_path, *([import_options] if import_options else []))
 
 
 @mcp.tool()
@@ -748,7 +738,7 @@ def timeline_export(file_path: str, export_type: str, export_subtype: str = "EXP
         if refused:
             return refused
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        result = bool(tl.Export(file_path, etype, esub))
+        result = bool(tl.Export(file_path, etype, esub)) and os.path.isfile(file_path)
     else:
         result, refused = native_export(
             file_path, lambda staged: tl.Export(staged, etype, esub), field="file_path", overwrite=overwrite)
@@ -756,24 +746,25 @@ def timeline_export(file_path: str, export_type: str, export_subtype: str = "EXP
 
 
 @mcp.tool()
+@granular_destructive_op()
 def timeline_insert_generator(generator_name: str, duration: Optional[int] = None) -> Dict[str, Any]:
     """Insert a generator into the timeline.
 
     Args:
         generator_name: Name of the generator to insert.
-        duration: Optional duration in frames.
+        duration: Not supported, and refused: Resolve inserts a generator at its default length.
     """
     _, tl, err = _get_timeline()
     if err:
         return err
     if duration:
-        result = tl.InsertGeneratorIntoTimeline(generator_name, {"duration": duration})
-    else:
-        result = tl.InsertGeneratorIntoTimeline(generator_name)
-    return {"success": result is not None}
+        return {"success": False, "error": "duration cannot be set: Resolve inserts a generator at its default length. "
+                                           "Nothing was inserted; call again without duration and trim the result."}
+    return _write(tl, "InsertGeneratorIntoTimeline", generator_name)
 
 
 @mcp.tool()
+@granular_destructive_op()
 def timeline_insert_fusion_generator(generator_name: str) -> Dict[str, Any]:
     """Insert a Fusion generator into the timeline.
 
@@ -783,21 +774,21 @@ def timeline_insert_fusion_generator(generator_name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertFusionGeneratorIntoTimeline(generator_name)
-    return {"success": result is not None}
+    return _write(tl, "InsertFusionGeneratorIntoTimeline", generator_name)
 
 
 @mcp.tool()
+@granular_destructive_op()
 def timeline_insert_fusion_composition() -> Dict[str, Any]:
     """Insert a Fusion composition into the timeline."""
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertFusionCompositionIntoTimeline()
-    return {"success": result is not None}
+    return _write(tl, "InsertFusionCompositionIntoTimeline")
 
 
 @mcp.tool()
+@granular_destructive_op()
 def timeline_insert_ofx_generator(generator_name: str) -> Dict[str, Any]:
     """Insert an OFX generator into the timeline.
 
@@ -807,11 +798,11 @@ def timeline_insert_ofx_generator(generator_name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertOFXGeneratorIntoTimeline(generator_name)
-    return {"success": result is not None}
+    return _write(tl, "InsertOFXGeneratorIntoTimeline", generator_name)
 
 
 @mcp.tool()
+@granular_destructive_op()
 def timeline_insert_title(title_name: str) -> Dict[str, Any]:
     """Insert a title into the timeline.
 
@@ -821,11 +812,11 @@ def timeline_insert_title(title_name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertTitleIntoTimeline(title_name)
-    return {"success": result is not None}
+    return _write(tl, "InsertTitleIntoTimeline", title_name)
 
 
 @mcp.tool()
+@granular_destructive_op()
 def timeline_insert_fusion_title(title_name: str) -> Dict[str, Any]:
     """Insert a Fusion title into the timeline.
 
@@ -835,8 +826,7 @@ def timeline_insert_fusion_title(title_name: str) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.InsertFusionTitleIntoTimeline(title_name)
-    return {"success": result is not None}
+    return _write(tl, "InsertFusionTitleIntoTimeline", title_name)
 
 
 @mcp.tool()
@@ -845,18 +835,27 @@ def timeline_grab_still() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.GrabStill()
-    return {"success": result is not None}
+    # Resolve opens the Color page for a still (19.1.3.7, from every page): put the user's back.
+    with restoring_page(get_resolve(), what="GrabStill", moved_to=("color",)):
+        return _write(tl, "GrabStill")
 
 
 @mcp.tool()
-def timeline_grab_all_stills() -> Dict[str, Any]:
-    """Grab stills from all frames at the current position across all timelines."""
+def timeline_grab_all_stills(source: int = 1) -> Dict[str, Any]:
+    """Grab one still of every clip on the current timeline into the current still album.
+
+    Args:
+        source: Which frame of each clip: 1 = first, 2 = middle. Default: 1.
+    """
+    if source not in (1, 2):
+        return {"success": False, "error": "source must be 1 (first frame) or 2 (middle frame)"}
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.GrabAllStills()
-    return {"success": result is not None}
+    with restoring_page(get_resolve(), what="GrabAllStills", moved_to=("color",)):
+        result = tl.GrabAllStills(source)
+    return _unread({"success": bool(result), "count": len(result) if isinstance(result, list) else 0},
+                   "GrabAllStills")
 
 
 @mcp.tool()
@@ -892,17 +891,22 @@ def timeline_create_subtitles_from_audio(
     r = get_resolve()
     if r is None:
         return {"error": "Not connected to DaVinci Resolve"}
-    _, tl, err = _get_timeline()
+    refused = studio_refusal(r, "Creating subtitles from audio")
+    if refused:
+        return {"success": False, "error": refused, "code": "STUDIO_ONLY"}
+    _, _, err = _get_timeline()
     if err:
         return err
-    settings, settings_err = _build_subtitle_settings(
+    _, settings_err = _build_subtitle_settings(
         r, language=language, preset=preset,
         chars_per_line=chars_per_line, line_break=line_break, gap=gap,
     )
     if settings_err:
         return settings_err
-    result = tl.CreateSubtitlesFromAudio(settings)
-    return {"success": bool(result)}
+    named = {"language": language, "preset": preset, "chars_per_line": chars_per_line,
+             "line_break": line_break, "gap": gap}
+    return compound("timeline_ai", "create_subtitles",
+                    {"settings": {key: value for key, value in named.items() if value is not None}})
 
 
 # Explicit: the verb heuristic has no rule for "detect", and this one restructures
@@ -915,8 +919,7 @@ def timeline_detect_scene_cuts() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.DetectSceneCuts()
-    return {"success": bool(result)}
+    return _write(tl, "DetectSceneCuts")
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
@@ -926,8 +929,7 @@ def timeline_convert_to_stereo() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.ConvertTimelineToStereo()
-    return {"success": bool(result)}
+    return _write(tl, "ConvertTimelineToStereo")
 
 
 @mcp.tool()
@@ -943,13 +945,13 @@ def timeline_get_node_graph() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def timeline_analyze_dolby_vision() -> Dict[str, Any]:
     """Analyze Dolby Vision for the current timeline."""
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.AnalyzeDolbyVision()
-    return {"success": bool(result)}
+    return _write(tl, "AnalyzeDolbyVision")
 
 
 @mcp.tool()
@@ -966,23 +968,29 @@ def timeline_get_current_video_item() -> Dict[str, Any]:
 
 @mcp.tool()
 def timeline_get_current_clip_thumbnail(width: int = 320, height: int = 180) -> Dict[str, Any]:
-    """Get thumbnail image data for the current clip.
+    """Get the thumbnail of the current clip: {image_width, image_height, format, data}.
+
+    `data` is base64 of the raw pixels, as Resolve gives them.
 
     Switches to the Color page for the read (GetCurrentClipThumbnailImage only
     returns data there) and restores the previous page after.
 
     Args:
-        width: Thumbnail width. Default: 320.
-        height: Thumbnail height. Default: 180.
+        width: Largest width to return. The image is shrunk to fit, never enlarged. Default: 320.
+        height: Largest height to return. Default: 180.
     """
     _, tl, err = _get_timeline()
     if err:
         return err
-    with color_page_for_thumbnails(resolve) as on_color:
-        result = tl.GetCurrentClipThumbnailImage()
+    if width < 1 or height < 1:
+        return {"success": False, "error": "width and height must be at least 1"}
+    with screen_notes.collecting() as notes:
+        with color_page_for_thumbnails(resolve) as on_color:
+            result = tl.GetCurrentClipThumbnailImage()
     if result:
-        return {"success": True, "has_data": True}
-    return {
+        return screen_notes.attach(
+            {"success": True, "has_data": True, **fit_thumbnail(result, width, height)}, notes)
+    return screen_notes.attach({
         "success": False,
         "error": (
             "No thumbnail available for the current clip"
@@ -990,7 +998,7 @@ def timeline_get_current_clip_thumbnail(width: int = 320, height: int = 180) -> 
             else "No thumbnail: GetCurrentClipThumbnailImage requires the "
             "Color page and automatic switching failed (headless or page locked)"
         ),
-    }
+    }, notes)
 
 
 @mcp.tool()
@@ -1027,8 +1035,7 @@ def timeline_set_mark_in_out(mark_in: int, mark_out: int) -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetMarkInOut(mark_in, mark_out)
-    return {"success": bool(result)}
+    return _write(tl, "SetMarkInOut", mark_in, mark_out)
 
 
 @mcp.tool()
@@ -1038,8 +1045,7 @@ def timeline_clear_mark_in_out() -> Dict[str, Any]:
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.ClearMarkInOut()
-    return {"success": bool(result)}
+    return _write(tl, "ClearMarkInOut")
 
 
 @mcp.tool()
@@ -1085,7 +1091,7 @@ def create_timeline_from_clips(
         if project:
             # The appends below go to the CURRENT timeline, so this is a
             # precondition for the whole build, not a convenience.
-            switched, switch_detail = set_current_timeline(project, tl)
+            switched, switch_detail = switch_timeline(project, tl)
             if not switched:
                 return {"success": False,
                         "error": describe_switch_failure(switch_detail,
@@ -1108,8 +1114,12 @@ def create_timeline_from_clips(
                 return row_err
             built.append(row)
         appended = mp.AppendToTimeline(built)
-        if not appended:
-            return {"success": False, "error": "Failed to append clip_infos to created timeline"}
+        placed = sum(1 for item in (appended or []) if item_id(item))
+        if placed < len(built):
+            return {"success": False, "timeline_name": tl.GetName(), "timeline_id": tl.GetUniqueId(),
+                    "placed": placed, "requested": len(built),
+                    "error": f"Timeline {name!r} was created, but only {placed} of {len(built)} clips were "
+                             "placed. Delete it before trying again, or append what is missing to it."}
     elif clip_ids:
         root = mp.GetRootFolder()
         clips = []
@@ -1144,8 +1154,7 @@ def set_timeline_setting(setting_name: str, setting_value: str) -> Dict[str, Any
     _, tl, err = _get_timeline()
     if err:
         return err
-    result = tl.SetSetting(setting_name, setting_value)
-    return {"success": bool(result), "setting_name": setting_name, "setting_value": setting_value}
+    return _write(tl, "SetSetting", setting_name, setting_value, setting_name=setting_name, setting_value=setting_value)
 
 
 @mcp.tool()

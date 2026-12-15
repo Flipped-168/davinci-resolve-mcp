@@ -343,6 +343,18 @@ def records_from_paths(paths: Iterable[Any], *, recursive: bool = True) -> Tuple
     return records, warnings
 
 
+# Prompts of the jobs created in this process. A prompt that only the jobs file knows may
+# have been written by whoever else could edit that file.
+_prompts_given_here: Dict[str, str] = {}
+
+
+def _mark_saved_prompt(job_id: str, params: Dict[str, Any]) -> None:
+    vision = params.get("vision")
+    if not isinstance(vision, dict) or not vision.get("prompt"):
+        return
+    vision["prompt_is_saved_text"] = _prompts_given_here.get(job_id) != str(vision["prompt"])
+
+
 def create_batch_job(
     *,
     project_name: Any,
@@ -390,6 +402,9 @@ def create_batch_job(
     created_at = _utc_now()
     job_name = str(name or params.get("job_name") or params.get("jobName") or f"{target.get('type', 'analysis')} analysis")
     job_id = _job_id(job_name, target, f"{created_at}-{time.time_ns()}")
+    vision = params.get("vision")
+    if isinstance(vision, dict) and vision.get("prompt"):
+        _prompts_given_here[job_id] = str(vision["prompt"])
     conn = _connect_jobs(project_root)
     try:
         conn.execute(
@@ -578,6 +593,42 @@ def _set_job_status(conn: sqlite3.Connection, job_id: str, status: str, phase: s
     conn.execute(f"UPDATE jobs SET {', '.join(fields)} WHERE job_id = ?", values)
 
 
+def _unless_canceled(conn: sqlite3.Connection, job_id: str, status: str, phase: str, **fields: Any) -> bool:
+    """Set the job's status, except over a cancel made from another connection."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")    # nothing can cancel between the look and the write
+    row = conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    if row is None or row["status"] == "canceled":
+        return False
+    _set_job_status(conn, job_id, status, phase, **fields)
+    return True
+
+
+def active_batch_jobs(project_root: str) -> List[Dict[str, Any]]:
+    """Every job with a clip in work or a runner driving it, however old its row is."""
+    root = normalize_path(project_root)
+    db_path, err = job_db_path(root)
+    if err or not db_path or not os.path.isfile(db_path):
+        return []
+    with _RUNNERS_LOCK:
+        driven = {job for (job_root, job), thread in _ACTIVE_RUNNERS.items() if job_root == root and thread.is_alive()}
+    conn = _connect_jobs(root)
+    try:
+        rows = conn.execute(
+            "SELECT job_id, status, started_at, "
+            "EXISTS (SELECT 1 FROM job_clips c WHERE c.job_id = jobs.job_id AND c.status = 'running') AS busy FROM jobs"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [{"job_id": row["job_id"], "status": row["status"], "started_at": row["started_at"]}
+            for row in rows if row["status"] == "running" or row["busy"] or row["job_id"] in driven]
+
+
+def _is_canceled(conn: sqlite3.Connection, job_id: str) -> bool:
+    row = conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    return bool(row) and row["status"] == "canceled"
+
+
 def cancel_batch_job(project_root: str, job_id: str) -> Dict[str, Any]:
     root = normalize_path(project_root)
     conn = _connect_jobs(root)
@@ -634,10 +685,11 @@ def _finish_job_if_complete(
     index_already_refreshed: bool = False,
 ) -> None:
     counts = _sync_job_counts(conn, job_id)
-    if counts["pending_clips"] or counts["running_clips"]:
+    if counts["pending_clips"] or counts["running_clips"] or _is_canceled(conn, job_id):
         return
     status = "completed_with_errors" if counts["failed_clips"] else "completed"
-    _set_job_status(conn, job_id, status, "complete", completed_at=_utc_now())
+    if not _unless_canceled(conn, job_id, status, "complete", completed_at=_utc_now()):
+        return
     _event(conn, job_id, "info", "Batch job completed", counts)
     conn.commit()
     summarize_reports(root)
@@ -711,6 +763,7 @@ def run_batch_job_slice(
         if job["status"] == "canceled":
             return {"success": False, "error": f"Batch job is canceled: {job_id}", "job": batch_job_status(root, job_id)}
         params = _read_json(job["params_json"])
+        _mark_saved_prompt(job_id, params)
         plan = _read_json(job["plan_json"])
         rows = conn.execute(
             """
@@ -735,12 +788,15 @@ def run_batch_job_slice(
         now = _utc_now()
         if job["started_at"] is None:
             conn.execute("UPDATE jobs SET started_at = ? WHERE job_id = ?", (now, job_id))
-        _set_job_status(conn, job_id, "running", "analyzing")
+        if not _unless_canceled(conn, job_id, "running", "analyzing"):
+            return {"success": False, "error": f"Batch job is canceled: {job_id}", "job": batch_job_status(root, job_id)}
         _event(conn, job_id, "info", "Running batch job slice", {"max_clips": clip_limit, "max_seconds": max_seconds})
         conn.commit()
 
         for row in rows:
             if deadline is not None and time.monotonic() >= deadline:
+                break
+            if _is_canceled(conn, job_id):
                 break
             clip_plan = _read_json(row["clip_plan_json"])
             mini_plan = copy.deepcopy(plan)
@@ -748,15 +804,24 @@ def run_batch_job_slice(
             mini_plan["clip_count"] = 1
             mini_plan["dry_run"] = False
             started_at = _utc_now()
-            conn.execute(
+            attempt = int(row["attempts"] or 0) + 1
+            # A cancel can land at any time, and after a resume another run may
+            # own this clip. Take it only while it is still free, and store a
+            # result only while it is still ours.
+            claimed = conn.execute(
                 """
                 UPDATE job_clips
-                SET status = 'running', attempts = attempts + 1, started_at = ?,
+                SET status = 'running', attempts = ?, started_at = ?,
                     updated_at = ?, error = NULL
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending'
+                  AND (SELECT status FROM jobs WHERE job_id = ?) != 'canceled'
                 """,
-                (started_at, started_at, row["id"]),
-            )
+                (attempt, started_at, started_at, row["id"], job_id),
+            ).rowcount
+            if not claimed:
+                conn.rollback()
+                break
+            ours = (row["id"], attempt)
             _sync_job_counts(conn, job_id)
             conn.commit()
             try:
@@ -770,12 +835,12 @@ def run_batch_job_slice(
                 completed_at = _utc_now()
                 if manifest.get("success") and clip_result.get("success"):
                     status = "skipped" if clip_result.get("reused") else "succeeded"
-                    conn.execute(
+                    stored = conn.execute(
                         """
                         UPDATE job_clips
                         SET status = ?, report_path = ?, marker_plan_path = ?,
                             cache_status = ?, completed_at = ?, updated_at = ?
-                        WHERE id = ?
+                        WHERE id = ? AND attempts = ? AND status = 'running'
                         """,
                         (
                             status,
@@ -784,23 +849,32 @@ def run_batch_job_slice(
                             clip_result.get("cache_status"),
                             completed_at,
                             completed_at,
-                            row["id"],
+                            *ours,
                         ),
-                    )
+                    ).rowcount
+                    if not stored:
+                        conn.rollback()
+                        break
                     processed.append({"position": row["position"], "status": status, "report_path": clip_result.get("analysis_json")})
                     _event(conn, job_id, "info", f"Clip {row['position'] + 1} {status}", {"clip": clip_result.get("record")})
                 else:
-                    error = clip_result.get("error") or manifest.get("error") or "Clip analysis failed"
+                    error = clip_result.get("error") or manifest.get("error") or (
+                        "This analysis needs a confirmation a batch job cannot ask for: "
+                        f"{manifest.get('note') or manifest.get('message') or manifest.get('reason')}"
+                        if manifest.get("status") == "confirmation_required" else "Clip analysis failed")
                     if not isinstance(error, str):
                         error = str(error)
-                    conn.execute(
+                    stored = conn.execute(
                         """
                         UPDATE job_clips
                         SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
-                        WHERE id = ?
+                        WHERE id = ? AND attempts = ? AND status = 'running'
                         """,
-                        (error, completed_at, completed_at, row["id"]),
-                    )
+                        (error, completed_at, completed_at, *ours),
+                    ).rowcount
+                    if not stored:
+                        conn.rollback()
+                        break
                     conn.execute(
                         "UPDATE jobs SET last_error = ?, updated_at = ? WHERE job_id = ?",
                         (error, completed_at, job_id),
@@ -809,14 +883,17 @@ def run_batch_job_slice(
                     _event(conn, job_id, "error", f"Clip {row['position'] + 1} failed", {"error": error})
             except Exception as exc:  # pragma: no cover - defensive for arbitrary media/tool failures
                 completed_at = _utc_now()
-                conn.execute(
+                stored = conn.execute(
                     """
                     UPDATE job_clips
                     SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND attempts = ? AND status = 'running'
                     """,
-                    (str(exc), completed_at, completed_at, row["id"]),
-                )
+                    (str(exc), completed_at, completed_at, *ours),
+                ).rowcount
+                if not stored:
+                    conn.rollback()
+                    break
                 processed.append({"position": row["position"], "status": "failed", "error": str(exc)})
                 conn.execute(
                     "UPDATE jobs SET last_error = ?, updated_at = ? WHERE job_id = ?",

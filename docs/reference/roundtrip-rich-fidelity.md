@@ -16,3 +16,38 @@ Two video tracks, audio, a per-item transform, clip colours, flags, item and tim
 | otio | headless | lost:source | kept | kept | lost | lost | kept | kept | offline:4 |
 | edl | gui | lost | lost:1v1a!=2v2a | lost:item-count | lost | lost | lost | lost | kept |
 | edl | headless | lost | lost:1v1a!=2v2a | lost:item-count | lost | lost | lost | lost | kept |
+
+## Grades
+
+Measured on Studio 19.1.3.7 (macOS) by the live round's `roundtrip` section: two clips, one with a CDL, the other with a second grade version holding another CDL. Each format was exported, imported back into the same project as a new timeline, and each clip's grade read as the 33-point LUT Resolve exports for it (the numbers only; the file's title says nothing about the clip). Two runs, same answers.
+
+| format | cut | grade | grade versions |
+| --- | --- | --- | --- |
+| drt | kept | kept | kept |
+| fcpxml_1_10 | kept | lost: the clips come back ungraded | lost |
+| fcp7xml | kept | lost: the clips come back ungraded | lost |
+| aaf | kept | lost: the clips come back ungraded | lost |
+
+The original timeline was unchanged after every export and import. An imported DRT is named after its file: `slipped.drt` comes back as a timeline called `slipped`.
+
+A DRT edited outside Resolve is taken back as written, at least for a slip: rewriting one clip's `<In>` from 12 to 20 frames and importing the file gave a new timeline with that clip starting 20 frames into its source, the other clip and all record positions unchanged, and the original timeline untouched. Measured with video-only clips whose `<In>` is a plain frame count; some exports write it as `frames|hex`, and only the frames part was ever changed.
+
+So a change made to an exported copy and brought back keeps the grades only through DRT.
+
+### Editing through a DRT copy: `timeline edit_as_copy`
+
+The `timeline` tool's `edit_as_copy` action uses this to slip clips and shorten them from the tail on 19.x, which has no API for either. It exports the timeline as DRT and changes only the named clips' `<In>` and `<Duration>`; every other byte is left as Resolve wrote it. It imports the file as a new timeline and compares every video and audio item with the plan through Resolve's own answers (record start and end, in-point, media). Only then does it make the copy current. The original timeline is never changed. A copy that does not compare is deleted, and the original stays current. Linked items get the same edit.
+
+Measured on Studio 19.1.3.7 by the live round's `copy_edit` section:
+- A slip of 8 frames with a 10-frame tail trim on a graded clip with linked audio came back exactly as planned on both the picture and the sound.
+- A clip whose in-point is the first frame, which the file writes as `<In/>`, came back slipped 6 frames.
+- The copy's grade had the same LUT as the original's, and the original was untouched.
+- A slip past the end of the media was refused, and no timeline was added.
+
+Refused rather than guessed:
+- a retimed clip,
+- a clip at another frame rate than its timeline,
+- a clip without media,
+- a value the file writes as `frames|hex`, whose second field has not been measured.
+
+Grade values are compared only in the live round, not by the action itself.

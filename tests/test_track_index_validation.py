@@ -13,7 +13,7 @@ from unittest import mock
 
 import src.server as s
 from src.utils import clip_info_tracks as cit
-from tests.test_media_pool_append_verification import (
+from tests.append_stubs import (
     ClipStub,
     FolderStub,
     MediaPoolStub,
@@ -221,7 +221,7 @@ class GranularCreateTimelineTest(unittest.TestCase):
         pool = _RecordingPool(FolderStub([ClipStub()]), tl)
         with mock.patch.object(gt, "_get_mp", return_value=(ProjectStub(tl), pool, None)), \
              mock.patch.object(gt, "_find_clip_by_id", return_value=ClipStub()), \
-             mock.patch.object(gt, "set_current_timeline", return_value=(True, {})):
+             mock.patch.object(gt, "switch_timeline", return_value=(True, {})):
             fn = getattr(gt.create_timeline_from_clips, "fn", gt.create_timeline_from_clips)
             return fn("N", clip_infos=rows), tl, pool
 

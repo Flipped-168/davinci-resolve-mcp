@@ -503,7 +503,7 @@ class _SlipItem:
         return True
 
     def GetNodeGraph(self):
-        return None
+        return mock.Mock(GetNumNodes=lambda: 2)
 
     def GetClipColor(self):
         return ""
@@ -530,6 +530,12 @@ class _SlipTimeline:
         self.locked = {1: locked}
         self.lock_calls = []
         self.deleted_tracks = []
+
+    def GetUniqueId(self):
+        return "slip-tl"
+
+    def GetName(self):
+        return "Slip"
 
     def GetSetting(self, key):
         return "24" if key == "timelineFrameRate" else None

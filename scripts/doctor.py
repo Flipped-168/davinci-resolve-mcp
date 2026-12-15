@@ -558,6 +558,58 @@ def python_env_checks(probe: dict[str, Any]) -> list[dict[str, str]]:
         return [{"status": "WARN", "name": "Python environment", "detail": f"checks failed: {exc!r}"}]
 
 
+def server_checks() -> list[dict[str, str]]:
+    """Every running server and control panel of this user, with its version."""
+    results: list[dict[str, str]] = []
+    try:
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from src.utils import running_servers  # type: ignore
+
+        found = running_servers.report()
+    except Exception as exc:
+        # Never let a diagnostic tool be the thing that crashes.
+        check(results, "WARN", "Running servers", f"could not be listed: {exc!r}")
+        return results
+    for row in found["servers"]:
+        version = row.get("version") or "a version from before this list, " + (
+            f"{row['version_on_disk']} on disk now" if row.get("version_on_disk") else "number unknown")
+        check(results, "OK", "Running server",
+              f"{row['kind']} {version} (pid {row['pid']}, {row.get('location') or 'location unknown'})")
+    if not found["servers"]:
+        check(results, "INFO", "Running servers", "none")
+    for warning in found["warnings"]:
+        check(results, "WARN", "Running servers", warning)
+    return results
+
+
+def change_checks() -> list[dict[str, str]]:
+    """Edits a server started and never finished, and Resolve's crashes during edits."""
+    results: list[dict[str, str]] = []
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    try:
+        from src.utils import change_journal, crash_notes
+
+        changes, crashes = change_journal.status(), crash_notes.status()
+    except Exception as exc:
+        return [{"status": "WARN", "name": "Unfinished changes", "detail": f"not checked: {exc!r}"}]
+    if changes["unfinished"]:
+        detail = "; ".join(f"{c['operation']} started {c['started_at']}" for c in changes["unfinished"])
+        check(results, "WARN", "Unfinished changes", f"{detail}. {changes['note']}")
+    else:
+        check(results, "OK", "Unfinished changes", "none on record")
+    refused = crashes["refused_calls"]
+    if refused:
+        check(results, "WARN", "Calls that crash Resolve", "; ".join(
+            f"{c['operation']} is refused on {c['resolve_build']} after {c['crashes']} crashes" for c in refused))
+    elif crashes["reports_read"]:
+        check(results, "OK", "Calls that crash Resolve", f"none refused; {crashes['crash_count']} crash(es) on record")
+    else:
+        check(results, "INFO", "Calls that crash Resolve", "crash reports are read on macOS only")
+    return results
+
+
 def collect(
     resolve_host: str | None = None,
     resolve_timeout: float | None = None,
@@ -628,6 +680,9 @@ def collect(
     results.extend(bridge_checks(probe))
 
     results.extend(extras_checks())
+
+    results.extend(server_checks())
+    results.extend(change_checks())
 
     check(results, "OK", "MCP server version", version_from_server())
     check(results, "OK", "MCP git head", git_head())

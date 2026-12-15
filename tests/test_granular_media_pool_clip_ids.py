@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 import src.granular.media_pool as gmp
+import src.server as server
 from src.utils import destructive_hook as dh
 
 
@@ -77,10 +78,19 @@ class FakeMP:
 
     def DeleteClips(self, clips):
         self.calls.append(("DeleteClips", list(clips)))
+        self._take_out(clips)
         return True
+
+    def _take_out(self, clips, folder=None):
+        folder = folder or self._root
+        folder._clips = [clip for clip in folder._clips if clip not in clips]
+        for sub in folder._subs:
+            self._take_out(clips, sub)
 
     def MoveClips(self, clips, target):
         self.calls.append(("MoveClips", list(clips), target))
+        self._take_out(clips)
+        target._clips += clips
         return True
 
 
@@ -129,7 +139,10 @@ class _GranularCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def _call(self, mp, tool, **kwargs):
-        with mock.patch.object(gmp, "_get_mp", return_value=(mock.Mock(), mp, None)):
+        # The delete runs through the compound handler; its confirmation has its own tests.
+        with mock.patch.object(gmp, "_get_mp", return_value=(mock.Mock(), mp, None)), \
+             mock.patch.object(server, "_get_mp", return_value=(mock.Mock(), mock.Mock(), mp, None)), \
+             mock.patch.object(server, "_confirm_token_required", lambda: False):
             return getattr(gmp, tool)(**kwargs)
 
 
@@ -229,8 +242,8 @@ class FalsyAppendTest(_GranularCase):
                 mp, top, nested, _ = _tree()
                 mp = FalsyAppendMP(mp.GetRootFolder(), answer)
                 out = self._call(mp, "append_to_timeline", clip_ids=["clip-top", "clip-nested"])
-                self.assertEqual(out, {"success": False,
-                                       "error": "Failed to append clip_ids to timeline"})
+                self.assertEqual((out["success"], out["error"]),
+                                 (False, "Failed to append clip_ids to timeline"))
                 self.assertEqual(mp.calls, [("AppendToTimeline", [top, nested])])
 
 

@@ -34,7 +34,7 @@ All actions are exposed through `timeline`.
 | `export_timeline_checked` | Resolve export aliases and guard timeline export paths to temp locations by default. |
 | `import_timeline_checked` | Guard timeline imports from temp locations and normalize import options. |
 | `compare_timelines` | Compare current timeline to another timeline or two supplied snapshots. |
-| `probe_interchange_roundtrip` | Export, import, compare, and optionally delete the imported timeline, then make the starting timeline current again. |
+| `probe_interchange_roundtrip` | Export, import, compare, and optionally delete the imported timeline (only one this import created), then make the starting timeline current again. |
 | `detect_missing_media` | Detect missing/offline media using Resolve status fields and file-path existence, with a sanitized diagnosis block for mounted-volume/folder/file failure modes. |
 | `build_relink_plan` | Read-only, bounded search-root scan for relink candidates by missing file basename. Skips broad scans by default when the source volume is not mounted. |
 | `conform_boundary_report` | Return capabilities, timeline structure, gaps/overlaps, source ranges, and missing-media summary. |
@@ -89,7 +89,12 @@ actions **above** the connection check, and every not-connected error carries an
     `drt(action='downgrade')`. Verified map: 18.0.4 → 11, 19.1.x → 14, 21.0 → 17.
   - **`otio`** — round-trips through this repo's own parser and carries gaps, per-clip
     speed, and transitions. The target to pick when the plan has retimes.
-  - **`edl`** — CMX3600: video cuts and M2 speed, nothing else.
+  - **`edl`** — CMX3600: video cuts and M2 speed, nothing else. A plan with only
+    audio is refused.
+  Each clip is `{path, start_frame, end_frame, record_frame?, media_type?, track_index?}`.
+  `media_type` is `video` or `1` (default), `audio` or `2`; `track_index` defaults to 1.
+  `start_timecode` (default `01:00:00:00`) is where the timeline starts in every format;
+  `record_frame` counts from that start. `event_count` counts the clips in the file.
 - `offline_fallback_capabilities()` — whether authoring is available here, and why not
   if it is not.
 
@@ -101,8 +106,10 @@ has not succeeded because a file was written. The connection error stays an erro
 block says outright that authoring does not complete what failed, and nothing is authored
 unless someone asks for it.
 
-Two warnings the result can carry, both for failures that are otherwise silent:
+Three warnings the result can carry, all for failures that are otherwise silent:
 
+- `events_not_written` — the format could not hold these clips (an EDL has no audio and
+  one picture track). Each is named with the reason.
 - `media_tc_origin_assumed` — OTIO source frames are **timecode-absolute**. An event with
   no media timecode origin imports as an *empty* timeline: the file opens, nothing
   appears, no error is raised. Pass `media_start_tc_frame` (or an absolute
@@ -149,14 +156,18 @@ files and the project DB.
 - **`color_trace`** — cross-project clip matching on media identity (pool id /
   file path / reel / file name + source-range overlap; names last), from a
   `Project.db` or an exported `.drp` (the Postgres/network-library route) → a trace
-  plan with a lossless `.drx` per graded match and a `plan.json`. The live half
+  plan with a lossless `.drx` per unique graded match and a `plan.json`. A tie, an
+  overlap under half of the shorter clip, or a grade on a version the source clip is
+  not using is listed and gets no `.drx`. The live half
   is `timeline_item_color.apply_trace_plan` (dry-run resolution table → one
   confirm_token → ApplyGradeFromDRX per resolved clip, timeline archived first).
   Pairs with the color kernel's `drx grade_transfer` for single looks.
 - **`offline_ref`** — offline-reference clips have **no scripting API** but live
   inside `.drp`/`.drt` as `<OfflineClip>` entries; patch them here.
 - **`editorial`** — `parse_interchange` (EDL/OTIO/XMEML natively; **AAF via pyaaf2**,
-  multi-layer Avid turnovers included — honest refuse only when pyaaf2 is absent),
+  multi-layer Avid turnovers included — honest refuse only when pyaaf2 is absent;
+  a file with several sequences needs `sequenceName` or `sequenceIndex`, and what
+  could not be read is named in `dropped`),
   `turnover_changelist` (moved/retimed/trimmed/replaced/new/gone plus transitions
   added/dropped/changed with fade in/out, with timing guards),
   `conform_manifest`, `marker_roundtrip`.
@@ -166,7 +177,8 @@ Gotchas the live path shares:
 
 - **XML import via the scripting API goes _offline_** (missing-media/generators
   abort). Use `import_timeline_checked` with media **sanitize** (FCP7/FCPXML) so
-  the API imports with links intact, then exact-path relink. Restart a running MCP
+  the API imports with links intact, then exact-path relink. Nested
+  sequences are kept and listed in `sanitize.nested_sequences`. Restart a running MCP
   server to pick up the sanitize fix.
 - **`.drt` version.** For DaVinci Resolve 19.1.3, set `DbPrjVer` 17 → 16 when
   authoring a `.drt`.
