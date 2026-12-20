@@ -852,7 +852,11 @@ Rules:
   and which of Resolve's ports other computers may reach. Each fact has `age_seconds` and
   `source`; `status: "unknown"` means it could not be read, never "no". Do not conclude
   "idle" from a quiet log: an idle, a blocked and a hung Resolve look the same there. It
-  cannot see dialogs; ask the user to look at Resolve's window. `RESOLVE_BUSY` and
+  cannot see dialogs: for those, `resolve_control(action="ui_state")` (macOS) reads
+  Resolve's window through the accessibility tree and names an open dialog, its texts and
+  its buttons. Calls made while a dialog is open return `None` at once (19.1.3.7), so a
+  `None` with no clear cause is a reason to call it. It never clicks or closes anything:
+  ask the user to close the dialog. `RESOLVE_BUSY` and
   `SCRIPTING_UNAVAILABLE` errors carry the same evidence in one line, as
   `state.resolve_evidence`. The log format was seen on Studio 19.1.3.7 on macOS only.
 - **A call that never returns can be ended, if the operator turned that on.** With
@@ -3283,6 +3287,18 @@ When a tool returns `{"success": False}` without an error key, the underlying
 Resolve API returned `False`. This usually means a precondition was not met
 (wrong page, wrong state, context missing). Check the API reference in
 `docs/reference/resolve_scripting_api.txt` for the specific method.
+
+### Taking back the server's own last edit
+
+There is no undo in the scripting API, but edits made through it are named steps in
+Edit > History (macOS). To make an edit you can take back, read
+`resolve_control(action="get_edit_history")` first and keep its `done` list; after the
+edit, `resolve_control(action="undo_last_edit", params={"since": done, "expect": "Change Clip Color"})`
+undoes it only if it is the one new step since that reading. `UNDO_NOT_OURS` means the
+editor (or another client) changed something in between, or the edit made no step: do
+not retry, check the timeline. `UNDO_UNCONFIRMED` means Edit > Undo was clicked but the
+history does not show it: check the timeline before anything else. Never send Cmd+Z
+yourself: it takes back whatever is on top, the editor's work included.
 
 ---
 

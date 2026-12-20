@@ -113,7 +113,7 @@ CONNECTION_FREE_ACTIONS: frozenset = frozenset({
         # launch that held it while waiting for the panel to answer could stall
         # the panel's own Resolve reads.
         "open_control_panel", "close_control_panel", "control_panel_status",
-        "connected_clients", "observe",
+        "connected_clients", "observe", "ui_state",
         "job_status", "list_jobs",
         "search_api", "describe_api", "api_surface", "api_truth", "check_version_support",
         "verification_stats", "report_issue",
@@ -630,6 +630,9 @@ class RiskClassificationHook(LifecycleHook):
         # MEDIUM: a real write to state nothing can read back, but no content
         # is touched, so safe mode should not block it.
         ("resolve_control", "set_high_priority"),
+        # Takes back one step of Resolve's undo list, only the caller's own (checked by the
+        # Edit > History steps before and after). Redo puts it back; content changes.
+        ("resolve_control", "undo_last_edit"),
         # 21.0 AI deblur renders NEW media and never touches the source (it is
         # confirm-token gated for that reason). The `remove_` prefix rule rated
         # it HIGH on its name alone, which would make safe mode block a create.
@@ -993,6 +996,7 @@ class RiskClassificationHook(LifecycleHook):
         ("resolve_control", "runtime_mode"),
         ("resolve_control", "search_api"),
         ("resolve_control", "transport_status"),
+        ("resolve_control", "ui_state"),
         ("resolve_control", "verification_stats"),
         # script_plugin
         ("script_plugin", "categories"),
