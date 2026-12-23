@@ -68,6 +68,14 @@ transport tried, so a bridge that stops answering reports its own fault rather
 than quietly falling back to another transport. Use it when the bridge is the
 path you intend to depend on.
 
+**Free 21.1: opt-in Lua mailbox (unsupported).** The Console on free 21.1 still
+runs Lua. `python scripts/install_resolve_bridge.py --lua-bridge` sets up a
+private, HMAC-signed file mailbox that a Console loop serves with a fixed set
+of read-only operations (version, project, timelines). It is off by default,
+leans on an undocumented Fusion preference channel that Blackmagic can remove,
+and does not yet carry the MCP tools themselves. Setup, security model, limits
+and measurements: [docs/reference/free-211-lua-bridge.md](docs/reference/free-211-lua-bridge.md).
+
 On **macOS**, Resolve looks for Python 3 in exactly two places: the
 `PYTHON3HOME` environment variable, then `/usr/local/bin/python3`. Homebrew,
 pyenv, uv and conda land in neither, so the script silently never appears in the

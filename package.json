@@ -19,7 +19,7 @@
     "davinci-resolve-cli": "./bin/davinci-resolve-cli.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "adm-zip": "^0.6.0",
     "fast-xml-parser": "^5.12.1",
     "fzstd": "^0.1.1",
@@ -36,6 +36,7 @@
   "files": [
     "bin/",
     "src/**/*.py",
+    "src/**/*.lua",
     "resolve-advanced/server/**/*.mjs",
     "resolve-advanced/server/**/*.py",
     "resolve-advanced/scripts/panel-bridge.mjs",
