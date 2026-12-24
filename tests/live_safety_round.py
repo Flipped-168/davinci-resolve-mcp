@@ -36,7 +36,7 @@ import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
@@ -358,7 +358,8 @@ class Round:
         if isinstance(answer, dict) and (answer.get("error") or answer.get("success") is False):
             error = answer.get("error")
             detail = error if isinstance(error, dict) else {"message": str(error or "success is false")}
-            raise ToolError(str(detail.get("code") or "NO_SUCCESS"), str(detail.get("message")))
+            raise ToolError(str(detail.get("code") or "NO_SUCCESS"), f"{detail.get('message')}"
+                            + (f" {answer['differences']}" if answer.get("differences") else ""))
         return answer
 
     def says(self, tool: str, action: str, params: Optional[Dict[str, Any]] = None) -> Tuple[str, Any]:
@@ -1572,6 +1573,319 @@ def copy_edit(r: Round) -> None:
         r.page("edit")
         r.check("copy_edit: the original is untouched after the split", lambda: state(timeline), before)
         r.tool("timeline", "set_current", {"id": uid(timeline)})
+
+
+def mean_luma(path: Path) -> float:
+    """The average brightness (0 to 255) of a still, read with ffmpeg."""
+    done = run_tree(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path), "-vf", "scale=160:-1",
+                     "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"], timeout=60, check=True, capture_output=True)
+    return sum(done.stdout) / len(done.stdout)
+
+
+@section
+def copy_transition(r: Round) -> None:
+    """A cross dissolve added through timeline edit_as_copy: it reads back at the planned span, it is
+    drawn (stills, not only the item list), the grade stays, and the original is untouched."""
+    timeline = r.timeline("Round copy transition")
+    r.put("film24", 0, 12, 60, media_type=1)
+    r.put("film24", 48, 40, 88, media_type=1)  # touches the first; both have frames past the cut
+    r.put("film24", 96, 0, 30, media_type=1)  # starts at its first frame: nothing before the cut
+    if len(items_of(timeline)) != 3:
+        raise AssertionError(f"{len(items_of(timeline))} video items on the new timeline")
+    first, second, _ = items_of(timeline)
+    folder = r.folder / "copy_transition"
+    folder.mkdir()
+
+    def state(tl: Any) -> List[List[Any]]:
+        """[name when it has no media, start, length, in-point when it has media] per video item."""
+        origin = tl.GetStartFrame()
+        return [[None if item.GetMediaPoolItem() else item.GetName(), item.GetStart() - origin, item.GetDuration(),
+                 item.GetLeftOffset() if item.GetMediaPoolItem() else None] for item in items_of(tl)]
+
+    def picture(tl: Any, offset: int) -> float:
+        r.must_be_ours()
+        fps = frame_math.parse_frame_rate(tl.GetSetting("timelineFrameRate"))
+        drop = bool(frame_math.timeline_drop_frame(tl, fps))
+        mark = frame_math.frames_to_timecode(tl.GetStartFrame() + offset, fps, drop_frame=drop)
+        tl.SetCurrentTimecode(mark)
+        time.sleep(0.5)
+        if tl.GetCurrentTimecode() != mark:
+            raise Skip(f"the playhead could not be put at {mark}")
+        path = folder / f"{uid(tl)}-{offset}.png"
+        r.tool("project_settings", "export_frame_as_still", {"path": str(path)})
+        return round(mean_luma(path), 2)
+
+    r.page("color")
+    first.SetCDL({"NodeIndex": "1", "Slope": "0.35 0.35 0.35", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": "1"})
+    r.page("edit")
+    before = r.measure("copy_transition: the original, [start, length, in] per item", lambda: state(timeline))
+    frames = (30, 42, 48, 54, 66)
+    plain = r.measure("copy_transition: the original's brightness around the cut",
+                      lambda: {str(at): picture(timeline, at) for at in frames})
+
+    def refused(item: Any, length: int) -> str:
+        return r.says("timeline", "edit_as_copy",
+                      {"edits": [{"timeline_item_id": uid(item), "transition_frames": length}]})[0]
+
+    count = len(timelines_of(r.project))
+    r.check("copy_transition: refused where the next clip has no frames before the cut, and nothing is added",
+            lambda: [refused(second, 12), len(timelines_of(r.project)) - count], ["NOT_ENOUGH_HANDLE", 0])
+
+    def dissolve() -> Dict[str, Any]:
+        try:
+            answer = r.tool("timeline", "edit_as_copy", {
+                "edits": [{"timeline_item_id": uid(first), "transition_frames": 24}],
+                "revision_name": "Round copy transition v2"})
+        except ToolError as exc:
+            return {"error": exc.code, "message": exc.args[-1] if exc.args else None}
+        copy = r.project.GetCurrentTimeline()
+        return {"status": answer["operation"]["status"], "current": copy.GetName(),
+                "items": sorted(state(copy), key=lambda row: (row[1], row[2]))}
+
+    wanted = {"status": "done", "current": "Round copy transition v2",
+              "items": sorted([*before, ["Cross Dissolve", 36, 24, None]], key=lambda row: (row[1], row[2]))}
+    if r.check("copy_transition: a 24-frame dissolve centred on the cut, every clip as it was", dissolve, wanted) != wanted:
+        return
+    copy = r.project.GetCurrentTimeline()
+    drawn = r.measure("copy_transition: the copy's brightness around the cut",
+                      lambda: {str(at): picture(copy, at) for at in frames})
+    r.check("copy_transition: outside the dissolve the picture is the original's",
+            lambda: [abs(drawn[at] - plain[at]) < 1.0 for at in ("30", "66")], [True, True])
+    r.check("copy_transition: inside it the first clip fades evenly into the second (0.25, 0.5, 0.75)",
+            lambda: [round((drawn[at] - plain["30"]) / (plain["66"] - plain["30"]), 2) for at in ("42", "48", "54")],
+            [0.25, 0.5, 0.75], same=lambda expected, got: all(abs(a - b) <= 0.12 for a, b in zip(expected, got)))
+    r.tool("timeline", "set_current", {"id": uid(timeline)})
+    r.check("copy_transition: the original is untouched", lambda: state(timeline), before)
+
+
+def small_frames(path: Path) -> List[bytes]:
+    """Every picture in a file as 96x54 gray, by ffmpeg."""
+    done = run_tree(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path), "-vf", "scale=96:54,format=gray",
+                     "-f", "rawvideo", "-"], timeout=120, check=True, capture_output=True)
+    data, size = done.stdout, 96 * 54
+    return [data[at:at + size] for at in range(0, len(data) - size + 1, size)]
+
+
+def nearest_frame(picture: bytes, frames: Sequence[bytes]) -> int:
+    """Which of ``frames`` the picture shows: the least absolute difference."""
+    return min(range(len(frames)), key=lambda n: sum(abs(a - b) for a, b in zip(picture, frames[n])))
+
+
+def shown_frame(r: Round, timeline: Any, offset: int, folder: Path, frames: Sequence[bytes]) -> int:
+    """The source frame drawn ``offset`` frames into the timeline, from an exported still."""
+    r.must_be_ours()
+    fps = frame_math.parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
+    drop = bool(frame_math.timeline_drop_frame(timeline, fps))
+    mark = frame_math.frames_to_timecode(timeline.GetStartFrame() + offset, fps, drop_frame=drop)
+    timeline.SetCurrentTimecode(mark)
+    time.sleep(0.5)
+    if timeline.GetCurrentTimecode() != mark:
+        raise Skip(f"the playhead could not be put at {mark}")
+    path = folder / f"{uid(timeline)}-{offset}.png"
+    r.tool("project_settings", "export_frame_as_still", {"path": str(path)})
+    return nearest_frame(small_frames(path)[0], frames)
+
+
+@section
+def copy_speed(r: Round) -> None:
+    """Clip speeds through timeline edit_as_copy: each clip shows the planned source frames (stills, not only
+    the item list), keeps its place and grade, and the original is untouched."""
+    timeline = r.timeline("Round copy speed")
+    # source in-point, the edit, [length, in-point] after it; an in-point the speed does not divide is a fraction
+    rows = [(12, {"speed_percent": 200}, [24, 6]), (13, {"speed_percent": 200}, [24, 6]),
+            (40, {"speed_percent": 50}, [24, 80]), (10, {"speed_percent": 75}, [24, 13]),
+            (10, {"speed_percent": 110, "speed_keeps": "frames"}, [22, 9]),
+            (12, {"speed_percent": -100}, [24, 60]), (13, {"speed_percent": -50}, [24, 141]),
+            (40, {"speed_percent": 0}, [24, 0]),
+            (12, {"speed_ramp": [{"frames": 12, "percent": 50}, {"frames": 14, "percent": 200}]}, [26, 0])]
+
+    def planned(source_in: int, edit: Dict[str, Any], length: int, at: int) -> int:
+        """The source frame that should show ``at`` frames into the clip."""
+        if "speed_ramp" in edit:
+            first, second = edit["speed_ramp"]
+            slow = min(at, first["frames"])
+            return int(source_in + (slow * first["percent"] + (at - slow) * second["percent"]) / 100)
+        speed = edit["speed_percent"]
+        return int(source_in + (at if speed >= 0 else length - 1 - at) * abs(speed) / 100 + 1e-6)
+
+    for place, (source_in, *_) in enumerate(rows):
+        r.put("film24", place * 30, source_in, source_in + 24, media_type=1)
+    r.put("film24", 280, 12, 60)  # left alone
+    placed = items_of(timeline)
+    if len(placed) != len(rows) + 1:
+        raise AssertionError(f"{len(placed)} video items on the new timeline")
+    folder = r.folder / "copy_speed"
+    folder.mkdir()
+    frames = small_frames(r.paths["film24"])
+
+    def state(tl: Any) -> List[List[int]]:
+        return [[item.GetStart() - tl.GetStartFrame(), item.GetDuration(), item.GetLeftOffset()] for item in items_of(tl)]
+
+    def refused(item: Any, **row: Any) -> str:
+        return r.says("timeline", "edit_as_copy", {"edits": [{"timeline_item_id": uid(item), **row}]})[0]
+
+    r.page("color")
+    placed[0].SetCDL({"NodeIndex": "1", "Slope": "0.8 0.8 0.8", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": "1"})
+    r.page("edit")
+    before = r.measure("copy_speed: the original, [start, length, in] per item", lambda: state(timeline))
+    r.check("copy_speed: control, the source frames shown at 100%",
+            lambda: [shown_frame(r, timeline, at, folder, frames) for at in (0, 23, 30, 53)], [12, 35, 13, 36])
+    count = len(timelines_of(r.project))
+    r.check("copy_speed: refused with too little media or no room; nothing is added",
+            lambda: [refused(placed[0], speed_percent=500), refused(placed[0], speed_percent=50, speed_keeps="frames"),
+                     len(timelines_of(r.project)) - count],
+            ["NOT_ENOUGH_HANDLE", "NO_ROOM", 0])
+
+    def retime() -> Dict[str, Any]:
+        try:
+            answer = r.tool("timeline", "edit_as_copy", {
+                "edits": [{"timeline_item_id": uid(item), **edit} for item, (_, edit, _) in zip(placed, rows)],
+                "revision_name": "Round copy speed v2"})
+        except ToolError as exc:
+            return {"error": exc.code, "message": exc.args[-1] if exc.args else None}
+        copy = r.project.GetCurrentTimeline()
+        return {"status": answer["operation"]["status"], "current": copy.GetName(), "items": state(copy)}
+
+    wanted = {"status": "done", "current": "Round copy speed v2",
+              "items": [[place * 30, *after] for place, (_, _, after) in enumerate(rows)] + before[len(rows):]}
+    if r.check("copy_speed: forwards, backwards, a freeze and a ramp in one call, every clip in its place", retime, wanted) != wanted:
+        return
+    copy = r.project.GetCurrentTimeline()
+    for place, (source_in, edit, (length, _)) in enumerate(rows):
+        steps = (0, 1, 2, 3, 12, 13, length - 1)
+        r.check(f"copy_speed: the source frames shown {steps} frames in, from {source_in}, {edit}",
+                lambda place=place, steps=steps: [shown_frame(r, copy, place * 30 + at, folder, frames) for at in steps],
+                [planned(source_in, edit, length, at) for at in steps])
+    r.check("copy_speed: the graded clip keeps its nodes", lambda: items_of(copy)[0].GetNodeGraph().GetNumNodes(),
+            placed[0].GetNodeGraph().GetNumNodes())
+    r.tool("timeline", "set_current", {"id": uid(timeline)})
+    r.check("copy_speed: the original is untouched", lambda: state(timeline), before)
+
+
+def make_chirp(folder: Path) -> Path:
+    """A clip whose sound rises 400 Hz a second from 400 Hz: its pitch says which source frame is playing."""
+    path = folder / "chirp.mov"
+    run_tree(["ffmpeg", "-hide_banner", "-loglevel", "error",
+              "-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=24:duration={SECONDS}",
+              "-f", "lavfi", "-i", f"aevalsrc='0.5*sin(2*PI*(400*t+200*t*t))':s=48000:d={SECONDS}",
+              "-c:a", "pcm_s16le", "-c:v", "prores_ks", "-profile:v", "0", "-pix_fmt", "yuv422p10le", "-n", str(path)],
+             timeout=120, check=True, capture_output=True)
+    return path
+
+
+def pitch(samples: Sequence[int], rate: int) -> Optional[float]:
+    """Hz from the upward zero crossings, each placed between its two samples; None for silence."""
+    if not samples or max(map(abs, samples)) < 200:
+        return None
+    ups = [n + samples[n] / (samples[n] - samples[n + 1]) for n in range(len(samples) - 1)
+           if samples[n] < 0 <= samples[n + 1]]
+    return (len(ups) - 1) * rate / (ups[-1] - ups[0]) if len(ups) > 2 else None
+
+
+def heard_frames(r: Round, folder: Path, offsets: Sequence[int]) -> List[Optional[float]]:
+    """The source frame of the chirp heard in the 50 ms from each offset into the current timeline (None for
+    silence), from a render of its sound."""
+    import array
+
+    r.must_be_ours()
+    project, rate = r.project, 48000
+    if not project.SetRenderSettings({"SelectAllFrames": True, "TargetDir": str(folder), "CustomName": "heard",
+                                      "ExportVideo": False, "ExportAudio": True, "AudioCodec": "lpcm",
+                                      "AudioBitDepth": 16, "AudioSampleRate": rate}):
+        raise Skip("this build did not take the settings for a render of the sound alone")
+    job = project.AddRenderJob()
+    try:
+        r.must_be_ours()
+        if not job or not project.StartRendering([job]):
+            raise Skip("the render of the sound did not start")
+        end = time.monotonic() + 60
+        while project.IsRenderingInProgress():
+            if time.monotonic() > end:
+                project.StopRendering()
+                raise AssertionError("the render of the sound did not end")
+            time.sleep(0.2)
+    finally:
+        if job:
+            project.DeleteRenderJob(job)
+    made = [path for path in folder.iterdir() if path.name.startswith("heard")]
+    if len(made) != 1:
+        raise AssertionError(f"the render left {len(made)} files")
+    done = run_tree(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(made[0]), "-ac", "1", "-ar", str(rate),
+                     "-f", "s16le", "-"], timeout=60, check=True, capture_output=True)
+    sound = array.array("h", done.stdout)
+    found = [pitch(sound[offset * rate // 24:offset * rate // 24 + rate // 20], rate) for offset in offsets]
+    return [None if hz is None else (hz - 400) / 400 * 24 for hz in found]
+
+
+@section
+def copy_speed_sound(r: Round) -> None:
+    """A clip and its linked sound at another speed through timeline edit_as_copy: both keep their place and
+    link, and the sound rendered comes from the source frames the picture shows."""
+    folder = r.folder / "copy_speed_sound"
+    folder.mkdir()
+    chirp = make_chirp(folder)
+    r.tool("media_pool", "safe_import_media", {"paths": [str(chirp)]})
+    clip = next(each for each in r.project.GetMediaPool().GetRootFolder().GetClipList()
+                if Path(str(each.GetClipProperty("File Path"))).stem == "chirp")
+    r.clips["chirp"] = clip
+    timeline = r.timeline("Round copy speed sound")
+    # source in-point, the edit, [length, in-point] after it, the source frame t frames in
+    rows = [(12, {}, [24, 12], lambda t: 12 + t),
+            (12, {"speed_percent": 200}, [24, 6], lambda t: 12 + 2 * t),
+            (10, {"speed_percent": 75}, [24, 13], lambda t: 10 + 0.75 * t),
+            (12, {"speed_percent": 50, "speed_keeps": "frames"}, [48, 24], lambda t: 12 + 0.5 * t),
+            (12, {"speed_percent": -100}, [24, 60], lambda t: 36 - t),
+            (12, {"speed_ramp": [{"frames": 12, "percent": 50}, {"frames": 14, "percent": 200}]}, [26, 0],
+             lambda t: 12 + (t / 2 if t < 12 else 6 + 2 * (t - 12))),
+            (40, {"speed_percent": 0}, [24, 0], lambda t: None)]
+    for place, (source_in, *_) in enumerate(rows):
+        r.put("chirp", place * 60, source_in, source_in + 24)
+
+    def state(tl: Any, kind: str) -> List[List[int]]:
+        return [[item.GetStart() - tl.GetStartFrame(), item.GetDuration(), item.GetLeftOffset()]
+                for item in items_of(tl, kind)]
+
+    def linked(tl: Any) -> List[List[int]]:
+        return [[other.GetStart() - tl.GetStartFrame() for other in item.GetLinkedItems() or []]
+                for item in items_of(tl, "audio")]
+
+    before = {kind: state(timeline, kind) for kind in ("video", "audio")}
+    placed = items_of(timeline)
+    if [len(rows) for rows in before.values()] != [len(rows)] * 2:
+        raise AssertionError(f"the clips came with {len(before['audio'])} of {len(rows)} sounds")
+    # One is named by its sound; the picture linked to it follows.
+    named = [items_of(timeline, "audio")[1] if place == 1 else item for place, item in enumerate(placed)]
+    wanted = [[place * 60, *after] for place, (_, _, after, _) in enumerate(rows)]
+
+    def retime() -> Dict[str, Any]:
+        answer = r.tool("timeline", "edit_as_copy", {
+            "edits": [{"timeline_item_id": uid(item), **edit} for item, (_, edit, *_) in zip(named, rows) if edit],
+            "revision_name": "Round copy speed sound v2"})
+        copy = r.project.GetCurrentTimeline()
+        return {"status": answer["operation"]["status"], "current": copy.GetName(),
+                "video": state(copy, "video"), "audio": state(copy, "audio"), "linked": linked(copy)}
+
+    done = {"status": "done", "current": "Round copy speed sound v2", "video": wanted, "audio": wanted,
+            "linked": [[place * 60] for place in range(len(rows))]}
+    if r.check("copy_speed_sound: picture and sound change together and stay linked", retime, done) == done:
+        steps = (2, 8, 14, 20)
+        offsets = [place * 60 + step for place in range(len(rows)) for step in steps]
+
+        def compare() -> List[str]:
+            heard, wrong = heard_frames(r, folder, offsets), []
+            for n, got in enumerate(heard):
+                (source_in, edit, _, at), step = rows[n // len(steps)], steps[n % len(steps)]
+                plan = at(step + 0.6)  # the middle of the 50 ms
+                if (got is None) != (plan is None) or (plan is not None and abs(got - plan) > 1):
+                    wrong.append(f"{edit or 'untouched'} from {source_in}, {step} frames in: "
+                                 f"planned {plan}, heard {got}")
+            return wrong
+
+        r.check("copy_speed_sound: the sound rendered is the planned source, to one frame; a freeze is silent",
+                compare, [], limit=SLOW)
+    r.tool("timeline", "set_current", {"id": uid(timeline)})
+    r.check("copy_speed_sound: the original is untouched",
+            lambda: {kind: state(timeline, kind) for kind in ("video", "audio")}, before)
 
 
 @section

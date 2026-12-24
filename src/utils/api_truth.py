@@ -1043,7 +1043,9 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "place_transition writes a cross dissolve at an abutting cut "
                        "({track, atFrame, durationFrames}) and it round-trips into "
                        "Resolve 21.0.4.5 reading back at the expected centered range. "
-                       "On 21.1+ prefer timeline_item add_transition "
+                       "From this server, timeline edit_as_copy with transition_frames "
+                       "adds a cross dissolve to a checked copy of the timeline and "
+                       "leaves the original alone. On 21.1+ prefer timeline_item add_transition "
                        "(TimelineItem.AddTransition), which takes the type, category, "
                        "edge, alignment and duration directly.",
         "tags": ["missing-method", "timeline", "transition"],
@@ -1077,7 +1079,8 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "ripple_insert, overwrite_range and lift_range. They rebuild "
                        "through MediaPool.AppendToTimeline and verify the result. "
                        "Constant speed has a native call on 21.1+: timeline_item "
-                       "set_speed. A reporter measured SetPosition, MoveItems and "
+                       "set_speed; before that, timeline edit_as_copy speed_percent. "
+                       "A reporter measured SetPosition, MoveItems and "
                        "SetLeftOffset working on 21.2.0.6 (see those entries); this "
                        "server does not call them.",
         "tags": ["missing-method", "timeline", "edit", "trim"],
@@ -1488,8 +1491,12 @@ API_TRUTH: List[Dict[str, Any]] = [
         "recommended": "On 21.1+ use timeline_item set_speed and get_speed for a "
                        "constant speed (docs/reference/resolve211-speed-fades.md "
                        "lists what was measured); a speed ramp has no API call, only "
-                       "the offline project_db set_speed_ramp. On older builds: set "
-                       "clip speed/retime in the Resolve UI, or BUILD it by import: "
+                       "the offline project_db set_speed_ramp. On older builds: "
+                       "timeline edit_as_copy with speed_percent (negative for "
+                       "backwards, 0 for a freeze) or speed_ramp retimes a clip "
+                       "and its linked sound in a checked copy of the timeline (drawn frames "
+                       "compared on 19.1.3.7). "
+                       "Otherwise set it in the Resolve UI, or BUILD it by import: "
                        "OTIO LinearTimeWarp and EDL M2 both construct constant "
                        "retimes through ImportTimelineFromFile (measured — emission "
                        "rules in reality above); xmeml does not, in any Time Remap "
@@ -3462,13 +3469,31 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "from 1 to 0. Setting the old Start TC again linked it back, on "
                    "both builds. Also measured: a frame number the rate does not "
                    "have is accepted and rolled over (01:00:00:30 at 24 fps became "
-                   "01:00:01:06).",
-        "recommended": "Set Start TC before cutting the clip in. set_clip_property "
+                   "01:00:01:06). An offline item still answers GetLeftOffset (file "
+                   "relative, in timeline frames), GetSourceStartTime, its properties, "
+                   "CopyGrades and ExportFusionComp, while GetSourceStartFrame is None; "
+                   "DuplicateTimeline drops its Fusion comps (2026-12-22, 19.1.3.7).",
+        "recommended": "To repair it, set the old Start TC again, or use timeline "
+                       "rebuild_offline, which cuts the same frames into a copy of the "
+                       "timeline. Set Start TC before cutting the clip in. set_clip_property "
                        "asks for a confirm token when the clip's Usage is above "
                        "zero or cannot be read, and lists the timelines.",
         "tags": ["media-pool", "timecode", "offline", "measured"],
         "issue": 447,
-        "mitigation": ["start_tc_guard.needs_confirmation"],
+        "mitigation": ["start_tc_guard.needs_confirmation", "offline_rebuild.rebuild"],
+    },
+    {
+        "symbol": "Timeline.GetIsTrackLocked (timeline that is not current)",
+        "object": "Timeline",
+        "signature": "(trackType, trackIndex) -> bool",
+        "reality": "Answers False for a locked track when the timeline is not the current "
+                   "one, with nothing to say the answer is not real. Measured 2026-12-22 on "
+                   "Studio 19.1.3.7: a locked audio track read False after "
+                   "DuplicateTimeline made the copy current, True on the copy, and True "
+                   "again on the original once it was current. The lock itself holds.",
+        "recommended": "Make the timeline current before reading its locks.",
+        "tags": ["timeline", "track", "lock", "readback", "silent-failure", "measured"],
+        "submit": "bug",
     },
     {
         "symbol": "TimelineItem.SetCDL (write-only, no GetCDL)",

@@ -1,4 +1,4 @@
-"""Slip and trim clips inside an exported native timeline (.drt), frame counts only.
+"""Slip, trim, split, dissolve and retime clips inside an exported native timeline (.drt), frame counts only.
 
 Resolve 19.x has no scripting call that slips or trims an item. It does import a .drt as a
 new timeline, and an export can be changed on the way. Measured on Studio 19.1.3.7: an <In>
@@ -24,16 +24,29 @@ What this file changes, and nothing else:
   split written this way came back as two clips with the original's grade; with the blob left
   alone the second piece stayed linked to the first piece's partner.
 
+- a cross dissolve on the cut between two clips that touch: one new ``<Sm2TiTransition>`` in
+  its own ``<Element>`` after the outgoing clip's, centred on the cut. Neither clip changes.
+  The element is one Resolve wrote itself, with a new DbId, start and length.
+
+- the speed of a video clip (``Retime``): a constant one, forwards or backwards, a freeze, or a
+  ramp. Its ``<MediaTimemapBA>`` (a normal-speed one only) is replaced, ``<In>`` becomes the
+  in-point in timeline frames into the new map, and ``<Duration>`` may change. Measured on Studio
+  19.1.3.7 with five forward speeds, five backwards, a freeze and two ramps: every still compared
+  showed the frame ``Retime.shown`` gives. An in-point that is not whole is ``whole|fraction``,
+  the fraction a little-endian double; Resolve wrote the same values back.
+
 Every other byte of the timeline stays as Resolve wrote it. Refused, never guessed:
 
-- a value written as ``frames|hex``: the second field's meaning has not been measured,
+- a clip whose own value is ``frames|hex`` (a retimed clip): slips and trims of one are not measured,
 - a clip with more than one ``<In>``, ``<Duration>`` or ``<Start>`` inside it,
 - a clip the request does not name exactly (kind, track, start, length, in-point, name),
 - a slip below the first frame of the media, or a trim to nothing,
 - a split outside the clip, a split with another edit on the same clip, and a split of a
   linked clip whose partner is not split at the same frame,
 - a compressed ``FieldsBlob`` that this Python cannot read (zstd is in the standard library
-  from Python 3.14), when the clip is split.
+  from Python 3.14), when the clip is split,
+- a transition where no two clips touch, that reaches past either clip, or that overlaps
+  another transition.
 
 The live route (``timeline_copy_edit``) imports the result and compares every item with
 Resolve's own answers before it is used. Nothing here talks to Resolve.
@@ -41,7 +54,9 @@ Resolve's own answers before it is used. Nothing here talks to Resolve.
 from __future__ import annotations
 
 import io
+import math
 import re
+import struct
 import uuid
 import zipfile
 from pathlib import Path
@@ -72,7 +87,7 @@ def _whole(value: Optional[str], what: str) -> Optional[int]:
     if value is None:
         return None
     if "|" in value:
-        raise DrtEditError(f"{what} is written as {value!r}; the field after '|' has not been measured")
+        raise DrtEditError(f"{what} is written as {value!r}, a fraction of a frame, which is not edited here")
     if not re.fullmatch(r"-?\d+", value):
         raise DrtEditError(f"{what} is {value!r}, not a whole number of frames")
     return int(value)
@@ -222,10 +237,229 @@ def _clips(xml: str, sequence: str) -> List[Dict[str, Any]]:
                 "in_tags": len(re.findall(r"<In>[^<]*</In>|<In/>", text)),
                 "duration_tags": len(re.findall(r"<Duration>[^<]*</Duration>|<Duration/>", text)),
                 "start_tags": len(re.findall(r"<Start>[^<]*</Start>|<Start/>", text)),
+                "maps": _MAP.findall(text),
                 "tag": tag, "clip_span": (offset + clip.start(), offset + clip.end()),
                 "element_end": offset + clip.end() + closing.end() if closing else None,
             })
     return rows
+
+
+#: A cross dissolve as Resolve writes it (the advanced server's place_transition uses the same one).
+#: The parameters stay in the form Resolve gave them; only the id, start and length are filled in.
+CROSS_DISSOLVE = "Cross Dissolve"
+_DISSOLVE = """<Element>
+<Sm2TiTransition DbId="{uid}">
+ <FieldsBlob>000000020000001c8012190000002c789c6366606400028ee3f30fbf642000006baa031f</FieldsBlob>
+ <PrettyType>Cross Dissolve</PrettyType>
+ <Name>Cross Dissolve</Name>
+ <Start>{start}</Start>
+ <Duration>{duration}</Duration>
+ <LinkedItemSync/>
+ <WasDisbanded>false</WasDisbanded>
+ <MarkersBA/>
+ <UiMemento>0</UiMemento>
+ <Flags>0</Flags>
+ <PriorityIndex>0</PriorityIndex>
+ <EffectFiltersBA>000000020000003a800a37081238024a004a004a004a004a29088b015224ffffffe00000000000000c0000000000000000001800000000000c00000000000000f03f</EffectFiltersBA>
+ <ImportExportMetadataBA/>
+ <RenderTextEnabled>true</RenderTextEnabled>
+ <RenderTextGanged>true</RenderTextGanged>
+ <RenderTextPrefixed>true</RenderTextPrefixed>
+ <AlignmentType>2</AlignmentType>
+ <Position>2</Position>
+</Sm2TiTransition>
+</Element>"""
+
+
+def transition_span(at: int, frames: int) -> Tuple[int, int]:
+    """(first frame, end) of a transition of ``frames`` centred on the cut at ``at``."""
+    start = at - frames // 2
+    return start, start + frames
+
+
+def _transitions(xml: str, sequence: str) -> List[Dict[str, Any]]:
+    """The main sequence's transitions: kind, track, type, start, duration (strings, as written)."""
+    rows: List[Dict[str, Any]] = []
+    counts = {"video": 0, "audio": 0}
+    for track in _TRACK.finditer(xml):
+        body = track.group(2)
+        kind = _KIND_OF_TYPE.get(_scalar(body, "Type") or "")
+        if _scalar(body, "Sequence") != sequence or kind is None:
+            continue
+        counts[kind] += 1
+        for found in re.finditer(r'<Sm2TiTransition DbId="[^"]+">([\s\S]*?)</Sm2TiTransition>', body):
+            text = found.group(1)
+            rows.append({"kind": kind, "track": counts[kind], "type": _scalar(text, "PrettyType"),
+                         "start": _scalar(text, "Start"), "duration": _scalar(text, "Duration")})
+    return rows
+
+
+def read_transitions(source: Source) -> List[Dict[str, Any]]:
+    """The main timeline's transitions as the file writes them."""
+    with _open(source) as archive:
+        sequence = _main_sequence(archive)
+        _, xml = _container(archive, sequence)
+    return _transitions(xml, sequence)
+
+
+def _with_transition(xml: str, sequence: str, want: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """``xml`` with one cross dissolve centred on the cut ``want`` names, and what was added."""
+    kind, track, at, frames = want["kind"], int(want["track"]), int(want["at"]), int(want["frames"])
+    where = f"the cut at {at} on {kind} {track}"
+    if kind != "video":
+        raise DrtEditError("a cross dissolve is written on a video track only")
+    if frames < 2:
+        raise DrtEditError("a transition needs at least 2 frames")
+    start, end = transition_span(at, frames)
+    here = [row for row in _clips(xml, sequence) if row["kind"] == kind and row["track"] == track]
+    bounds = []
+    for row in here:
+        first, length = _whole(row["start"], f"{_label(row)} start"), _whole(row["duration"], f"{_label(row)} length")
+        if first is None or length is None:
+            raise DrtEditError(f"{_label(row)} has no start or length")
+        bounds.append((row, first, first + length))
+    outgoing = [each for each in bounds if each[2] == at]
+    incoming = [each for each in bounds if each[1] == at]
+    if len(outgoing) != 1 or len(incoming) != 1:
+        raise DrtEditError(f"no two clips touch at {where}")
+    if start < outgoing[0][1] or end > incoming[0][2]:
+        raise DrtEditError(f"{frames} frames at {where} reach past one of its two clips")
+    for other in _transitions(xml, sequence):
+        if other["kind"] != kind or other["track"] != track:
+            continue
+        first, length = _whole(other["start"], "a transition's start"), _whole(other["duration"], "a transition's length")
+        if first is None or length is None or (first < end and start < first + length):
+            raise DrtEditError(f"another transition ({other['type']}) is in the way at {where}")
+    place = outgoing[0][0]["element_end"]
+    if place is None:
+        raise DrtEditError(f"{_label(outgoing[0][0])} is not alone in an <Element>; a transition is not written there")
+    element = _DISSOLVE.format(uid=uuid.uuid4(), start=start, duration=frames)
+    added = {"kind": kind, "track": track, "type": CROSS_DISSOLVE, "at": at, "start": start, "duration": frames}
+    return xml[:place] + "\n" + element + xml[place:], added
+
+
+_MAP = re.compile(r"<MediaTimemapBA>([^<]*)</MediaTimemapBA>|<MediaTimemapBA/>")
+
+
+def _keyed(entries: Sequence[Tuple[str, Any]]) -> bytes:
+    """Resolve's keyed record: whole numbers, doubles, text and bytes, big-endian, names in UTF-16."""
+    out = struct.pack(">II", 1, len(entries))
+    for key, value in entries:
+        name = key.encode("utf-16-be")
+        out += struct.pack(">I", len(name)) + name
+        if isinstance(value, int):
+            out += struct.pack(">IBi", 0x02, 0, value)
+        elif isinstance(value, float):
+            out += struct.pack(">IBd", 0x06, 0, value)
+        else:
+            data = value.encode("utf-16-be") if isinstance(value, str) else value
+            out += struct.pack(">IBI", 0x0A if isinstance(value, str) else 0x0C, 0, len(data)) + data
+    return out
+
+
+#: A freeze map runs this many seconds, whatever the clip's length (as Resolve 19 writes it).
+_FREEZE_SECONDS = 60000.0
+
+
+class Retime:
+    """What one clip at another speed plays: its speed map and its in-point into that map.
+
+    ``percent`` is one constant speed, negative for backwards and 0 for a freeze on the first
+    frame; ``ramp`` is a list of (timeline frames, percent above 0) from the clip's start. The clip
+    starts on ``source_in``. Backwards, it plays the frames the same forward speed would, last
+    one first.
+
+    The points are (timeline seconds, source seconds), a straight line between each two. The
+    advanced server's ``buildConstantSpeedTimemapKeyed``, ``buildFreezeTimemapKeyed`` and
+    ``buildRampTimemapKeyed`` write the same bytes for the same input, but for a backwards speed
+    other than -100: theirs ends the line on source frame 0, which is a slightly other speed.
+    """
+
+    def __init__(self, source_in: int, length: int, media_frames: int, fps: float,
+                 percent: Optional[float] = None, ramp: Optional[Sequence[Tuple[int, float]]] = None) -> None:
+        self.length, self.media_frames, self.fps = length, media_frames, fps
+        self.left = 0.0  # the in-point: timeline frames into the map
+        self.freeze = ramp is None and percent == 0
+        # The furthest source position it shows, whichever way it plays.
+        self.reach = (source_in + sum(n * p for n, p in ramp) / 100 - ramp[-1][1] / 100 if ramp is not None
+                      else source_in + (length - 1) * abs(percent) / 100)
+        end = (media_frames - 1) / fps
+        self.low: Optional[float] = None
+        if ramp is not None:
+            x, y = 0.0, source_in / fps
+            self.points = [(x, y)]
+            for frames, each in ramp:
+                x, y = x + frames / fps, y + frames * (each / 100) / fps
+                self.points.append((x, y))
+            self.high = y
+        elif percent == 0:
+            self.low = self.high = source_in / fps
+            self.points = [(0.0, self.low), (_FREEZE_SECONDS, self.low)]
+        else:
+            speed = abs(percent) / 100
+            last = (media_frames / speed - 1) / fps
+            self.high = end
+            if percent > 0:
+                self.points = [(0.0, 0.0), (last, last * speed)]
+                self.left = source_in * 100 / percent
+            else:
+                self.points = [(0.0, end), (last, end - last * speed if speed != 1 else 0.0)]
+                # The first frame shown is the last one the forward speed would show. A slow clip
+                # that ends with the media would start before the map: it starts with the map.
+                self.left = max(0.0, (media_frames - 1 - (source_in + (length - 1) * speed)) / speed)
+            if abs(self.left - round(self.left)) < 1e-6:  # float noise, not a fraction
+                self.left = float(round(self.left))
+
+    def source_at(self, frame: float) -> float:
+        """The source position ``frame`` timeline frames into the clip; its whole part is the frame shown."""
+        x = (self.left + frame) / self.fps
+        for (x0, y0), (x1, y1) in zip(self.points, self.points[1:]):
+            if x <= x1 or (x1, y1) == self.points[-1]:
+                return (y0 + (y1 - y0) * (x - x0) / (x1 - x0)) * self.fps
+        raise AssertionError("no points")
+
+    def shown(self, frame: int) -> int:
+        """The source frame shown ``frame`` timeline frames into the clip."""
+        return math.floor(self.source_at(frame) + 2e-3)  # the tolerance the advanced server fitted to renders
+
+    def fits(self) -> bool:
+        """Every frame shown is one the media has."""
+        return math.floor(self.reach + 2e-3) < self.media_frames
+
+    def map_hex(self, uid: str) -> str:
+        """``MediaTimemapBA`` as Resolve 19 writes it."""
+        def point(x: float, y: float) -> bytes:
+            return _keyed([("interp", 0), ("YOut", 0.0), ("YIn", 0.0), ("Y", float(y)),
+                           ("XOut", 0.0), ("XIn", 0.0), ("X", float(x))])
+
+        points = [(str(n), point(x, y)) for n, (x, y) in enumerate(self.points)]
+        return _keyed([*([("YMin", self.low)] if self.low is not None else []),
+                       ("YMax", self.high), ("XMax", self.points[-1][0]), ("UniqueId", uid),
+                       ("LastValidYOffset", (self.media_frames - 1) / self.fps),
+                       ("KeyframesBA", _keyed(points[::-1])), ("DbType", "Sm2TimeMap")]).hex()
+
+    def in_text(self) -> str:
+        """The in-point as the file writes it, '' for the blank one of a freeze."""
+        return "" if self.freeze else in_text(self.left)
+
+
+def _normal_speed_frames(text: str, fps: float, label: str) -> int:
+    """How many frames of media the clip's map covers, or a refusal when it is not at normal speed."""
+    found = _MAP.findall(text)
+    if len(found) != 1 or not re.fullmatch(r"(?:[0-9a-fA-F]{2})+", found[0]):
+        raise DrtEditError(f"{label} has no single readable speed map to change")
+    raw = bytes.fromhex(found[0])
+    # Normal speed is the short form: 0x02, then doubles in seconds, the media's last frame first.
+    if raw[0] != 0x02 or len(raw) not in (9, 41):
+        raise DrtEditError(f"{label} is already retimed, or its speed map has a form that is not read here")
+    return round(struct.unpack(">d", raw[1:9])[0] * fps) + 1
+
+
+def in_text(frames: float) -> str:
+    """An in-point as the file writes it: whole frames, or ``whole|fraction`` (a little-endian double)."""
+    whole = int(frames)
+    part = frames - whole
+    return str(whole) if part == 0 else f"{whole}|{struct.pack('<d', part).hex()}"
 
 
 def _public(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -300,6 +534,39 @@ def _new_body(text: str, slip: int, trim: int, label: str, head: int = 0) -> Tup
                   "duration_before": old_duration, "duration_after": new_duration}
 
 
+def _retime_of(want: Dict[str, Any]) -> Retime:
+    return Retime(int(want["in"]), int(want.get("length") or want["duration"]), int(want["media_frames"]),
+                  float(want["fps"]), percent=want.get("speed"), ramp=want.get("ramp"))
+
+
+def _speed_body(text: str, want: Dict[str, Any], label: str) -> Tuple[str, Dict[str, Any]]:
+    """The clip at another speed (see ``Retime``), and what changed."""
+    percent, ramp, length = want.get("speed"), want.get("ramp"), int(want.get("length") or want["duration"])
+    if (percent is None) == (ramp is None):
+        raise DrtEditError(f"{label}: give a speed or a ramp, not both")
+    if length < 1:
+        raise DrtEditError(f"{label}: a length of {length} frames leaves nothing")
+    if percent == 100:
+        raise DrtEditError(f"{label}: 100% is the speed it has")
+    if ramp is not None and (not ramp or any(int(n) != n or n < 1 or not p > 0 for n, p in ramp)
+                             or sum(n for n, _ in ramp) != length):
+        raise DrtEditError(f"{label}: a ramp is whole timeline frames, {length} in all, each at a speed above 0")
+    frames = _normal_speed_frames(text, float(want["fps"]), label)
+    if frames != int(want["media_frames"]):
+        raise DrtEditError(f"{label}: its speed map covers {frames} frames of media and Resolve reports "
+                           f"{want['media_frames']}")
+    plays = _retime_of(want)
+    if not plays.fits():
+        raise DrtEditError(f"{label}: at that speed it runs past its {frames}-frame media")
+    new_in, new_map = plays.in_text(), plays.map_hex(str(uuid.uuid4()))
+    text = _MAP.sub(f"<MediaTimemapBA>{new_map}</MediaTimemapBA>", text, count=1)
+    text = re.sub(r"<In>[^<]*</In>|<In/>", lambda _: f"<In>{new_in}</In>" if new_in else "<In/>", text, count=1)
+    text = re.sub(r"<Duration>[^<]*</Duration>", lambda _: f"<Duration>{length}</Duration>", text, count=1)
+    return text, {"in_before": int(want["in"]), "in_after": new_in, "duration_before": int(want["duration"]),
+                  "duration_after": length, "speed_after": percent if ramp is None else [list(each) for each in ramp],
+                  "map": new_map}
+
+
 def _label(row: Dict[str, Any]) -> str:
     return f"{row['kind']} {row['track']} '{row['name']}' at {row['start']}"
 
@@ -334,39 +601,54 @@ def _split_plans(xml: str, rows: List[Dict[str, Any]],
     return plans
 
 
-def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Write ``output``: ``source`` with each named clip slipped, trimmed or split.
+def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[str, Any]],
+               transitions: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
+    """Write ``output``: ``source`` with each named clip slipped, trimmed, split or retimed, and each
+    named cut dissolved.
 
     ``edits`` rows: ``kind`` ('video'|'audio'), ``track``, ``start``, ``duration``, ``in``
     (the clip as it is: ``start`` is the absolute record frame,
     as TimelineItem.GetStart() reports it and the file writes it), optional ``name``, and
     ``slip`` (frames, + later in the media), ``trim_tail`` (frames off the end, >= 0) and/or
     ``trim_head`` (frames off the start, >= 0: the clip starts that much later), or
-    ``split`` alone (frames from the clip's start, inside it: the clip becomes two).
+    ``split`` alone (frames from the clip's start, inside it: the clip becomes two), or
+    ``speed`` alone (percent, video only; negative for backwards, 0 for a freeze) or ``ramp``
+    alone (a list of (timeline frames, percent)), with ``fps`` (of the media and the timeline, the same),
+    ``media_frames`` and optional ``length`` (the new record length; the same by default).
+
+    ``transitions`` rows: ``kind`` ('video'), ``track``, ``at`` (the absolute record frame where
+    one clip ends and the next begins, after ``edits``) and ``frames`` (the length, centred on
+    the cut). Whether both clips have media past the cut is for the caller to check: the file
+    does not say how long the media is.
 
     The result is read back before it is written: the named clips must have their new
-    values, a split clip's copy must name its partners' copies, and every other clip must be
-    as it was. ``output`` must not exist.
+    values, a split clip's copy must name its partners' copies, every other clip must be
+    as it was, and the transitions must be the ones there were and the ones asked for.
+    ``output`` must not exist.
     """
     output = Path(output)
     if output.exists():
         raise DrtEditError(f"{output} already exists; the edit writes a new file only")
-    if not edits:
+    if not edits and not transitions:
         raise DrtEditError("no clips to change")
     with _open(source) as archive:
         sequence = _main_sequence(archive)
         entry, xml = _container(archive, sequence)
         rows = _clips(xml, sequence)
         targets = []
+        speeds: Dict[int, Dict[str, Any]] = {}
         for want in edits:
             slip, trim = int(want.get("slip") or 0), int(want.get("trim_tail") or 0)
             head, split = int(want.get("trim_head") or 0), int(want.get("split") or 0)
+            retimed = want.get("speed") is not None or want.get("ramp") is not None
+            if retimed and (slip or trim or head or split):
+                raise DrtEditError("a speed is given alone; make the other edit in another call")
             if trim < 0 or head < 0:
                 raise DrtEditError("trim_tail and trim_head shorten only; a longer clip needs media past its ends")
             if split and (slip or trim or head):
                 raise DrtEditError("a split is given alone; slip or trim the pieces in another edit")
-            if not slip and not trim and not head and not split:
-                raise DrtEditError("each clip needs slip, trim_tail, trim_head or split")
+            if not slip and not trim and not head and not split and not retimed:
+                raise DrtEditError("each clip needs slip, trim_tail, trim_head, split or speed")
             row = _find(rows, want)
             if row["in_tags"] != 1 or row["duration_tags"] != 1 or row["start_tags"] != 1:
                 raise DrtEditError(f"{row['kind']} {row['track']} '{row['name']}' has {row['in_tags']} <In>, "
@@ -376,6 +658,8 @@ def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[st
                 raise DrtEditError(f"{_label(row)}: a split at {split} is not inside its {want['duration']} frames")
             if any(row is chosen for chosen, *_ in targets):
                 raise DrtEditError(f"{row['kind']} {row['track']} '{row['name']}' is named twice")
+            if retimed:
+                speeds[id(row)] = want
             targets.append((row, slip, trim, head, split))
         plans = _split_plans(xml, rows, targets)
         changes, pieces, cursor = [], [], 0
@@ -405,6 +689,13 @@ def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[st
                                 "copy_id": plan["renames"][row["id"]],
                                 "links_to": [plan["renames"][one] for one in plan["partners"]]})
                 continue
+            if id(row) in speeds:
+                body, values = _speed_body(old_body, speeds[id(row)], label)
+                pieces += [xml[cursor:begin], body]
+                cursor = end
+                changes.append({"kind": row["kind"], "track": row["track"], "name": row["name"],
+                                "start": int(row["start"]), "slip": 0, "trim_tail": 0, "trim_head": 0, **values})
+                continue
             body, values = _new_body(old_body, slip, trim, label, head)
             pieces += [xml[cursor:begin], body]
             cursor = end
@@ -413,6 +704,11 @@ def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[st
                             **values})
         pieces.append(xml[cursor:])
         edited = "".join(pieces)
+        dissolved = _transitions(xml, sequence)
+        added = []
+        for want in transitions:
+            edited, one = _with_transition(edited, sequence, want)
+            added.append(one)
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as out:
             for info in archive.infolist():
@@ -422,18 +718,20 @@ def edit_clips(source: Source, output: Union[str, Path], edits: Sequence[Dict[st
                     raise DrtEditError(str(exc)) from exc
                 out.writestr(info, data)
     payload = buffer.getvalue()
-    _check(rows, payload, changes)
+    _check(rows, payload, changes, dissolved, added)
     with open(output, "xb") as handle:
         handle.write(payload)
-    public = [{key: value for key, value in change.items() if key not in ("copy_id", "links_to")}
+    public = [{key: value for key, value in change.items() if key not in ("copy_id", "links_to", "map")}
               for change in changes]
-    return {"output": str(output), "changes": public}
+    return {"output": str(output), "changes": public, "transitions": added}
 
 
 def _expected(old: Dict[str, Any], change: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     expected = _public(old)
     if not change or old["name"] != change["name"]:
         return [expected]
+    if "speed_after" in change:
+        return [dict(expected, duration=str(change["duration_after"]), **{"in": change["in_after"]})]
     if change.get("split"):
         expected["duration"] = str(change["duration_after"])
         copy = dict(_public(old), start=str(change["copy"]["start"]), duration=str(change["copy"]["duration"]),
@@ -448,7 +746,8 @@ def _expected(old: Dict[str, Any], change: Optional[Dict[str, Any]]) -> List[Dic
     return [expected]
 
 
-def _check(before: List[Dict[str, Any]], payload: bytes, changes: List[Dict[str, Any]]) -> None:
+def _check(before: List[Dict[str, Any]], payload: bytes, changes: List[Dict[str, Any]],
+           dissolved: Sequence[Dict[str, Any]] = (), added: Sequence[Dict[str, Any]] = ()) -> None:
     """The written file reads back with exactly the requested change; else nothing is written."""
     with _open(payload) as archive:
         sequence = _main_sequence(archive)
@@ -463,6 +762,19 @@ def _check(before: List[Dict[str, Any]], payload: bytes, changes: List[Dict[str,
     for want, new in zip(expected, after):
         if new != want:
             raise DrtEditError(f"the edited file reads back {new} where {want} was planned; nothing was written")
+    maps = []
+    for old in before:
+        change = planned.get((old["kind"], old["track"], int(old["start"])))
+        change = change if change and change["name"] == old["name"] else {}
+        maps += [[change["map"]] if "speed_after" in change else old["maps"]] * (2 if change.get("split") else 1)
+    if [row["maps"] for row in rows] != maps:
+        raise DrtEditError("the edited file reads back with other speeds than planned; nothing was written")
+
+    def key(row: Dict[str, Any]) -> Tuple[str, ...]:
+        return tuple(str(row[name]) for name in ("kind", "track", "type", "start", "duration"))
+
+    if sorted(map(key, _transitions(xml, sequence))) != sorted(map(key, [*dissolved, *added])):
+        raise DrtEditError("the edited file reads back with other transitions than planned; nothing was written")
     by_id = {row["id"]: row for row in rows}
     all_ids = list(by_id)
     for change in changes:

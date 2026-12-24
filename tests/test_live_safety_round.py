@@ -21,7 +21,7 @@ from unittest import mock
 
 from src import server
 from src.utils import frame_math, offline_fallback, resolve_edit_history, resolve_focus, resolve_isolated, resolve_runtime, timeline_brain_db
-from tests import fake_resolve, live_safety_round as live
+from tests import _speed_map, fake_resolve, live_safety_round as live
 from tests._analysis_folder import analysis_folder
 from tests.fake_resolve import FakeItem, FakePool, FakeProject, FakeResolve, FakeTimeline
 
@@ -29,7 +29,8 @@ from tests.fake_resolve import FakeItem, FakePool, FakeProject, FakeResolve, Fak
 def _import_media(pool, paths):
     made = []
     for path in paths:
-        clip = next(each for each in live.CLIPS if each.name == Path(path).stem)
+        clip = next((each for each in live.CLIPS if each.name == Path(path).stem),
+                    live.Media(Path(path).stem, "24", 24.0, None))
         item = pool.current.add_clip(Path(path).name, path, frames=round(clip.fps * live.SECONDS), audio=clip.audio)
         item.properties["FPS"] = str(clip.fps)
         made.append(item)
@@ -75,6 +76,7 @@ def _export_drt(timeline, path):
                 f"<Name>{item.name}</Name><Start>{item.start}</Start>"
                 f"<Duration>{item.duration}</Duration>{'<In/>' if not item.left else f'<In>{item.left}</In>'}"
                 f"<MediaRef>{item.clip.uid if item.clip else ''}</MediaRef>"
+                f"<MediaTimemapBA>{_speed_map.normal(item.clip.frames if item.clip else 1)}</MediaTimemapBA>"
                 f"<Grade>{json.dumps([item.version, item.versions], default=str).encode().hex()}</Grade></{tag}>"
                 "</Element>"
                 for item in track.items)
@@ -91,18 +93,23 @@ def _import_drt(pool, path):
     """Resolve names an imported DRT after its file; items are linked as the file's link records say."""
     import re
 
-    from src.utils.drt_clip_edit import _blob_refs, _clips, _main_sequence
+    from src.utils.drt_clip_edit import _blob_refs, _clips, _main_sequence, _transitions
 
     timeline = pool.CreateEmptyTimeline(Path(path).stem)
     clips = {clip.uid: clip for clip in pool.root.clips}
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("SeqContainer/c.xml").decode()
-        rows = _clips(xml, _main_sequence(archive))
+        rows, dissolves = _clips(xml, _main_sequence(archive)), _transitions(xml, _main_sequence(archive))
     made = {}
     for row in rows:
         made[row["id"]] = timeline.add_item(row["name"], int(row["start"]), int(row["duration"].split("|")[0]),
                                             kind=row["kind"], track=row["track"], clip=clips.get(row["media_ref"]),
                                             left=int((row["in"] or "0").split("|")[0]))
+        if not row["maps"][0].startswith("02"):
+            item, long = made[row["id"]], int(row["duration"])
+            item.shows = lambda n, at=_speed_map.plays(row["maps"][0], row["in"]): int(at(n) + 1e-6)
+            item.GetSourceStartFrame = lambda item=item: item.shows(0)
+            item.GetSourceEndFrame = lambda item=item, long=long: item.shows(long)
     # DRT is the exchange that keeps the grade and its versions (measured on 19.1.3.7).
     with zipfile.ZipFile(path) as archive:
         grades = re.findall(r"<Grade>([0-9a-f]*)</Grade>", archive.read("SeqContainer/c.xml").decode())
@@ -113,6 +120,8 @@ def _import_drt(pool, path):
         begin, end = row["clip_span"]
         made[row["id"]].linked = [made[one] for one in _blob_refs(xml[begin:end], list(made), row["name"])
                                   if one != row["id"]]
+    for row in dissolves:  # Resolve lists a transition among the track's items, with no media
+        timeline.add_item(row["type"], int(row["start"]), int(row["duration"]), kind=row["kind"], track=row["track"])
     return timeline
 
 
@@ -152,8 +161,57 @@ def _export_project(manager, name, path, with_stills):
     return True
 
 
+def _luma_at(timeline, frame):
+    """What the stand-in draws at a frame: 40 for a graded clip, 120 for a plain one, mixed in a dissolve."""
+    def of(item):
+        return 40.0 if any(node.get("cdl") for node in item.nodes) else 120.0
+
+    items = timeline.tracks["video"][0].items
+    clips = [item for item in items if item.clip]
+    for mix in (item for item in items if not item.clip and item.start <= frame < item.start + item.duration):
+        out = max((c for c in clips if c.start < mix.start), key=lambda c: c.start)
+        into = min((c for c in clips if c.start > mix.start), key=lambda c: c.start)
+        share = (frame - mix.start) / mix.duration
+        return of(out) * (1 - share) + of(into) * share
+    return next((of(c) for c in clips if c.start <= frame < c.start + c.duration), 0.0)
+
+
+def _source_frame_at(timeline, frame):
+    """The source frame the stand-in draws: a retimed clip has `shows`, any other plays one for one."""
+    for item in timeline.tracks["video"][0].items:
+        if item.clip and item.start <= frame < item.start + item.duration:
+            offset = frame - item.start
+            return item.shows(offset) if "shows" in item.__dict__ else item.left + offset
+    return 0
+
+
+def _small_frames(path):
+    """Pictures that say which frame they are: the generated clip's, or the one still's."""
+    if str(path).endswith(".mov"):
+        return [bytes([n]) for n in range(96)]
+    return [bytes([int(Path(path).read_bytes()[6:].split(b";")[1])])]
+
+
+def _make_chirp(folder):
+    (folder / "chirp.mov").write_bytes(b"clip")
+    return folder / "chirp.mov"
+
+
+def _heard_frames(r, _folder, offsets):
+    """The source frame in the middle of the 50 ms; a freeze is silent."""
+    timeline, found = r.project.GetCurrentTimeline(), []
+    for frame in (timeline.start + offset for offset in offsets):
+        item = next(i for i in timeline.tracks["audio"][0].items if i.start <= frame < i.start + i.duration)
+        at, step = item.__dict__.get("shows", lambda n, item=item: item.left + n), frame - item.start
+        found.append(None if at(0) == at(item.duration - 1) else at(step) + 0.5)
+    return found
+
+
 def _still(project, path):
-    Path(path).write_bytes(b"\x89PNG\r\n")
+    timeline = project.current
+    fps = frame_math.parse_frame_rate(timeline.GetSetting("timelineFrameRate"))
+    frame = frame_math.timecode_to_frames(timeline.GetCurrentTimecode(), fps)
+    Path(path).write_bytes(b"\x89PNG\r\n" + f"{_luma_at(timeline, frame)};{_source_frame_at(timeline, frame)}".encode())
     return True
 
 
@@ -290,6 +348,10 @@ class LiveRoundTest(unittest.TestCase):
             mock.patch.object(server, "sanitize_timeline_xml", side_effect=_sanitize),
             mock.patch.object(live, "connect", side_effect=lambda: (server, resolve, None)),
             mock.patch.object(live, "make_media", side_effect=self.make_media),
+            mock.patch.object(live, "mean_luma", lambda path: float(Path(path).read_bytes()[6:].split(b";")[0])),
+            mock.patch.object(live, "small_frames", _small_frames),
+            mock.patch.object(live, "make_chirp", _make_chirp),
+            mock.patch.object(live, "heard_frames", _heard_frames),
             mock.patch.object(offline_fallback, "capabilities", return_value={"available": True}),
             mock.patch.object(offline_fallback, "author", side_effect=_author),
             mock.patch.object(resolve_isolated, "connect", side_effect=self.isolated),
