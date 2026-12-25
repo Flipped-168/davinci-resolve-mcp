@@ -21672,12 +21672,11 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
           waited for (working_on) and the last one that was given up (last_stuck).
       ui_state() -> {status, frontmost, windows, focus_role, dialog_open, dialogs: [{title, texts, buttons,
         truncated}], summary}; status "unknown" with a reason when it cannot be read
-        — Is a dialog open in Resolve's window? Call it when scripting calls return None or
-          null for no clear reason: while a Resolve dialog is open they return None at once
-          (19.1.3.7). Reads the macOS accessibility tree by Resolve's process id: no
-          connection needed, and it never clicks, types or closes anything, so the user has
-          to close the dialog. macOS only; needs the Accessibility permission. Texts are what
-          the dialog shows, capped, and can include project or file names.
+        — Check for dialogs when scripting calls unexpectedly return None. Reads only the
+          running Resolve's windows using Windows UI Automation or macOS Accessibility
+          (permission required on macOS). No connection needed. Never clicks, types or
+          closes anything. Dialog labels are capped and can include project or file names.
+          A dialog can outlast its job. Use job_status to check completion.
       get_version() -> {product, version, version_string, mcp: {version, update, update_decision}}
         — mcp.update_decision piggybacks the cached update check: if its action is
           "notify" or "prompt", mention the available MCP update to the user ONCE
@@ -36399,6 +36398,16 @@ def gallery_stills(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
     return _unknown(action, ["get_stills","get_label","set_label","import_stills","export_stills","grab_and_export","delete_stills"])
 
 
+def _refresh_lut_list() -> None:
+    """Have Resolve read its LUT files again. A refusal is logged: SetLUT gives the answer."""
+    try:
+        _, proj, _ = _check()
+        if proj and not _took(proj, "RefreshLUTList"):
+            logger.warning("RefreshLUTList returned False; Resolve may not see new or edited LUT files yet")
+    except Exception as exc:
+        logger.warning("RefreshLUTList raised before SetLUT: %s", exc)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # TOOL 25: graph
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -36489,6 +36498,8 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     elif action == "set_lut":
         node_index = p["node_index"]
         lut_path = p["lut_path"]
+        if lut_path:
+            _refresh_lut_list()  # or a file edited since the last scan is drawn with its old content
         ok = _took(g, "SetLUT", node_index, lut_path)
         if not ok:
             # Resolve resolves LUTs for SetLUT only against the master LUT dir,
@@ -36498,17 +36509,7 @@ def graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                 # The retry below only works if Resolve re-scanned the master
                 # LUT dir. A discarded False here turns the retry into a second
                 # identical failure with no explanation.
-                refreshed = None
-                try:
-                    _, proj, _lut_err = _check()
-                    if proj:
-                        refreshed = _took(proj, "RefreshLUTList")
-                except Exception as exc:
-                    logger.warning("RefreshLUTList raised before the SetLUT retry: %s", exc)
-                if refreshed is False:
-                    logger.warning(
-                        "RefreshLUTList returned False; the relocated LUT may not be "
-                        "visible to SetLUT yet")
+                _refresh_lut_list()
                 ok = _took(g, "SetLUT", node_index, relocated)
                 if ok:
                     return {"success": True, "resolved_lut": relocated,
@@ -39250,7 +39251,8 @@ def dctl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
             return _err(f"Failed to write DCTL: {e}")
         if cat == "lut":
             note = ("Call project_settings(action='refresh_luts') to make "
-                    "Resolve pick up the new DCTL.")
+                    "Resolve pick up the new DCTL. Until then, nodes that use a "
+                    "replaced DCTL keep drawing its old version.")
         else:
             note = ("ACES DCTLs are scanned only at Resolve startup. "
                     "Restart Resolve before this transform appears.")

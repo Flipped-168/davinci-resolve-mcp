@@ -306,6 +306,32 @@ Paths must be absolute — Codex does not expand `~`. Run
 you (it merges into an existing config and leaves your other servers and
 comments alone).
 
+#### Installing the agent skills (Codex and Claude Code)
+
+The workflow skills (editing, color, audio, conform, delivery, media analysis
+and more) install as a plugin:
+
+```bash
+# Codex CLI
+codex plugin marketplace add samuelgursky/davinci-resolve-mcp
+codex plugin add davinci-resolve-mcp@davinci-resolve-mcp
+
+# Claude Code
+claude plugin marketplace add samuelgursky/davinci-resolve-mcp
+claude plugin install davinci-resolve-mcp@davinci-resolve-mcp
+```
+
+**The plugin also installs both MCP servers** (`davinci-resolve` and
+`davinci-resolve-advanced`), run through `npx`. If you already added them to
+this client by hand or with `install.py`, remove those entries first, or keep
+them and skip the plugin, so the servers are not set up twice.
+
+Do not link `docs/` into a skills folder such as `~/.codex/skills/`.
+`docs/SKILL.md` is a reference document without the YAML frontmatter a skill
+needs, so skill loaders reject it. The skills themselves are in
+`.agents/skills/*/SKILL.md`, and the plugin ships standalone copies from
+`plugins/davinci-resolve-mcp/skills/`.
+
 #### Which Resolve install the server will load
 
 The server loads Resolve's scripting library and module into its own process.
